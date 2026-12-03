@@ -10,6 +10,9 @@
 //     update of the resource makes CloudFormation read the secret's value
 //     back, and a deployment role that may not read secret values then rolls
 //     the stack back. A change here is a decision, not a refactor.
+//     The same holds for the value: it changes when the app client is
+//     replaced, so the client's logical id, GenerateSecret and user pool (what
+//     replaces it) are pinned too.
 //  2. The task definition's OAUTH_CLIENT_SECRET is that secret.
 //  3. The Auth stack gets the value from the resource attribute, not from a
 //     custom resource: no Custom::* resource and no Lambda function there.
@@ -163,7 +166,6 @@ describe.each([
   }, 240_000);
 
   test('the Auth stack holds it, set from the client by CloudFormation, with pinned properties', () => {
-    expect(appClient.resource.Properties.GenerateSecret).toBe(true);
     // Exactly these properties and values. See the header before changing one.
     expect(secret.resource.Properties).toEqual({
       Name: secretName,
@@ -172,6 +174,38 @@ describe.each([
     });
     // The logical id is part of what is fixed: a new one is a replacement.
     expect(secret.id).toBe('AppClientSecret0D509E1D');
+  });
+
+  test('the app client is not replaced: its logical id, GenerateSecret and user pool are pinned', () => {
+    // The secret's template text stays the same when the client is replaced,
+    // but its value does not: Fn::GetAtt then returns the new client's secret.
+    // What replaces an AWS::Cognito::UserPoolClient is a new logical id or a
+    // change of one of its create-only properties, GenerateSecret and
+    // UserPoolId (and with UserPoolId, a replaced pool).
+    const pools = ofType(templates, 'Auth', 'AWS::Cognito::UserPool');
+    expect(pools).toHaveLength(1);
+    const pinned = {
+      clientLogicalId: appClient.id,
+      GenerateSecret: appClient.resource.Properties.GenerateSecret,
+      UserPoolId: appClient.resource.Properties.UserPoolId,
+      userPoolLogicalId: pools[0].id,
+    };
+    try {
+      expect(pinned).toEqual({
+        clientLogicalId: 'OpenWebUIClient5DCC942E',
+        GenerateSecret: true,
+        UserPoolId: { Ref: 'OpenWebUIUserPoolFE4CF4A0' },
+        userPoolLogicalId: 'OpenWebUIUserPoolFE4CF4A0',
+      });
+    } catch (error) {
+      (error as Error).message =
+        'This change replaces the Cognito app client. A replaced client has a new secret, so the value of ' +
+        `${secretName} changes with its template unchanged, and CloudFormation must write it. A deployment ` +
+        'role that may not read secret values cannot make that update: the stack update fails and may not ' +
+        'roll back. Replacing the client is planned as a change of its own, not made in passing.\n\n' +
+        (error as Error).message;
+      throw error;
+    }
   });
 
   test("the task definition's OAUTH_CLIENT_SECRET is that secret", () => {
