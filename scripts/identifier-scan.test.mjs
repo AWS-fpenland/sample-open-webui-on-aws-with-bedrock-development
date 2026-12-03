@@ -101,6 +101,7 @@ test('deployment hostnames and a Cognito pool ID are found', () => {
 test('masked and example values are exempt, a real value beside them is not', () => {
   for (const text of [
     'cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXXXX/.well-known',
+    '"USER_POOL_ID": "us-east-1_XXXXXXXXX"',
     '"USER_POOL_ID": "us-east-1_EXAMPLE"',
     '"USER_POOL_ID": "us-east-1_test"',
     '"USER_POOL_ID": "us-east-1_REDACTED"',
@@ -108,7 +109,220 @@ test('masked and example values are exempt, a real value beside them is not', ()
     assert.deepEqual(labels(text), [], text);
   }
   assert.deepEqual(labels(`us-east-1_EXAMPLE ${poolId}`), ['Cognito user-pool ID']);
-  assert.deepEqual(labels(['us-east-1', 'test1'].join('_')).length, 1);
+});
+
+test('a pool ID has the form Cognito generates; a word after a Region and an underscore is prose', () => {
+  for (const text of [
+    'the bucket us-east-1_bucket and the table eu-west-1_sessions',
+    'us-east-1_something',
+    'us-west-2_my_stack_name',
+    'us-east-1_Bucket',
+    // Nine letters and digits followed by more of them are a longer name.
+    `${poolId}more`,
+    `${poolId}_suffix`,
+  ]) {
+    assert.deepEqual(labels(text), [], text);
+  }
+  for (const suffix of ['a1B2c3D4e', 'AbCdEfGhI', '123456789', 'abcdefgh1', 'Zyxwvutsr']) {
+    for (const text of [
+      `USER_POOL_ID=${['us-east-1', suffix].join('_')}`,
+      `https://cognito-idp.eu-west-2.amazonaws.com/${['eu-west-2', suffix].join('_')}/.well-known/jwks.json`,
+      `userpool/${['us-gov-west-1', suffix].join('_')}`,
+    ]) {
+      assert.deepEqual(labels(text), ['Cognito user-pool ID'], text);
+    }
+  }
+});
+
+// Each context below is red with an ID that is no placeholder and green with
+// each of the three placeholders.
+function redAndGreen(label, texts) {
+  for (const text of texts) {
+    assert.deepEqual(labels(text(account)), [label], text(account));
+    for (const id of placeholderAccountIds) {
+      assert.deepEqual(labels(text(id)), [], text(id));
+    }
+  }
+}
+
+const accountLabel = 'AWS account ID in an ARN/account field';
+
+test('1. a bare account ID as an IAM principal, alone and in a list', () => {
+  redAndGreen(accountLabel, [
+    (id) => `"Principal": {"AWS": "${id}"}`,
+    (id) => `{"Principal":{"AWS":["${id}"]}}`,
+    (id) => `"AWS": [\n  "${placeholderAccountIds[2]}",\n  "${id}"\n]`,
+    (id) => `"AWS": ["arn:aws:iam::${placeholderAccountIds[2]}:root", "${id}"]`,
+    (id) => `Principal:\n  AWS: '${id}'`,
+    (id) => `Principal:\n  AWS:\n    - "${placeholderAccountIds[0]}"\n    - "${id}"`,
+    (id) => `{"body": "{\\"AWS\\":\\"${id}\\"}"}`,
+    (id) => `principals: [new iam.AccountPrincipal('${id}')]`,
+  ]);
+  // AWS as part of another name is no principal key.
+  assert.deepEqual(labels(`MY_AWS=${account}`), []);
+  assert.deepEqual(labels(`"AWS::Lambda::Function": ${account}`), []);
+});
+
+test('2. an account ID in an ECR registry host and in a sign-in host', () => {
+  const [ecr, signin] = [['dkr', 'ecr'].join('.'), ['signin', 'aws'].join('.')];
+  redAndGreen('AWS account ID in a service hostname', [
+    (id) => `FROM ${id}.${ecr}.us-east-1.amazonaws.com/open-webui:latest`,
+    (id) => `image: "${id}.${ecr}.eu-central-1.amazonaws.com/app@sha256:0f"`,
+    (id) => `docker login ${id}.${ecr}.\${AWS_REGION}.amazonaws.com`,
+    (id) => `https://${id}.${signin}.amazon.com/console`,
+  ]);
+  // Twelve digits at the end of a longer run are not an account ID.
+  assert.deepEqual(labels(`9${account}.${ecr}.us-east-1.amazonaws.com`), []);
+});
+
+test('3. an account ID in an ARN whose fields are variables', () => {
+  redAndGreen(accountLabel, [
+    (id) => `!Sub "arn:\${AWS::Partition}:iam::${id}:role/deploy"`,
+    (id) => `\`arn:\${Aws.PARTITION}:iam::${id}:root\``,
+    (id) => `\`arn:\${cdk.Aws.PARTITION}:logs:\${cdk.Aws.REGION}:${id}:log-group:*\``,
+    (id) => `"arn:\${partition}:sts::${id}:assumed-role/x"`,
+    (id) => `f"arn:{partition}:lambda:{region}:${id}:function:f"`,
+    (id) => `"arn:$PARTITION:sqs:$AWS_REGION:${id}:queue"`,
+    (id) => `!Sub "arn:aws:kms:\${AWS::Region}:${id}:key/*"`,
+  ]);
+});
+
+test('4. account IDs in fields with another name, alone and in lists', () => {
+  redAndGreen(accountLabel, [
+    (id) => `"OwnerId": "${id}"`,
+    (id) => `owner_id = "${id}"`,
+    (id) => `OWNER_ID=${id}`,
+    (id) => `"Owners": ["${id}"]`,
+    (id) => `owners: [${id}]`,
+    (id) => `aws ec2 describe-images --owners ${placeholderAccountIds[1]} ${id}`,
+    (id) => `OWNERS="${id}"`,
+    (id) => `accounts: ['${placeholderAccountIds[2]}', '${id}']`,
+    (id) => `"Accounts": [\n  "${placeholderAccountIds[0]}",\n  "${placeholderAccountIds[2]}",\n  "${id}"\n]`,
+    (id) => `accounts:\n  - ${placeholderAccountIds[2]}\n  - ${id}\n`,
+    (id) => `ACCOUNTS=(${placeholderAccountIds[2]} ${id})`,
+    (id) => `account_ids = ["${id}"]`,
+    (id) => `accountIds: ["${id}"]`,
+    (id) => `ACCOUNT_IDS=${placeholderAccountIds[2]},${id}`,
+    (id) => `"ExpectedBucketOwner": "${id}"`,
+  ]);
+  // A list ends at its bracket: what follows is not a member.
+  assert.deepEqual(labels(`accounts: ['${placeholderAccountIds[2]}']\nconst epochMillis = [${account}];`), []);
+});
+
+test('the account fields found before are still found', () => {
+  redAndGreen(accountLabel, [
+    (id) => `account: '${id}'`,
+    (id) => `CDK_DEFAULT_ACCOUNT=${id}`,
+    (id) => `AWS_ACCOUNT_ID=${id}`,
+    (id) => `"Condition": {"StringEquals": {"aws:SourceAccount": "${id}"}}`,
+  ]);
+});
+
+test('5. an account ID as a suffix in a name, before a Region', () => {
+  redAndGreen('AWS account ID in a resource name', [
+    (id) => `arn:aws:s3:::open-webui-assets-${id}-us-east-1`,
+    (id) => `bucketName: 'cdk-hnb659fds-assets-${id}-eu-central-1'`,
+    (id) => `s3://logs-${id}-us-gov-west-1/prefix/`,
+    (id) => `BUCKET=artifacts-${id}-\${AWS_REGION}`,
+    (id) => `!Sub "data-${id}-\${AWS::Region}"`,
+  ]);
+  // Not a whole 12-digit token, or no Region after it.
+  assert.deepEqual(labels(`build-7${account}-us-east-1`), []);
+  assert.deepEqual(labels(`assets-${account}-user-data`), []);
+});
+
+test('6. a load balancer, a Cognito hosted domain, and an AgentCore gateway host', () => {
+  const elb = (...labelsOfHost) => [...labelsOfHost, 'amazonaws', 'com'].join('.');
+  for (const host of [
+    elb('open-webui-alb-1234567890', 'us-east-1', 'elb'),
+    elb('internal-open-webui-alb-987654321', 'eu-west-1', 'elb'),
+    elb('open-webui-nlb-0a1b2c3d4e5f6a7b', 'elb', 'us-east-2'),
+    elb('dualstack.open-webui-alb-1234567890', 'us-east-1', 'elb'),
+  ]) {
+    const found = identifierFindings('file', `ORIGIN=http://${host}/`);
+    assert.deepEqual(found.map((finding) => finding.label), ['Load balancer deployment hostname'], host);
+  }
+  for (const host of [
+    ['open-webui-prod', 'auth', 'us-east-1', 'amazoncognito', 'com'].join('.'),
+    ['acme', 'auth-fips', 'us-gov-west-1', 'amazoncognito', 'com'].join('.'),
+  ]) {
+    assert.deepEqual(labels(`https://${host}/oauth2/token`), ['Cognito hosted domain'], host);
+  }
+  for (const host of [
+    ['open-webui-gateway-k3m9x2p7q1', 'gateway', 'bedrock-agentcore', 'us-east-1', 'amazonaws', 'com'].join('.'),
+    ['search-0a1b2c3d4e', 'gateway', 'bedrock-agentcore', 'ap-southeast-2', 'amazonaws', 'com'].join('.'),
+  ]) {
+    assert.deepEqual(labels(`URL = "https://${host}/mcp"`), ['AgentCore gateway hostname'], host);
+  }
+});
+
+test('hosts written with variables, service names, and marked examples are not deployments', () => {
+  for (const text of [
+    // What the sample's own code and comments hold.
+    '`${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`',
+    'e.g. open-webui-<acct>.auth.<region>.amazoncognito.com',
+    'https://{gateway-id}.gateway.bedrock-agentcore.{region}.amazonaws.com',
+    'https://research-abcdefghij.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp',
+    // Service principals and endpoints.
+    'elasticloadbalancing.amazonaws.com',
+    'bedrock-agentcore.amazonaws.com',
+    'bedrock-agentcore-control.us-east-1.amazonaws.com',
+    'cognito-idp.us-east-1.amazonaws.com',
+    // A load balancer whose name is a variable.
+    '${LoadBalancer.DNSName}',
+    'http://<alb-name>.us-east-1.elb.amazonaws.com',
+  ]) {
+    assert.deepEqual(labels(text), [], text);
+  }
+});
+
+test('a Cognito app client ID is found on its field name only', () => {
+  const clientId = ['4f7k2m9q1r8s', '3t6v5w0x1y2z', 'ab'].join('');
+  assert.equal(clientId.length, 26);
+  for (const text of [
+    `clientId: '${clientId}'`,
+    `"client_id": "${clientId}"`,
+    `OAUTH_CLIENT_ID=${clientId}`,
+    `COGNITO_CLIENT_ID="${clientId}"`,
+    `--client-id ${clientId}`,
+    `/logout?client_id=${clientId}&logout_uri=https://example.com`,
+    `"ClientId": "${clientId}"`,
+  ]) {
+    assert.deepEqual(labels(text), ['Cognito app client ID'], text);
+  }
+  for (const text of [
+    // The same characters with no field name.
+    `etag: ${clientId}`,
+    // What the sample holds on these fields.
+    'OAUTH_CLIENT_ID=your-cognito-client-id',
+    '"CLIENT_ID": "example-client-id"',
+    'client_id: cfg.clientId,',
+    'CLIENT_ID=$(stack_output "OpenWebUI-Auth" "UserPoolClientId")',
+    // Twenty-six letters, or a longer value, are not the generated form.
+    'clientId: abcdefghijklmnopqrstuvwxyz',
+    `client_id=${clientId}0`,
+  ]) {
+    assert.deepEqual(labels(text), [], text);
+  }
+});
+
+test('long runs of spaces, hyphens, and list members do not slow the scan', () => {
+  // Each of these took seconds or more with a pattern that can match the same
+  // run in many ways; all of them together take milliseconds.
+  const started = Date.now();
+  for (const text of [
+    `account${' '.repeat(100000)}x`,
+    `client id${' '.repeat(100000)}x`,
+    `${'a-'.repeat(100000)}.elb`,
+    `${'a-'.repeat(100000)}.auth`,
+    `${'a-'.repeat(100000)}.gateway`,
+    `account(`.repeat(20000),
+    `accounts:\n${`  - ${placeholderAccountIds[2]}\n`.repeat(20000)}x`,
+    `arn:aws:${'${a}$b'.repeat(20000)}`,
+  ]) {
+    assert.deepEqual(labels(text), []);
+  }
+  assert.ok(Date.now() - started < 5000, `${Date.now() - started} ms`);
 });
 
 test('a finding names its file, line, and match', () => {

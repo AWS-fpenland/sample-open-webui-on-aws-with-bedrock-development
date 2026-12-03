@@ -31,10 +31,14 @@ node scripts/docs-check.mjs
 ```
 
 `docs-integrity.mjs` also scans every tracked file, code and configuration
-included, for deployment identifiers: an AWS account ID in an ARN or account
-field, CloudFront and API Gateway hostnames, and Cognito user-pool IDs. In
-examples and tests use the placeholder account IDs `000000000000`,
-`111111111111`, or `123456789012`. After changing the scan
+included, for deployment identifiers: an AWS account ID in an ARN, in an
+account, owner, or principal field, in an ECR or sign-in hostname, or before a
+Region in a resource name; CloudFront, API Gateway, load balancer, Cognito
+hosted-domain, and AgentCore gateway hostnames; Cognito user-pool IDs; and a
+Cognito app client ID on a client-ID field. In examples and tests use the
+placeholder account IDs `000000000000`, `111111111111`, or `123456789012`,
+and mark any other example value as one (`us-east-1_EXAMPLE`,
+`name-abcdefghij`, or a run of `X`). After changing the scan
 (`scripts/identifier-scan.mjs`), run its tests:
 
 ```bash
