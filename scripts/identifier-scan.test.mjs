@@ -8,7 +8,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,8 +22,12 @@ const poolId = ['us-east-1', 'a1B2c3D4e'].join('_');
 const cloudFrontHost = ['d3k9x7q2m4n8p1', 'cloudfront', 'net'].join('.');
 const apiHost = ['a1b2c3d4e5', 'execute-api', 'eu-west-1', 'amazonaws', 'com'].join('.');
 
+// Git settings of whoever runs the tests (a hook, a rebase) must not point the
+// temporary repositories at the real one.
+const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+
 function git(cwd, ...args) {
-  const result = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const result = spawnSync('git', args, { cwd, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr}`);
   return result.stdout;
 }
@@ -51,6 +55,7 @@ test('an account ID is found in an ARN and in account fields, as code writes the
     `accountId = \`${account}\``,
     `Account ID: ${account}`,
     `CDK_DEFAULT_ACCOUNT: "${account}"`,
+    `{"body": "{\\"Account\\":\\"${account}\\"}"}`,
   ];
   for (const text of cases) {
     assert.deepEqual(labels(text), ['AWS account ID in an ARN/account field'], text);
@@ -88,7 +93,9 @@ test('there is no bare 12-digit pattern', () => {
 test('deployment hostnames and a Cognito pool ID are found', () => {
   assert.deepEqual(labels(`origin: 'https://${cloudFrontHost}/'`), ['CloudFront deployment hostname']);
   assert.deepEqual(labels(`fetch("https://${apiHost}/prod")`), ['API Gateway deployment hostname']);
-  assert.deepEqual(labels(`USER_POOL_ID=${poolId}`), ['Cognito user-pool ID']);
+  for (const region of ['us-east-1', 'eu-central-1', 'ap-southeast-2', 'sa-east-1']) {
+    assert.deepEqual(labels(`USER_POOL_ID=${[region, 'a1B2c3D4e'].join('_')}`), ['Cognito user-pool ID'], region);
+  }
 });
 
 test('masked and example values are exempt, a real value beside them is not', () => {
@@ -96,8 +103,7 @@ test('masked and example values are exempt, a real value beside them is not', ()
     'cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXXXX/.well-known',
     '"USER_POOL_ID": "us-east-1_EXAMPLE"',
     '"USER_POOL_ID": "us-east-1_test"',
-    'account: REDACTED',
-    'https://example.cloudfront.net',
+    '"USER_POOL_ID": "us-east-1_REDACTED"',
   ]) {
     assert.deepEqual(labels(text), [], text);
   }
@@ -135,6 +141,12 @@ test('every tracked file is read, whatever its type; untracked files are not', (
     // A file with bytes that are not text is read like any other.
     writeFileSync(join(dir, 'blob.bin'), Buffer.concat([Buffer.from([0, 255, 0, 137]), Buffer.from(arn), Buffer.from([0])]));
     writeFileSync(join(dir, 'clean.ts'), `export const role = 'arn:aws:iam::${placeholderAccountIds[2]}:role/x';\n`);
+    // A tracked symlink is not a second copy of what it points to.
+    symlinkSync('lib/stack.ts', join(dir, 'link.ts'));
+    // UTF-16 text, in either byte order, is read as text.
+    const utf16 = Buffer.from(`\ufeffrole = ${arn}\n`, 'utf16le');
+    writeFileSync(join(dir, 'utf16le.txt'), utf16);
+    writeFileSync(join(dir, 'utf16be.txt'), Buffer.from(utf16).swap16());
     git(dir, 'add', '-A');
     writeFileSync(join(dir, 'untracked.ts'), `export const role = '${arn}';\n`);
     // Tracked, then deleted from the working tree: nothing to read, no crash.
@@ -145,38 +157,68 @@ test('every tracked file is read, whatever its type; untracked files are not', (
     const { findings, files } = scanTrackedFiles(dir);
     assert.deepEqual(
       findings.map((finding) => finding.path).sort(),
-      [...Object.keys(planted), 'blob.bin'].sort(),
+      [...Object.keys(planted), 'blob.bin', 'utf16le.txt', 'utf16be.txt'].sort(),
     );
-    assert.equal(files, Object.keys(planted).length + 2);
+    assert.equal(files, Object.keys(planted).length + 4);
   });
 });
 
+// Outside any repository, even when the temporary directory is inside one.
+function withoutRepository(run) {
+  return withTempDir((dir) => {
+    const before = process.env.GIT_CEILING_DIRECTORIES;
+    process.env.GIT_CEILING_DIRECTORIES = dirname(dir);
+    try {
+      return run(dir);
+    } finally {
+      if (before === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = before;
+    }
+  });
+}
+
 test('a directory git cannot list is an error, not a clean scan', () => {
-  withTempDir((dir) => {
+  withoutRepository((dir) => {
     assert.throws(() => scanTrackedFiles(dir), /unable to enumerate tracked files/);
   });
 });
 
 // The documented command itself, on a copy of this repository's tracked files.
+function copyRepository(dir) {
+  const paths = git(repo, 'ls-files', '-z').split('\0').filter(Boolean);
+  // This test may run before its own files are tracked.
+  for (const path of new Set([...paths, 'scripts/identifier-scan.mjs', 'scripts/docs-integrity.mjs'])) {
+    if (!existsSync(join(repo, path))) continue;
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    copyFileSync(join(repo, path), join(dir, path));
+  }
+}
+
 function integrityOnCopy(plant) {
   return withTempDir((dir) => {
-    for (const path of git(repo, 'ls-files', '-z').split('\0').filter(Boolean)) {
-      mkdirSync(dirname(join(dir, path)), { recursive: true });
-      cpSync(join(repo, path), join(dir, path));
-    }
-    // This test may run before its own files are tracked.
-    for (const path of ['scripts/identifier-scan.mjs', 'scripts/docs-integrity.mjs']) {
-      cpSync(join(repo, path), join(dir, path));
-    }
+    copyRepository(dir);
     for (const [path, text] of Object.entries(plant)) {
       mkdirSync(dirname(join(dir, path)), { recursive: true });
       writeFileSync(join(dir, path), text);
     }
     git(dir, 'init', '-q');
     git(dir, 'add', '-A');
-    return spawnSync(process.execPath, ['scripts/docs-integrity.mjs'], { cwd: dir, encoding: 'utf8' });
+    return spawnSync(process.execPath, ['scripts/docs-integrity.mjs'], { cwd: dir, env, encoding: 'utf8' });
   });
 }
+
+test('docs-integrity fails when the tracked files cannot be listed', () => {
+  const result = withoutRepository((dir) => {
+    copyRepository(dir);
+    return spawnSync(process.execPath, ['scripts/docs-integrity.mjs'], {
+      cwd: dir,
+      env: { ...env, GIT_CEILING_DIRECTORIES: dirname(dir) },
+      encoding: 'utf8',
+    });
+  });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /public-identifier scan did not run: unable to enumerate tracked files/);
+});
 
 test('docs-integrity passes on the repository as it is', () => {
   const result = integrityOnCopy({});

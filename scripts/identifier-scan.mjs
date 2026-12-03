@@ -25,8 +25,9 @@ export const identifierPatterns = [
       '(?:'
         // arn:partition:service:region:account
         + 'arn:aws[^:\\s]*:[^:\\s]*:[^:\\s]*:'
-        // account 1234…, account id: 1234…, "account": "1234…", ACCOUNT_ID='1234…'
-        + '|account(?:[\\s_-]*id)?["\'`]?\\s*[:=]?\\s*["\'`]?'
+        // account 1234…, account id: 1234…, "account": "1234…", ACCOUNT_ID='1234…',
+        // and \"Account\":\"1234…\" inside a JSON string
+        + '|account(?:[\\s_-]*id)?(?:\\\\?["\'`])?\\s*[:=]?\\s*(?:\\\\?["\'`])?'
         + `)${notPlaceholderAccount}\\d{12}\\b`,
       'gi',
     ),
@@ -38,7 +39,7 @@ export const identifierPatterns = [
 
 // Values that are visibly not real: masked, redacted, or named as an example.
 function isPlaceholder(match) {
-  return /(?:X{4,}|REDACTED|TEST_ACCOUNT_ID)/i.test(match) || /_(?:test|example)$/i.test(match);
+  return /(?:X{4,}|REDACTED)/i.test(match) || /_(?:test|example)$/i.test(match);
 }
 
 // Findings in one file's text: [{ path, line, label, match }].
@@ -52,6 +53,17 @@ export function identifierFindings(path, text) {
     }
   }
   return findings;
+}
+
+// Binary files are decoded too: the patterns are ASCII, and a file is not
+// exempt because it holds a byte that is not text. UTF-16 is recognized by its
+// byte-order mark; everything else is read as UTF-8.
+function decode(buffer) {
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) return buffer.toString('utf16le');
+  if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
+    return Buffer.from(buffer.subarray(0, buffer.length - (buffer.length % 2))).swap16().toString('utf16le');
+  }
+  return buffer.toString('utf8');
 }
 
 // Every tracked file under `root`. Returns { findings, files }; throws when
@@ -73,9 +85,7 @@ export function scanTrackedFiles(root) {
     // there is no file content of this repository to read.
     const stat = lstatSync(absolute, { throwIfNoEntry: false });
     if (!stat?.isFile()) continue;
-    // Binary files are decoded too: the patterns are ASCII, and a file is not
-    // exempt because it holds a byte that is not text.
-    findings.push(...identifierFindings(path, readFileSync(absolute, 'utf8')));
+    findings.push(...identifierFindings(path, decode(readFileSync(absolute))));
     files += 1;
   }
   return { findings, files };
