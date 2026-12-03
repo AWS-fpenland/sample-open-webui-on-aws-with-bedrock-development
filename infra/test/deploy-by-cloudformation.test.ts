@@ -94,6 +94,13 @@ describe('the default deployment, its address given with appHost', () => {
     expect(env.ENABLE_SIGNUP).toBe('false');
   });
 
+  // With WEBUI_AUTH off, Open WebUI signs every visitor in as an administrator.
+  test('sign-in is on in the task definition, and is no operator setting', () => {
+    expect(appEnvironment(s.templates['OpenWebUI-Compute']).WEBUI_AUTH).toBe('true');
+    expect(SETTINGS.setByStack.WEBUI_AUTH).toBe('true');
+    expect(SETTINGS.operatorSettings).not.toContain('WEBUI_AUTH');
+  });
+
   // deploy.sh reads config/app-settings.json to tell a setting it may pass
   // from one the stack owns. The file is held to the template here, so the
   // script and the stack cannot drift apart.
@@ -256,6 +263,9 @@ describe('appEnv is held to the list of operator settings', () => {
     ['a name outside the list', '{"OPENAI_API_KEYS":"example-value"}', 'OPENAI_API_KEYS'],
     ['a value that is not a string', '{"ENABLE_SIGNUP":false}', 'ENABLE_SIGNUP'],
     ['a URL that carries credentials', '{"OPENAI_API_BASE_URLS":"https://user:example-value@proxy.example.com/v1"}', 'OPENAI_API_BASE_URLS'],
+    ['a URL with a key in its query', '{"OPENAI_API_BASE_URLS":"https://proxy.example.com/v1?api_key=example-value"}', 'OPENAI_API_BASE_URLS'],
+    // Off, the application signs every visitor in as an administrator.
+    ['sign-in switched off', '{"WEBUI_AUTH":"False"}', 'WEBUI_AUTH'],
     ['something that is not an object', '["WEBUI_NAME"]', 'appEnv'],
   ])('%s: synth refuses, names it and does not print the value', (_what, appEnv, name) => {
     const s = synthesize([...OFFLINE_ARGS, '-c', 'metering=off', '-c', `appEnv=${appEnv}`]);

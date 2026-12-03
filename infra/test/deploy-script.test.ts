@@ -472,6 +472,17 @@ describe('scripts/deploy-settings.py: which .env lines the task carries', () => 
     expect(differs.stderr).toContain(`STOP ${name}`);
   });
 
+  test('sign-in cannot be switched off: WEBUI_AUTH is the stack\'s, and another value stops', () => {
+    // Off, the application signs every visitor in as an administrator.
+    for (const value of ['False', 'false', '0']) {
+      const r = settings(`WEBUI_NAME=A\nWEBUI_AUTH=${value}\n`);
+      expect(r.status).toBe(2);
+      expect(r.stdout).toBe('');
+      expect(r.stderr).toContain('STOP WEBUI_AUTH');
+    }
+    expect(settings('WEBUI_NAME=A\nWEBUI_AUTH=true\n')).toMatchObject({ status: 0, stdout: '{"WEBUI_NAME": "A"}' });
+  });
+
   test.each([
     ['a credential by its name', 'SOME_SERVICE_TOKEN=example-value'],
     ['a task secret', 'WEBUI_SECRET_KEY=example-value'],

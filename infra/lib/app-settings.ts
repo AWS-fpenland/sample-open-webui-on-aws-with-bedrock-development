@@ -15,8 +15,13 @@ import * as path from 'path';
  */
 export const IMAGE_BY_DIGEST = /^[a-z0-9][a-z0-9._\/:-]*@sha256:[0-9a-f]{64}$/;
 
-/** A URL that carries credentials (`scheme://user:password@host`). */
-const URL_WITH_CREDENTIALS = /:\/\/[^\/@\s]*@/;
+/**
+ * A URL that carries credentials: `scheme://user:password@host`, or a key in
+ * the query (`?api_key=…`, `&token=…`). The same pattern as
+ * scripts/deploy-settings.py, because a bare `cdk deploy` has only this check.
+ * A check of the usual forms, not a proof that a value holds no credential.
+ */
+const URL_WITH_CREDENTIALS = /:\/\/[^\/@\s]*@|[?&][^=&\s]*(key|token|secret|password|passwd|credential)[^=&\s]*=/i;
 
 export interface AppSettings {
   /** Names an operator may set (context `appEnv`). */
