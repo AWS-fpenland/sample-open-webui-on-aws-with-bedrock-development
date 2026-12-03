@@ -162,9 +162,9 @@ export class ComputeStack extends cdk.Stack {
       resources: ['*'],
     }));
     uploadBucket.grantReadWrite(taskRole);
+    webuiSecret.grantRead(taskRole);
     // The task role reads no client secret: ECS injects OAUTH_CLIENT_SECRET
     // with the execution role, and nothing in the container fetches it.
-    webuiSecret.grantRead(taskRole);
     taskRole.addToPolicy(new iam.PolicyStatement({
       actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents'],
       resources: ['*'],

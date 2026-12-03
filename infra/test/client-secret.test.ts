@@ -117,6 +117,15 @@ function clientSecretReferences(templates: Templates): string[] {
   return found;
 }
 
+/** Whether an IAM action pattern (`*` and `?` wildcards, any case) allows reading a secret's value. */
+function allowsSecretRead(pattern: string): boolean {
+  const regex = new RegExp(
+    '^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$',
+    'i',
+  );
+  return ['secretsmanager:GetSecretValue', 'secretsmanager:BatchGetSecretValue'].some((a) => regex.test(a));
+}
+
 /** The secrets a role may read the value of, by its inline policies; `*` for a statement that names no secret. */
 function secretsReadBy(templates: Templates, stack: string, roleArn: any): string[] {
   const roleId = roleArn['Fn::GetAtt'][0] as string;
@@ -129,10 +138,10 @@ function secretsReadBy(templates: Templates, stack: string, roleArn: any): strin
   const statements = ofType(templates, stack, 'AWS::IAM::Policy')
     .filter((p) => (p.resource.Properties.Roles ?? []).some((r: any) => r.Ref === roleId))
     .flatMap((p) => p.resource.Properties.PolicyDocument.Statement as any[]);
+  // An Allow written with NotAction or NotResource cannot be read as a list of secrets.
+  expect(statements.filter((s) => s.Effect === 'Allow' && ('NotAction' in s || 'NotResource' in s))).toEqual([]);
   const reads = statements.filter(
-    (s) =>
-      s.Effect === 'Allow' &&
-      [s.Action].flat().some((a: string) => /^(\*|secretsmanager:(\*|Get\*|GetSecretValue))$/.test(a)),
+    (s) => s.Effect === 'Allow' && [s.Action].flat().some((a: string) => allowsSecretRead(a)),
   );
   const secrets = new Set<string>();
   for (const statement of reads) {
@@ -181,7 +190,8 @@ describe.each([
     // but its value does not: Fn::GetAtt then returns the new client's secret.
     // What replaces an AWS::Cognito::UserPoolClient is a new logical id or a
     // change of one of its create-only properties, GenerateSecret and
-    // UserPoolId (and with UserPoolId, a replaced pool).
+    // UserPoolId; and UserPoolId changes when the pool gets a new logical id
+    // (AWS::Cognito::UserPool declares no create-only property).
     const pools = ofType(templates, 'Auth', 'AWS::Cognito::UserPool');
     expect(pools).toHaveLength(1);
     const pinned = {
@@ -216,6 +226,13 @@ describe.each([
     expect(key(resolve(templates, 'Compute', entries[0].ValueFrom))).toBe(key(secret));
     // And not also a plain environment value.
     expect((containers[0].Environment as any[]).map((e) => e.Name)).not.toContain('OAUTH_CLIENT_SECRET');
+    // Nothing else in the task definition names it, or the Compute stack's earlier secret.
+    const others = { ...taskDefinition.Properties, ContainerDefinitions: [{ ...containers[0], Secrets: [] }] };
+    const rest = (containers[0].Secrets as any[]).filter((s) => s.Name !== 'OAUTH_CLIENT_SECRET');
+    for (const text of [JSON.stringify(others), JSON.stringify(rest)]) {
+      expect(text).not.toContain(JSON.stringify(entries[0].ValueFrom));
+      expect(text).not.toContain('CognitoClientSecret');
+    }
   });
 
   test('the Auth stack has no custom resource and no Lambda function', () => {
@@ -251,6 +268,15 @@ describe.each([
       String(s.resource.Properties.Name).endsWith('cognito-client-secret'),
     );
     expect(earlier).toHaveLength(1);
+
+    // The roles' inline policies are every grant there is: no managed policy,
+    // no policy attached from the role's side and no policy on a secret.
+    for (const stack of ['Auth', 'Compute']) {
+      const types = Object.values(templates[stack].Resources).map((r) => r.Type);
+      for (const type of ['AWS::IAM::ManagedPolicy', 'AWS::IAM::RolePolicy', 'AWS::SecretsManager::ResourcePolicy']) {
+        expect({ stack, types }).toEqual({ stack, types: expect.not.arrayContaining([type]) });
+      }
+    }
 
     const executionReads = secretsReadBy(templates, 'Compute', taskDefinition.Properties.ExecutionRoleArn);
     expect(executionReads).toContain(key(secret));
