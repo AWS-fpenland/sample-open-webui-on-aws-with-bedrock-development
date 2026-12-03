@@ -86,3 +86,5 @@ favor of current source code and the current guides above.
 - [Code of Conduct](../CODE_OF_CONDUCT.md)
 - [MIT-0 license](../LICENSE)
 - [Third-party notices](../THIRD-PARTY-LICENSES.md)
+
+Example role: `arn:aws:iam::444455556666:role/example`.
