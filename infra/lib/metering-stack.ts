@@ -582,7 +582,8 @@ export class MeteringStack extends cdk.Stack {
       `https://cognito-idp.${cdk.Aws.REGION}.amazonaws.com/${props.userPool.userPoolId}`,
       // Three app clients: OWUI (real admins hold its tokens), canary
       // (headless verification tooling that holds cognito-idp:AdminInitiateAuth
-      // on the pool), and the console's PKCE client. Group membership — not client choice — gates admin routes.
+      // on the pool), and the console's PKCE client. Group membership — not
+      // client choice — gates admin routes.
       {
         jwtAudience: [
           props.userPoolClient.userPoolClientId,

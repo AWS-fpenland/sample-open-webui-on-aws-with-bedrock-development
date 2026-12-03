@@ -272,6 +272,7 @@ aws cognito-idp admin-create-user \
   --user-pool-id YOUR_USER_POOL_ID \
   --username operator@example.com \
   --user-attributes Name=email,Value=operator@example.com Name=email_verified,Value=true \
+  --desired-delivery-mediums EMAIL \
   --profile YOUR_PROFILE --region us-east-1
 ```
 

@@ -178,17 +178,21 @@ describe('who can sign in', () => {
     }
   });
 
+  // The clients are judged with self-registration on as well as off: with it
+  // on, accounts nobody approved exist, and the rule must hold for them.
   describe.each([
-    ['metering off', 'off' as const, 1],
-    ['metering on', 'on' as const, 2],
-  ])('%s', (_name, metering, expectedClients) => {
+    ['metering off, self-registration off (the defaults)', 'off' as const, undefined, 1],
+    ['metering on, self-registration off', 'on' as const, undefined, 2],
+    ['metering off, self-registration on', 'off' as const, 'on' as const, 1],
+    ['metering on, self-registration on', 'on' as const, 'on' as const, 2],
+  ])('%s', (_name, metering, selfSignUp, expectedClients) => {
     let templates: Templates;
     beforeAll(() => {
-      templates = synthAll({ metering });
+      templates = synthAll({ metering, selfSignUp });
     }, 240_000);
 
-    test('self-registration is off by default', () => {
-      expect(selfSignUpClosed(templates)).toBe(true);
+    test(selfSignUp === 'on' ? '-c selfSignUp=on opens self-registration' : 'self-registration is off unless asked for', () => {
+      expect(selfSignUpClosed(templates)).toBe(selfSignUp !== 'on');
     });
 
     test('every client the gateway trusts is one only the deployment signs in through', () => {
@@ -236,10 +240,6 @@ describe('who can sign in', () => {
       });
     }
   });
-
-  test('-c selfSignUp=on opens self-registration', () => {
-    expect(selfSignUpClosed(synthAll({ metering: 'off', selfSignUp: 'on' }))).toBe(false);
-  }, 240_000);
 
   test('publicWays names each open way', () => {
     const client = (Properties: Record<string, any>): Resource => ({ Type: 'AWS::Cognito::UserPoolClient', Properties });
