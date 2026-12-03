@@ -44,10 +44,14 @@ const accountValue =
   // 1234…, "1234…", and IDs on one line: 1234…,1234… or --owners self 1234…
   + `(?:${quote}(?:\\d{12}|self|amazon|aws-marketplace)${quote}(?:[ \\t]*,[ \\t]*|[ \\t]+))*?${quote}`
   // a bracketed list, of IDs or of IDs among other values such as ARNs:
-  // [ "arn:…", "1234…" ], (1234… 1234…)
-  + '|[\\[(][^\\])]{0,2000}?(?<=["\'`\\s,\\[(])'
-  // a YAML list, one "- value" per line, comment lines among them
-  + `|(?:(?:#|-[ \\t])[^\\n]*\\n\\s*)*?-[ \\t]+${quote}`
+  // [ "arn:…", "1234…" ]; after a separator also a shell array or a tuple,
+  // = (1234… 1234…), and a map, : { dev: "1234…" }. Prose such as
+  // "the account (created …)" has no separator.
+  + '|(?:\\[|[({](?<=[:=>][ \\t]{0,3}.))[^\\])}]{0,2000}?(?<=["\'`\\s,:\\[({])'
+  // a YAML list, one "- value" per line, comment lines among them; at most
+  // 50 lines, so that a long list is not read to its end once for every
+  // line of it
+  + `|(?:(?:#|-[ \\t])[^\\n]*\\n\\s*){0,50}?-[ \\t]+${quote}`
   + `)${notPlaceholderAccount}\\d{12}\\b`;
 
 export const identifierPatterns = [
@@ -66,6 +70,10 @@ export const identifierPatterns = [
         // an IAM principal: "AWS": "1234…", AWS: [ … ], new AccountPrincipal('1234…')
         + `|(?<!\\w)AWS${quote}\\s*[:=]\\s*${accountValue}`
         + `|AccountPrincipal\\(\\s*${quote}${notPlaceholderAccount}\\d{12}\\b`
+        // the tail of an ARN that Fn::Join puts together, as CloudFormation
+        // JSON and synthesized templates write it:
+        // ["arn:", {"Ref": "AWS::Partition"}, ":iam::1234…:root"]
+        + `|(?<![\\w:./-]):[a-z][a-z0-9-]{1,60}:(?:${region}|\\*)?:${notPlaceholderAccount}\\d{12}\\b`
         // a CDK environment: aws://1234…/us-east-1
         + `|aws://${notPlaceholderAccount}\\d{12}\\b`
         + ')',
@@ -79,9 +87,12 @@ export const identifierPatterns = [
   ],
   [
     'AWS account ID in a resource name',
-    // name-1234…-us-east-1, as CDK and many templates name a bucket.
+    // name-1234…-us-east-1, as CDK and many templates name a bucket; and a
+    // bucket whose name ends in an ID, where S3 names it: s3://name-1234…/,
+    // arn:aws:s3:::name-1234…
     new RegExp(
-      `(?<![A-Za-z0-9])${notPlaceholderAccount}\\d{12}-(?:${region}(?!\\d)|\\$?\\{[^{}\\n]{0,100}region[^{}\\n]{0,100}\\}|\\$\\w*region)`,
+      `(?<![A-Za-z0-9])${notPlaceholderAccount}\\d{12}-(?:${region}(?!\\d)|\\$?\\{[^{}\\n]{0,100}region[^{}\\n]{0,100}\\}|\\$\\w*region)`
+        + `|(?:s3://|:s3:::)[a-z0-9.-]{0,50}?(?<![a-z0-9])${notPlaceholderAccount}\\d{12}(?![a-z0-9])`,
       'gi',
     ),
   ],

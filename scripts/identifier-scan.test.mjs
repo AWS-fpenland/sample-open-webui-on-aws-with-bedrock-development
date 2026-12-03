@@ -269,6 +269,62 @@ test('4. account IDs in fields with another name, alone and in lists', () => {
   assert.deepEqual(labels(`accounts: ['${placeholderAccountIds[2]}']\nconst epochMillis = [${account}];`), []);
 });
 
+test('3. an ARN that Fn::Join puts together: the tail holds the account ID', () => {
+  redAndGreen(accountLabel, [
+    (id) => `{"Fn::Join": ["", ["arn:", {"Ref": "AWS::Partition"}, ":iam::${id}:root"]]}`,
+    (id) => `!Join ['', ['arn:', !Ref AWS::Partition, ':iam::${id}:root']]`,
+    (id) => `'arn:', { Ref: 'AWS::Partition' }, ':bedrock-agentcore:us-east-1:${id}:gateway/*',`,
+    (id) => `- :sns:*:${id}:alerts`,
+    (id) => `["arn:aws", ":logs:eu-central-1:${id}:log-group:*"]`,
+  ]);
+  // Not an ARN's tail: a resource type, a time, a ratio, a path.
+  for (const text of [
+    `AWS::IAM::${account}`,
+    `at 12:30:${account}`,
+    `x:y:${account}`,
+    `host:iam:other:${account}`,
+    `':iam:other:${account}'`,
+    `/a:iam::${account}`,
+  ]) {
+    assert.deepEqual(labels(text), [], text);
+  }
+});
+
+test('4. account IDs in a map under an account field', () => {
+  redAndGreen(accountLabel, [
+    (id) => `accounts: { dev: '${id}' }`,
+    (id) => `"accounts": {"dev": "000000000000", "prod": "${id}"}`,
+    (id) => `const accounts = {\n  dev: '${id}',\n};`,
+    (id) => `ACCOUNTS=(${id})`,
+    (id) => `owners = ("self", "${id}")`,
+  ]);
+  // Prose has no separator before the bracket; a closed map ends the field.
+  for (const text of [
+    `the account (created ${account})`,
+    `an owner {see ${account}}`,
+    `accounts: {} and ${account}`,
+  ]) {
+    assert.deepEqual(labels(text), [], text);
+  }
+});
+
+test('5. an account ID that ends a bucket name, in an S3 URI and an S3 ARN', () => {
+  redAndGreen('AWS account ID in a resource name', [
+    (id) => `s3://my-logs-${id}/prefix/`,
+    (id) => `aws s3 ls s3://${id}`,
+    (id) => `s3://logs.${id}-archive/key`,
+    (id) => `arn:aws:s3:::my-logs-${id}/*`,
+    (id) => `"arn:\${AWS::Partition}:s3:::assets-${id}"`,
+  ]);
+  for (const text of [
+    `s3://my-logs/2026/${account}/file`,
+    `s3://my-logs-${account}0/`,
+    `s3://my-logs-a${account}/`,
+  ]) {
+    assert.deepEqual(labels(text), [], text);
+  }
+});
+
 test('the account fields found before are still found', () => {
   redAndGreen(accountLabel, [
     (id) => `account: '${id}'`,
@@ -408,6 +464,16 @@ test('long runs of spaces, hyphens, and list members do not slow the scan', () =
     `accounts:\n  - x${' '.repeat(100000)}\n  y`,
     `accounts:\n${`  - ${placeholderAccountIds[2]}\n`.repeat(20000)}x`,
     `arn:aws:${'${a}$b'.repeat(20000)}`,
+    // Many list lines that each end in a field name: each list is read at
+    // most 50 lines deep, not to its end.
+    '- Each change is reviewed by the owner\n'.repeat(20000),
+    '- AWS:\n'.repeat(50000),
+    `${`owner\n${`- ${'x'.repeat(2000)}\n`.repeat(50)}`.repeat(20)}`,
+    `owner = {${' x'.repeat(50000)}`,
+    'owner: {'.repeat(50000),
+    `${':a'.repeat(50000)}`,
+    `s3://${'a-'.repeat(50000)}`,
+    's3://a-'.repeat(30000),
   ]) {
     assert.deepEqual(labels(text), []);
   }
