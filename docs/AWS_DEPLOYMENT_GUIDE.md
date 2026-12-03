@@ -214,10 +214,13 @@ The supported script:
 5. resolves the selected Open WebUI image reference;
 6. runs `cdk deploy --all` with the selected feature/sizing contexts;
 7. reads stack outputs and writes non-secret local `.env` state;
-8. synchronizes the Cognito app-client secret into Secrets Manager;
-9. reconciles final Cognito callback/logout URLs; and
-10. registers/updates the ECS task definition with application environment
-    values and waits for the service deployment.
+8. reconciles final Cognito callback/logout URLs; and
+9. registers/updates the ECS task definition with application environment
+   values and waits for the service deployment.
+
+The Cognito app-client secret needs no step: the Auth stack stores it in
+Secrets Manager (`open-webui/app-client-secret`, with the environment prefix
+when one is set) and the task definition reads it from there.
 
 A bare `npx cdk deploy --all` does not reproduce all of those steps and is a
 maintainer primitive, not an equivalent consumer deployment path.
