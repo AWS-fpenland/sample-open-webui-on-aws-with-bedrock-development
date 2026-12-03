@@ -60,7 +60,7 @@ def test_listed_available_priced_is_ok_and_counted_invokable_priced():
     cov = _cov(mod, {"chat_completions": ["a.m1"]}, ["a.m1"], {"a.m1"})
     m = {x["id"]: x for x in cov["models"]}["a.m1"]
     assert m["listed"] and m["catalog_available"] and m["priced"]
-    assert m["reason"] == "ok" and m["lanes"] == ["chat_completions"]
+    assert m["reason"] == "broken on purpose" and m["lanes"] == ["chat_completions"]
     assert cov["counts"] == {"invokable": 1, "invokable_priced": 1,
                              "invokable_unpriced": 0, "listed_not_available": 0,
                              "invokable_not_in_control_plane": 0}
