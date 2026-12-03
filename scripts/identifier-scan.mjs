@@ -19,28 +19,36 @@ export const placeholderAccountIds = ['000000000000', '111111111111', '123456789
 const notPlaceholderAccount = `(?!${placeholderAccountIds.join('|')})`;
 // An optional quote, also as \" inside a JSON string.
 const quote = '(?:\\\\?["\'`])?';
-// A literal Region, as in us-east-1, eu-central-1, us-gov-west-1, cn-north-1.
-const region = '(?:af|ap|ca|cn|eu|il|me|mx|sa|us)(?:-gov|-iso[a-z]?)?-[a-z]+-\\d';
+// A literal Region, as in us-east-1, eu-central-1, us-gov-west-1, cn-north-1,
+// eusc-de-east-1.
+const region = '(?:af|ap|ca|cn|eu|eusc|il|me|mx|sa|us)(?:-[a-z]+){1,2}-\\d';
 // An interpolation that stands for one ARN field: ${AWS::Partition},
-// ${Aws.PARTITION}, ${partition}, {partition}, $PARTITION.
-const variable = '(?:\\$?\\{[^}\\n]*\\}|\\$\\w+)';
+// ${Aws.PARTITION}, ${partition}, {partition}, $PARTITION. Every repeat in
+// these patterns is bounded or can match a run in one way only, so that no
+// file, minified or binary, makes the scan slow.
+const braces = '\\{\\{?[^{}\\n]{0,200}\\}\\}?';
+const variable = `(?:[#$]?${braces}|\\$\\w+)`;
+// The partition of an ARN: aws, aws-cn, a variable, or what a pattern or a
+// template puts there (*, %s, <partition>).
+const partition = `(?:[^:\\s{}$]{0,60}|${variable})`;
+// One ARN field: literal text and interpolations, in any mix.
+const arnField = `(?:${braces}|[^:\\s{}])*`;
 // The start of a DNS label. Not \b: a hyphen is a word boundary, and a
 // pattern tried again after every hyphen of a long name is quadratic.
 const labelStart = '(?<![a-z0-9-])';
-// One ARN field: literal text and interpolations, in any mix.
-const arnField = '(?:\\{[^}\\n]*\\}|[^:\\s{}])*';
 
-// What follows a field that holds account IDs: one ID, or a list of them
-// (JSON, YAML dashes, a shell array, space- or comma-separated), in which any
-// ID that is not a placeholder is a finding.
+// What follows a field that holds account IDs: one ID, or a list of them, in
+// which any ID that is not a placeholder is a finding.
 const accountValue =
   '(?:'
-  // 1234…, "1234…", and lists of nothing but IDs: [ "1234…", "1234…" ],
-  // "- 1234…" lines, "1234… 1234…"
-  + `(?:[\\[(]\\s*|-\\s+)?(?:${quote}\\d{12}${quote}(?:\\s*,\\s*|\\s+)(?:-\\s+)?)*?${quote}`
-  // a bracketed list that also holds other values, such as ARNs
+  // 1234…, "1234…", and IDs on one line: 1234…,1234… or --owners self 1234…
+  + `(?:${quote}(?:\\d{12}|self|amazon|aws-marketplace)${quote}(?:[ \\t]*,[ \\t]*|[ \\t]+))*?${quote}`
+  // a bracketed list, of IDs or of IDs among other values such as ARNs:
+  // [ "arn:…", "1234…" ], (1234… 1234…)
   + '|[\\[(][^\\])]{0,2000}?(?<=["\'`\\s,\\[(])'
-  + `)${notPlaceholderAccount}\\d{12}(?![\\w.-])`;
+  // a YAML list, one "- value" per line, comment lines among them
+  + `|(?:(?:#|-[ \\t])[^\\n]*\\n\\s*)*?-[ \\t]+${quote}`
+  + `)${notPlaceholderAccount}\\d{12}\\b`;
 
 export const identifierPatterns = [
   [
@@ -48,14 +56,18 @@ export const identifierPatterns = [
     new RegExp(
       '(?:'
         // arn:partition:service:region:account, each field literal or a variable
-        + `arn:(?:aws[\\w-]*|${variable}):${arnField}:${arnField}:${notPlaceholderAccount}\\d{12}\\b`
+        + `arn:${partition}:${arnField}:${arnField}:${notPlaceholderAccount}\\d{12}\\b`
         // account 1234…, account id: 1234…, "account": "1234…", ACCOUNT_ID='1234…',
-        // \"Account\":\"1234…\" inside a JSON string, aws:SourceAccount, and the
-        // other names such a field has: accounts, account_ids, OwnerId, owners
-        + `|(?:account|owner)s?(?:[\\s_-]*ids?)?${quote}\\s*(?:[:=]\\s*)?${accountValue}`
+        // \"Account\":\"1234…\" inside a JSON string, aws:SourceAccount,
+        // <AccountId>1234…, and the other names such a field has: accounts,
+        // account_ids, OwnerId, owners; also after ===, and as a shell default
+        // (\${ACCOUNT_ID:-1234…})
+        + `|(?:account|owner)s?(?:[\\s_-]*ids?)?${quote}\\s*(?:(?::-?|={1,3}|>)\\s*)?${accountValue}`
         // an IAM principal: "AWS": "1234…", AWS: [ … ], new AccountPrincipal('1234…')
-        + `|(?<![\\w.$-])${quote}AWS${quote}\\s*[:=]\\s*${accountValue}`
+        + `|(?<!\\w)AWS${quote}\\s*[:=]\\s*${accountValue}`
         + `|AccountPrincipal\\(\\s*${quote}${notPlaceholderAccount}\\d{12}\\b`
+        // a CDK environment: aws://1234…/us-east-1
+        + `|aws://${notPlaceholderAccount}\\d{12}\\b`
         + ')',
       'gi',
     ),
@@ -63,13 +75,13 @@ export const identifierPatterns = [
   [
     'AWS account ID in a service hostname',
     // An ECR registry, the account's console sign-in page, S3 Control.
-    new RegExp(`(?<![A-Za-z0-9])${notPlaceholderAccount}\\d{12}\\.(?:dkr\\.ecr|signin\\.aws|s3-control)\\b`, 'gi'),
+    new RegExp(`(?<![A-Za-z0-9])${notPlaceholderAccount}\\d{12}\\.(?:dkr[.-]ecr|signin\\.aws|s3-control)\\b`, 'gi'),
   ],
   [
     'AWS account ID in a resource name',
     // name-1234…-us-east-1, as CDK and many templates name a bucket.
     new RegExp(
-      `(?<![A-Za-z0-9])${notPlaceholderAccount}\\d{12}-(?:${region}\\b|\\$?\\{[^}\\n]*region[^}\\n]*\\}|\\$\\w*region)`,
+      `(?<![A-Za-z0-9])${notPlaceholderAccount}\\d{12}-(?:${region}(?!\\d)|\\$?\\{[^{}\\n]{0,100}region[^{}\\n]{0,100}\\}|\\$\\w*region)`,
       'gi',
     ),
   ],
@@ -91,27 +103,34 @@ export const identifierPatterns = [
   [
     'AgentCore gateway hostname',
     // {gateway-id}.gateway.bedrock-agentcore.{region}.amazonaws.com
-    new RegExp(`${labelStart}[a-z0-9][a-z0-9-]*\\.gateway\\.bedrock-agentcore\\.${region}\\.amazonaws\\.com\\b`, 'gi'),
+    new RegExp(
+      `${labelStart}[a-z0-9][a-z0-9-]*\\.gateway\\.bedrock-agentcore(?:-fips)?\\.${region}\\.amazonaws\\.com\\b`,
+      'gi',
+    ),
   ],
   [
     'Cognito user-pool ID',
     // A Region, an underscore, and the nine letters and digits Cognito
-    // generates. Generated IDs mix case and digits; a lower-case word after a
-    // Region and an underscore (us-east-1_something) is not one.
-    new RegExp(`\\b${region}_(?=[a-z]*[A-Z0-9])[A-Za-z0-9]{9}(?![A-Za-z0-9_])`, 'g'),
+    // generates. A generated ID mixes case and digits; a word after a Region
+    // and an underscore (us-east-1_something, us-east-1_Resources) is not one.
+    new RegExp(`(?<![A-Za-z0-9-])${region}_(?![A-Za-z][a-z]{8})[A-Za-z0-9]{9}(?![A-Za-z0-9])`, 'g'),
   ],
   [
     'Cognito app client ID',
     // On its field name only: clientId, client_id, OAUTH_CLIENT_ID, --client-id.
-    // A generated ID is 26 lower-case letters and digits.
-    /(?:client|CLIENT|Client)[\s_-]?(?:id|ID|Id)(?:\\?["'`])?(?:\s*[:=]\s*|\s+)(?:\\?["'`])?(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]{26}(?![A-Za-z0-9_-])/g,
+    // A generated ID is 25 or 26 lower-case letters and digits, with both.
+    // The ID is the first group: the field name is context.
+    /(?:client|CLIENT|Client)[\s_-]?(?:id|ID|Id)(?:\\?["'`])?(?:\s*[:=]\s*|\s+)(?:\\?["'`])?((?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]{25,26})(?![A-Za-z0-9_-])/g,
   ],
 ];
 
-// Values that are visibly not real: masked, redacted, or an alphabet run in
-// place of a generated ID (name-abcdefghij).
-function isPlaceholder(match) {
-  return /(?:X{4,}|REDACTED|abcdefghij)/i.test(match);
+// Values that are visibly not real: masked, redacted, an alphabet run in place
+// of a generated ID (name-abcdefghij), or a host named as an example
+// (example…, your-…). An account ID has no such form: only the three
+// placeholders are exempt, whatever stands beside the ID.
+function isPlaceholder(label, identifier) {
+  if (label.startsWith('AWS account ID')) return false;
+  return /(?:X{4,}|REDACTED|abcdefghij)/i.test(identifier) || /^(?:example|your-)/i.test(identifier);
 }
 
 // Findings in one file's text: [{ path, line, label, match }].
@@ -119,7 +138,7 @@ export function identifierFindings(path, text) {
   const findings = [];
   for (const [label, regex] of identifierPatterns) {
     for (const match of text.matchAll(regex)) {
-      if (isPlaceholder(match[0])) continue;
+      if (isPlaceholder(label, match[1] ?? match[0])) continue;
       const line = text.slice(0, match.index).split('\n').length;
       findings.push({ path, line, label, match: match[0] });
     }
