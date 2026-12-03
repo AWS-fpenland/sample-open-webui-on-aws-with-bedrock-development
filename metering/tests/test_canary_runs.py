@@ -12,6 +12,7 @@ import base64
 import importlib.util
 import json
 import pathlib
+import time
 
 import botocore.exceptions
 import pytest
@@ -36,10 +37,26 @@ def _access_token(sub: str) -> str:
 
 
 class _Idp:
-    """The canary user exists and signs in."""
+    """The pool: the canary user is created on the first run and signs in."""
 
-    def admin_get_user(self, **kwargs):
+    def __init__(self, exceptions):
+        self.exceptions = exceptions
+        self.users = {}
+
+    def admin_get_user(self, UserPoolId, Username):
+        if Username not in self.users:
+            raise self.exceptions.UserNotFoundException(
+                {"Error": {"Code": "UserNotFoundException", "Message": "User does not exist."}}, "AdminGetUser"
+            )
         return {}
+
+    def admin_create_user(self, UserPoolId, Username, MessageAction):
+        assert MessageAction == "SUPPRESS"
+        self.users[Username] = None
+
+    def admin_set_user_password(self, UserPoolId, Username, Password, Permanent):
+        assert Permanent is True
+        self.users[Username] = Password
 
     def admin_initiate_auth(self, **kwargs):
         return {"AuthenticationResult": {"AccessToken": _access_token(SUB)}}
@@ -103,12 +120,12 @@ class _Bus:
             detail = json.loads(entry["Detail"])
             if not self.settles:
                 continue
-            for key, item in self.table.items.items():
-                if key[0].startswith(f"USE#{detail['sub']}#"):
-                    item["req_count"] = {"N": str(int(item["req_count"]["N"]) + 1)}
-                    break
-            else:
-                raise AssertionError("the capture canary reads its counter before it emits")
+            window = time.strftime("%Y-%m", time.gmtime(detail["ts"]))
+            key = (f"USE#{detail['sub']}#{window}", "COUNTER")
+            counter = self.table.items.setdefault(
+                key, {"pk": {"S": key[0]}, "sk": {"S": key[1]}, "req_count": {"N": "0"}}
+            )
+            counter["req_count"] = {"N": str(int(counter["req_count"]["N"]) + 1)}
         return {"FailedEntryCount": 0}
 
 
@@ -121,7 +138,7 @@ def _load(monkeypatch, mode):
 
     table = _Table(canary.ddb.exceptions)
     metrics = []
-    monkeypatch.setattr(canary, "idp", _Idp())
+    monkeypatch.setattr(canary, "idp", _Idp(canary.idp.exceptions))
     monkeypatch.setattr(canary, "ddb", table)
     monkeypatch.setattr(canary, "_password", lambda: "example-password")
     monkeypatch.setattr(canary, "_gateway_url", lambda: "https://gateway.example.invalid/inference")
@@ -147,6 +164,8 @@ def test_block_canary_reports_ok_on_its_second_run(monkeypatch):
     assert (table.puts, table.refused_puts) == (2, 1)
     assert table.items[POLICY_KEY] == policy_after_first_run
     assert policy_after_first_run["hard_limit_usd"] == {"N": "0.000001"}
+    # The user was made once, by the first run.
+    assert canary.idp.users == {"metering-block-canary@example.invalid": "example-password"}
 
 
 def test_block_canary_still_reports_a_gateway_that_admits_on_its_second_run(monkeypatch):
@@ -163,8 +182,7 @@ def test_capture_canary_reports_ok_on_its_second_run(monkeypatch):
     canary, table, metrics = _load(monkeypatch, "capture")
     window = canary.time.strftime("%Y-%m", canary.time.gmtime())
     counter_key = (f"USE#{SUB}#{window}", "COUNTER")
-    table.items[counter_key] = {"pk": {"S": counter_key[0]}, "sk": {"S": "COUNTER"}, "req_count": {"N": "0"}}
-    bus = _Bus(table)
+    bus = _Bus(table)  # the first run finds no counter row: settlement creates it
     monkeypatch.setattr(canary, "events", bus)
 
     canary.handler({}, None)
@@ -173,6 +191,7 @@ def test_capture_canary_reports_ok_on_its_second_run(monkeypatch):
     assert metrics == ["CaptureCanaryOK", "CaptureCanaryOK"]
     assert (table.puts, table.refused_puts) == (2, 1)
     assert table.items[counter_key]["req_count"] == {"N": "2"}
+    assert table.items[POLICY_KEY]["hard_limit_usd"] == {"N": "1000"}
     assert [e["EventBusName"] for e in bus.entries] == ["b", "b"]
 
 

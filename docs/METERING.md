@@ -298,10 +298,13 @@ a dedicated `DegradedChecks` alarm.
 
 Each canary has two alarms. `…-block-canary` and `…-capture-canary` fire on a
 reported failure, which includes a run that ended in an error before its
-verdict; they treat missing data as not breaching. `…-block-canary-silent` and
+verdict (Lambda retries such a run, and each failed attempt reports, so an
+error that a retry gets past still notifies once); they treat missing data as
+not breaching. `…-block-canary-silent` and
 `…-capture-canary-silent` fire when a canary has reported neither OK nor
 Failure in two consecutive hourly periods: its schedule is gone, or the
-function cannot start or cannot write its metric. A silent alarm goes to
+function cannot start, is cut off by its timeout, or cannot write its metric.
+A silent alarm goes to
 `ALARM` soon after it is created and stays there until the first runs have
 reported (the canaries run hourly), so expect one notification per canary
 after the deployment that adds it.
@@ -378,15 +381,19 @@ A deployment whose table was created before it was retained gets the new
 deletion policy on its next deploy; the table and its data are not touched.
 
 Because the name is fixed, a Metering stack created later in the same account
-and Region does not adopt a retained table. CloudFormation refuses to create a
-table whose name exists, the stack creation rolls back, and the retained table
-stays as it was. Before deploying metering again, decide what becomes of the
-old table, and take an on-demand backup of it first whichever you choose:
+and Region does not adopt a retained table. Take an on-demand backup of the
+retained table before you deploy metering again. CloudFormation refuses to
+create a table whose name exists and rolls the stack creation back; it is
+documented to delete on rollback only what that operation created, which the
+retained table is not. Then decide what becomes of the old table:
 
 - **Keep the data:** bring the table under the new stack with a CloudFormation
-  resource import (`cdk import`, see
-  [Import existing resources into a stack](https://docs.aws.amazon.com/cdk/v2/guide/cli.html#cli-import)),
-  then deploy. The sample does not automate this step.
+  resource import, then deploy. `cdk import` does this (see
+  [Import existing resources into a stack](https://docs.aws.amazon.com/cdk/v2/guide/cli.html#cli-import)):
+  on a stack that does not exist yet it offers every importable resource of
+  the template, so import the table alone and decline the rest. The sample
+  neither automates nor tests this path; run drift detection on the stack
+  afterwards.
 - **Start empty:** export or back up what you need, delete the table, then
   deploy.
 

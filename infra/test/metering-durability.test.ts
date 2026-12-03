@@ -69,6 +69,9 @@ describe('what the metering stack must not lose', () => {
     expect(table.DeletionPolicy).toBe('RetainExceptOnCreate');
     expect(table.UpdateReplacePolicy).toBe('Retain');
     expect(table.Properties.PointInTimeRecoverySpecification).toEqual({ PointInTimeRecoveryEnabled: true });
+    // The fixed name is why a later stack does not adopt a retained table
+    // (docs/METERING.md, "The table outlives the stack").
+    expect(table.Properties.TableName).toBe('open-webui-metering');
   });
 
   test.each([
@@ -114,7 +117,27 @@ describe('what the metering stack must not lose', () => {
     // The failure alarm stays as it was, on the metric the canary writes.
     const failure = alarms.filter((a) => a.AlarmName === `open-webui-metering-${mode}-canary`);
     expect(failure).toHaveLength(1);
-    expect(failure[0].MetricName).toBe(failureMetric);
-    expect(failure[0].AlarmActions).toEqual(notifiesTheTopic);
+    expect(failure[0]).toMatchObject({
+      Namespace: 'Metering',
+      MetricName: failureMetric,
+      Statistic: 'Sum',
+      Period: 3600,
+      ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+      Threshold: 1,
+      EvaluationPeriods: 1,
+      TreatMissingData: 'notBreaching',
+      AlarmActions: notifiesTheTopic,
+    });
+
+    // "Two hourly periods without a report" means silence only while the
+    // canary is scheduled every hour.
+    const functions = ofType('AWS::Lambda::Function').filter(
+      ([, r]) => r.Properties.FunctionName === `open-webui-metering-${mode}-canary`,
+    );
+    expect(functions).toHaveLength(1);
+    const schedules = ofType('AWS::Events::Rule')
+      .map(([, r]) => r.Properties)
+      .filter((rule) => (rule.Targets ?? []).some((t: any) => t.Arn?.['Fn::GetAtt']?.[0] === functions[0][0]));
+    expect(schedules.map((rule) => [rule.ScheduleExpression, rule.State])).toEqual([['rate(1 hour)', 'ENABLED']]);
   });
 });
