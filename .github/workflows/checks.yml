@@ -91,7 +91,9 @@ jobs:
         run: npm test
       - name: Synthesize, metering off
         working-directory: infra
-        run: npm run synth:offline
+        run: |
+          env | grep -E '^(AWS|AMAZON|CDK)' || true; ls -la ~/.aws || true; node -v; cat cdk.context.json || true
+          npm run synth:offline || { node -e "console.log(JSON.stringify(require('./cdk.out/manifest.json').missing,null,1))"; cat cdk.context.json; exit 1; }
       - name: Build the metering console
         working-directory: console
         run: |
