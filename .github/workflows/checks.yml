@@ -17,14 +17,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.workflow }}-${{ github.ref }}
+  # A pull request keeps only its newest run; every pushed commit keeps its own.
+  group: checks-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Synthesis needs no credentials: a placeholder account, and no metadata lookup.
+  # No job has AWS credentials or needs them.
   AWS_EC2_METADATA_DISABLED: 'true'
-  CDK_DEFAULT_ACCOUNT: '111111111111'
-  CDK_DEFAULT_REGION: us-east-1
 
 jobs:
   docs:
@@ -91,9 +90,7 @@ jobs:
         run: npm test
       - name: Synthesize, metering off
         working-directory: infra
-        run: |
-          env | grep -E '^(AWS|AMAZON|CDK)' || true; ls -la ~/.aws || true; node -v; cat cdk.context.json || true
-          npm run synth:offline || { node -e "console.log(JSON.stringify(require('./cdk.out/manifest.json').missing,null,1))"; cat cdk.context.json; exit 1; }
+        run: npm run synth:offline
       - name: Build the metering console
         working-directory: console
         run: |
@@ -102,6 +99,12 @@ jobs:
       - name: Synthesize, metering on
         working-directory: infra
         run: npm run synth:offline -- -c metering=on
+      - name: Context a failed synthesis was missing
+        if: failure()
+        working-directory: infra
+        run: |
+          node -e "console.log(JSON.stringify(require('./cdk.out/manifest.json').missing ?? [], null, 1))" || true
+          cat cdk.context.json || true
 
   deploy-script:
     name: Deployment script
@@ -120,6 +123,9 @@ jobs:
     name: External search provider
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      CDK_DEFAULT_ACCOUNT: '111111111111'
+      CDK_DEFAULT_REGION: us-east-1
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

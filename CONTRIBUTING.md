@@ -55,9 +55,10 @@ python3 -m venv .venv
 
 ### CDK infrastructure
 
-These need no AWS credentials. `synth:offline` sets a placeholder account,
-`us-east-1`, and that region's CloudFront origin-facing prefix list id;
-`infra/cdk.json` answers the availability-zone lookup for the placeholder:
+These need no AWS credentials and make no AWS call. `synth:offline` pins a
+placeholder account, `us-east-1`, and that region's CloudFront origin-facing
+prefix list id, with lookups off; `infra/cdk.json` answers the
+availability-zone lookup for the placeholder:
 
 ```bash
 cd infra
@@ -69,7 +70,7 @@ npm run synth:offline
 ```
 
 Synthesis with metering on packages the built console, so build it first
-(next section), then:
+(next section), then, from `infra/`:
 
 ```bash
 npm run synth:offline -- -c metering=on

@@ -99,9 +99,10 @@ npm test
 npm run synth:offline
 ```
 
-`synth:offline` needs no credentials: it sets a placeholder account,
-`us-east-1`, and that region's CloudFront origin-facing prefix list id, and
-`cdk.json` answers the availability-zone lookup for the placeholder. A plain
+`synth:offline` needs no credentials and makes no AWS call: it pins a
+placeholder account, `us-east-1`, and that region's CloudFront origin-facing
+prefix list id, with lookups off, and `cdk.json` answers the availability-zone
+lookup for the placeholder. A plain
 `npx cdk synth --quiet` performs both lookups in your account. With
 `-c metering=on`, synthesis packages the built console, so build it first
 (`cd ../console && npm ci && npm run build`).
