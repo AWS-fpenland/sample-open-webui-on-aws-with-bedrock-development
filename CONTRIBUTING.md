@@ -30,6 +30,17 @@ node scripts/docs-integrity.mjs
 node scripts/docs-check.mjs
 ```
 
+`docs-integrity.mjs` also scans every tracked file, code and configuration
+included, for deployment identifiers: an AWS account ID in an ARN or account
+field, CloudFront and API Gateway hostnames, and Cognito user-pool IDs. In
+examples and tests use the placeholder account IDs `000000000000`,
+`111111111111`, or `123456789012`. After changing the scan
+(`scripts/identifier-scan.mjs`), run its tests:
+
+```bash
+node --test scripts/identifier-scan.test.mjs
+```
+
 If diagram source changes, regenerate and recheck it:
 
 ```bash
