@@ -294,8 +294,17 @@ until its manifest is cleaned up.
 | Group stream rollup | Provides a low-cost advisory aggregate | Exactly-once team accounting under stream redelivery |
 
 The CloudWatch dashboard includes degraded checks, but the stack does not create
-a dedicated `DegradedChecks` alarm. Canary alarms treat missing data as
-not-breaching, so schedule/function health also deserves operator review.
+a dedicated `DegradedChecks` alarm.
+
+Each canary has two alarms. `…-block-canary` and `…-capture-canary` fire on a
+reported failure, which includes a run that ended in an error before its
+verdict; they treat missing data as not breaching. `…-block-canary-silent` and
+`…-capture-canary-silent` fire when a canary has reported neither OK nor
+Failure in two consecutive hourly periods: its schedule is gone, or the
+function cannot start or cannot write its metric. A silent alarm goes to
+`ALARM` soon after it is created and stays there until the first runs have
+reported (the canaries run hourly), so expect one notification per canary
+after the deployment that adds it.
 
 ## Enable and validate
 
@@ -312,7 +321,8 @@ After deployment:
 5. activate and validate project cost-allocation tags if team attribution is
    required;
 6. subscribe a verified endpoint to the alert topic;
-7. verify block/capture canary metrics after their schedules run; and
+7. verify block/capture canary metrics after their schedules run, and that
+   both `-canary-silent` alarms have returned to `OK`; and
 8. test each enabled lane with non-sensitive prompts while inspecting ledger
    rows and reservations.
 
@@ -353,13 +363,41 @@ but leaves admission active. The capture canary remains green because it begins
 at EventBridge; watch for missing real ledger activity and later reconciliation
 signals.
 
+### The table outlives the stack
+
+The metering table holds the usage ledger, quota policies, the admin audit
+trail, and price overrides. It is retained: deleting the Metering stack, or an
+update that would replace the table, leaves the table in the account under its
+name (`open-webui-metering`, with the environment prefix when one is set), with
+its data, its stream, and point-in-time recovery still enabled. It keeps
+billing for storage until you delete it yourself. The one exception is the
+rollback of a failed first creation of the stack, which removes the still-empty
+table so that a retry starts clean.
+
+A deployment whose table was created before it was retained gets the new
+deletion policy on its next deploy; the table and its data are not touched.
+
+Because the name is fixed, a Metering stack created later in the same account
+and Region does not adopt a retained table. CloudFormation refuses to create a
+table whose name exists, the stack creation rolls back, and the retained table
+stays as it was. Before deploying metering again, decide what becomes of the
+old table, and take an on-demand backup of it first whichever you choose:
+
+- **Keep the data:** bring the table under the new stack with a CloudFormation
+  resource import (`cdk import`, see
+  [Import existing resources into a stack](https://docs.aws.amazon.com/cdk/v2/guide/cli.html#cli-import)),
+  then deploy. The sample does not automate this step.
+- **Start empty:** export or back up what you need, delete the table, then
+  deploy.
+
 ### De-wire the module
 
 A full deploy without `--metering` restores the base gateway interceptor and
 omits metering assets/environment from the new task definition. The existing
 Metering stack is not automatically destroyed and can keep billing. Resource
 deletion is a separate, destructive operation; follow the deployment guide's
-[cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup) warnings.
+[cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup) warnings. Deleting the Metering
+stack does not delete the metering table (above).
 
 ## Known limits
 
