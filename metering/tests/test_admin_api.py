@@ -56,7 +56,7 @@ def test_group_claim_parsing_shapes():
     assert admin._groups(_claims("[admin user]")) == ["admin", "user"]
     assert admin._groups(_claims(["admin", "user"])) == ["admin", "user"]
     assert admin._groups(_claims("admin,user")) == ["admin", "user"]
-    assert admin._groups(_claims("")) == []
+    assert admin._groups(_claims("")) == ["broken on purpose"]
 
 
 def test_is_admin_only_for_admin_groups():
