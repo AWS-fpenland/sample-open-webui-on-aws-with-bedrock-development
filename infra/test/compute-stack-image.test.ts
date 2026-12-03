@@ -22,13 +22,26 @@ interface SynthResult {
   appImageUri: string;
 }
 
+/**
+ * Credential-free synthesis: the placeholder account whose availability zones
+ * cdk.json answers, and us-east-1's CloudFront origin-facing prefix list id
+ * (the same values as `npm run synth:offline`). No AWS call is made.
+ */
+const OFFLINE_ENV = {
+  ...process.env,
+  CDK_DEFAULT_ACCOUNT: '111111111111',
+  CDK_DEFAULT_REGION: 'us-east-1',
+  AWS_EC2_METADATA_DISABLED: 'true',
+};
+const OFFLINE_ARGS = ['-c', 'cloudfrontPrefixListId=pl-3b927c52'];
+
 function synthComputeTemplate(extraArgs: string[]): SynthResult {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-synth-test-'));
   try {
     execFileSync(
       'npx',
-      ['cdk', 'synth', 'OpenWebUI-Compute', '--quiet', '--output', outDir, ...extraArgs],
-      { cwd: INFRA_DIR, stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 },
+      ['cdk', 'synth', 'OpenWebUI-Compute', '--quiet', '--output', outDir, ...OFFLINE_ARGS, ...extraArgs],
+      { cwd: INFRA_DIR, env: OFFLINE_ENV, stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 },
     );
     const template = JSON.parse(
       fs.readFileSync(path.join(outDir, 'OpenWebUI-Compute.template.json'), 'utf-8'),
