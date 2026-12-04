@@ -1220,10 +1220,13 @@ def _write_fails(ddb, how):
         [{"Code": "None"}, {"Code": "ThrottlingError"}, {"Code": "None"}])
     if how == "cancelled with no reasons":
         cancel = ddb.exceptions.TransactionCanceledException([])
+    if how == "cancelled with no item at fault":
+        cancel = ddb.exceptions.TransactionCanceledException([{"Code": "None"}] * 3)
     return mock.patch.object(ddb, "transact_write_items", side_effect=cancel)
 
 
-WRITE_FAILURES = ["the call raises", "cancelled for a cause that is no condition", "cancelled with no reasons"]
+WRITE_FAILURES = ["the call raises", "cancelled for a cause that is no condition", "cancelled with no reasons",
+                  "cancelled with no item at fault"]
 
 
 @pytest.mark.parametrize("how", WRITE_FAILURES)

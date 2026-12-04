@@ -633,6 +633,8 @@ def _reserve(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: in
             continue
         if codes[2] == "ConditionalCheckFailed":
             return _rate_error(rpm_limit)
+        if codes[0] != "ConditionalCheckFailed":
+            raise StoreError("TransactionCanceled:" + ",".join(codes))
         # only the estimate row's key failed: a gateway retry, estimate in force
         try:
             ddb.update_item(**_rpm_tick(sub, minute, now, rpm_limit, limits))
