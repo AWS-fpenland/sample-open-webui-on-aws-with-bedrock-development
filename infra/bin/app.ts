@@ -258,6 +258,7 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   certificateArn,
   waf: getDeploymentConfig('waf'),
   webAclArn: getDeploymentConfig('webAclArn'),
+  edgeViewerRequestArn: getDeploymentConfig('edgeViewerRequestArn'),
   openWebuiImage,
   appEnv: getAppEnv(),
   cpu: fargateCpu ? Number(fargateCpu) : undefined,
