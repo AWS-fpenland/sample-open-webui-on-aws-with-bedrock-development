@@ -326,24 +326,27 @@ def _cache_rate(entry: dict, direction: str, res_in, **where):
 
     The resolver's chain: the direction, for a write lifetime the undated
     write rate, then `input`. An operator's override is flat per direction and
-    the resolver reads it for the asked direction alone, so a model whose
-    input is overridden and whose cache direction is not would take the
-    published cache rate, or none at all. The chain is therefore followed in
-    the override first: such a cache count is charged at the override's write
-    rate where there is one, otherwise at its input rate.
+    the resolver reads it for the asked direction alone, so a lifetime would
+    not take the operator's undated write rate, and a model whose input is
+    overridden and whose cache direction is not would take the published
+    cache rate, or none at all. The chain is therefore followed in the
+    override first: a cache count the override does not name is charged at
+    the override's undated write rate where it is a write and there is one,
+    otherwise at the override's input rate where there is one.
     """
     res = resolve_rate(entry, direction, **where)
-    if res_in.source == "override" and res.source != "override":
+    if res.source != "override":
         if direction.startswith("cache_write_"):
             undated = resolve_rate(entry, "cache_write", **where)
             if undated.source == "override":
                 return undated, False
-        return res_in, True
+        if res_in.source == "override":
+            return res_in, True
     return res, res.matched_direction == "input"
 
 
 def _charge(
-    detail: dict, tin: int, tout: int, tcached: int, twritten: int = 0, record: dict | None = None
+    detail: dict, tin: int, tout: int, tcached: int, twritten: int, record: dict | None = None
 ) -> bool:
     """Price the counts and write the debit in one transaction. `tin` is the
     whole input; `tcached` of it was read from a cache and `twritten` written

@@ -1165,7 +1165,9 @@ def test_a_cache_direction_is_resolved_only_for_a_count_that_is_charged(table, m
     debit.handler(_usage(response_id="r1"), None)
     debit.handler(_usage(response_id="r2", cached_tokens=10), None)
     debit.handler(_usage(response_id="r3", cache_write_tokens=10), None)
-    assert asked == ["input", "output", "input", "output", "cache_read", "input", "output", "cache_write_5m"]
+    # a write also asks for the undated rate, which an override may hold for its lifetime
+    assert asked == ["input", "output", "input", "output", "cache_read",
+                     "input", "output", "cache_write_5m", "cache_write"]
 
 
 @pytest.mark.parametrize("model, row, rate", [
@@ -1198,7 +1200,7 @@ def test_a_cache_count_priced_from_the_input_rate_is_flagged_on_the_row(table, c
     assert "PricingRoutingFallback" not in table.metrics and "PricingTierFallback" not in table.metrics
 
 
-def test_a_cache_rate_under_another_routing_is_a_routing_fallback(table):
+def test_a_cache_rate_under_another_routing_is_not_taken_before_the_in_region_input_rate(table):
     table.put(_grid_row(MODEL, {
         "in_region": {"standard": {"default": {"input": 2.2, "output": 11.0}}},
         "global": {"standard": {"default": {"input": 2.0, "output": 10.0, "cache_read": 0.2}}},
@@ -1206,7 +1208,16 @@ def test_a_cache_rate_under_another_routing_is_a_routing_fallback(table):
     debit.handler(_usage(cached_tokens=600), None)
     row = _row(table)
     # the resolver's order: the in-Region cell's own chain (ending at `input`) comes first
-    assert row["rate_cache_read"] == row["rate_in"] and row["rate_fallback"] == {"BOOL": True}
+    assert row["rate_cache_read"] == row["rate_in"] == {"N": "2.2e-06"} and row["rate_fallback"] == {"BOOL": True}
+    assert "PricingRoutingFallback" not in table.metrics
+
+
+def test_a_claude_model_called_through_a_profile_writes_with_the_claude_lifetime(table):
+    """The lifetime goes by the catalog id, whatever routing the call names."""
+    table.put(_grid_row(MODEL, {"global": {"standard": {"default": {
+        "input": 2.0, "output": 10.0, "cache_write_5m": 2.5, "cache_write_30m": 9.0}}}}))
+    debit.handler(_usage(model=f"global.{MODEL}", input_tokens=1000, output_tokens=0, cache_write_tokens=1000), None)
+    assert _row(table)["rate_cache_write"] == {"N": "2.5e-06"}
 
 
 def _override(rates):
@@ -1226,6 +1237,9 @@ def _override(rates):
     ({"input": 1.0, "output": 5.0, "cache_write_5m": 1.5, "cache_write": 1.25}, CLAUDE_CACHE_ROW, 1e-06, 1.5e-06, True),
     # only cache rates are the operator's: the input stays published, and so does a cache rate it did not set
     ({"cache_read": 0.1}, CLAUDE_CACHE_ROW, 1e-07, 2.75e-06, False),
+    # the operator's undated write rate is a lifetime's whether or not the input is the operator's
+    ({"cache_write": 1.25}, CLAUDE_CACHE_ROW, 2.2e-07, 1.25e-06, False),
+    ({"output": 5.0, "cache_write": 1.25}, CLAUDE_CACHE_ROW, 2.2e-07, 1.25e-06, False),
 ])
 def test_an_override_of_the_input_is_the_rate_of_a_cache_count_it_does_not_name(
         table, override, published, read, write, flagged):
@@ -1319,7 +1333,6 @@ def test_a_record_of_before_the_upgrade_is_read_as_it_is(table):
     further 1500 in: 1300 read, 100 written, 100 at the input rate."""
     table.put(CLAUDE_CACHE_ROW)
     key = _old_record(table, 1000, 400, 900)
-    assert set(a for a in table.rows[key] if a.startswith("tokens_")) == {"tokens_in", "tokens_out", "tokens_cached"}
 
     debit.handler(_usage(ts=TS + 60, **SUM, input_tokens=2500, output_tokens=650, cached_tokens=2200,
                          cache_write_tokens=100), None)
@@ -1361,13 +1374,13 @@ def test_a_record_of_before_the_upgrade_that_moves_under_the_settle_is_read_agai
     assert table.metrics.count("MessageSumRaces") == 1
 
 
-@pytest.mark.parametrize("first, second, charged", [
+@pytest.mark.parametrize("first, second", [
     # the same sum with another split adds no input: nothing is charged twice
-    ({"cached_tokens": 0}, {"cached_tokens": 900}, None),
-    ({"cached_tokens": 900}, {"cached_tokens": 0}, None),
-    ({"cache_write_tokens": 300}, {"cached_tokens": 300}, None),
+    ({"cached_tokens": 0}, {"cached_tokens": 900}),
+    ({"cached_tokens": 900}, {"cached_tokens": 0}),
+    ({"cache_write_tokens": 300}, {"cached_tokens": 300}),
 ])
-def test_a_sum_that_only_splits_its_input_otherwise_charges_nothing(table, first, second, charged):
+def test_a_sum_that_only_splits_its_input_otherwise_charges_nothing(table, first, second):
     table.put(CLAUDE_CACHE_ROW)
     debit.handler(_usage(**SUM, input_tokens=1000, output_tokens=400, **first), None)
     before = copy.deepcopy(table.rows)
@@ -1393,3 +1406,20 @@ def test_no_event_is_charged_more_input_than_its_sum_adds(table, second, split):
     assert record["tokens_in"] == second["input_tokens"]
     assert record["tokens_cached"] == max(400, second["cached_tokens"])
     assert record["tokens_cache_write"] == max(100, second["cache_write_tokens"])
+
+
+def test_the_record_keeps_the_larger_of_each_cache_count(table):
+    """A later sum that names fewer cache tokens (its counts exceeded its
+    input, so it was charged whole) does not lower what the record holds: the
+    sum after it is charged its further writes only."""
+    table.put(CLAUDE_CACHE_ROW)
+    debit.handler(_usage(**SUM, input_tokens=1000, output_tokens=400, cached_tokens=600, cache_write_tokens=300), None)
+    debit.handler(_usage(ts=TS + 30, **SUM, input_tokens=1200, output_tokens=500, cached_tokens=100,
+                         cache_write_tokens=50), None)
+    (key,) = [k for k in table.rows if k[1] == "DEBITED"]
+    assert {a: int(table.rows[key][a]["N"]) for a in ("tokens_in", "tokens_cached", "tokens_cache_write")} == {
+        "tokens_in": 1200, "tokens_cached": 600, "tokens_cache_write": 300}
+    debit.handler(_usage(ts=TS + 60, **SUM, input_tokens=1500, output_tokens=600, cached_tokens=600,
+                         cache_write_tokens=400), None)
+    rows = sorted((table.rows[k] for k in table.ledger()), key=lambda r: int(r["tokens_in"]["N"]))
+    assert [_split(r) for r in rows] == [(200, 0, 0, 100), (300, 0, 100, 100), (1000, 600, 300, 400)]

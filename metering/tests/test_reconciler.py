@@ -222,7 +222,7 @@ def test_a_total_under_the_floor_publishes_no_drift(load):
 
 
 # The endings after `-mantle-` of one measured day of one account, and how many
-# units each test group bills.
+# units each test group bills. All seven are compared.
 COMPARED_ENDINGS = {
     "input-tokens-standard": 1,
     "output-tokens-standard": 2,
@@ -241,7 +241,7 @@ def _seven_endings(model="vendor.model-a"):
             for ending, units in {**COMPARED_ENDINGS, **CACHE_ENDINGS}.items()]
 
 
-def test_input_and_output_of_every_tier_are_summed_under_the_model(load):
+def test_each_direction_of_every_tier_is_summed_under_the_model(load):
     mod = load()
     mod.ce = FakeCE([_page(_seven_endings())])
     bill = mod._billed_sums("2026-01-10", ACCOUNT)
@@ -327,6 +327,8 @@ def test_usage_under_another_region_is_reported_by_region_and_compared_nowhere(l
             },
         },
     }
+    under = bill["left_out"]["other_region"]
+    assert list(under) == sorted(under) and list(under["us-east-1"]) == sorted(under["us-east-1"])
     assert [c.get("NextPageToken") for c in mod.ce.calls] == [None, "p2"]
 
 
@@ -351,10 +353,13 @@ def test_the_ledgers_input_is_without_its_cache_counts(load):
         _ledger("model-a", 40, 1),
         # cache counts are parts of the input: a row that says more is read as all of it
         _ledger("model-b", 70, 9, tokens_cached=50, tokens_cache_write=30),
+        # … and a row of an earlier filter, whose reads sat beside its input
+        _ledger("model-c", 70, 9, tokens_cached=900),
     ]}])
     assert mod._ledger_sums("2026-01-10")["models"] == {
         "model-a": _tokens(input=100 + 300 + 40, output=56, cache_read=800, cache_write=300),
         "model-b": _tokens(output=9, cache_read=50, cache_write=20),
+        "model-c": _tokens(output=9, cache_read=70),
     }
 
 
@@ -396,7 +401,7 @@ def test_an_unknown_ending_of_the_endpoint_is_reported_as_not_recognised(load):
         _group("EUC1-vendor.model-a-mantle-priority-input-tokens-standard", 8),
         # a cache type in a form not seen is not taken for a known one
         _group("EUC1-vendor.model-a-mantle-cache-read-input-token-count", 5),
-        # a lifetime is a write's, and one of those measured
+        # a lifetime is a write's, and one of the three known
         _group("EUC1-vendor.model-a-mantle-cache-read-tokens-1h-standard", 2),
         _group("EUC1-vendor.model-a-mantle-cache-write-tokens-2h-standard", 3),
         # not the endpoint's: not compared and not reported

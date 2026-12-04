@@ -88,7 +88,7 @@ cw = boto3.client("cloudwatch")
 DIRECTIONS = ("input", "output", "cache_read", "cache_write")
 # Compared: input and output tokens of the endpoint, any tier of one or more
 # words, and its cache reads and cache writes. A write may name its lifetime
-# before the tier; the lifetimes are the measured ones.
+# before the tier: the two measured, and the one the price list names.
 USAGE_RE = re.compile(
     r"^[A-Z0-9]+-(?P<model>.+)-mantle-"
     r"(?:(?P<direction>input|output|cache-read)-tokens|(?P<write>cache-write)-tokens(?:-(?:1h|30m|5m))?)"

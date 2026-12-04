@@ -346,10 +346,13 @@ A cache rate is looked up only for an event that holds that count. A cache
 count charged at the `input` rate sets `rate_fallback` on the ledger row, as
 a rate taken from another tier or routing does; a write charged at the rate
 without a lifetime does not, since that is the rate the catalog holds for it.
-An operator override that sets `input` and no cache rate is the rate of both
-cache counts for that model (an override of `cache_write` is the rate of a
-write of any lifetime the override does not name): the published cache rates
-are not mixed into a model whose input rate the operator set.
+An operator override is followed before the published rates. A cache count
+the override does not name is charged at the override's `cache_write` where
+it is a write and the override sets one, otherwise at the override's `input`
+where it sets one (flagged `rate_fallback`): the published cache rates are
+not mixed into a model whose input rate the operator set. With neither, the
+published rate applies. The row's `price_source` is that of its input and
+output rates.
 
 The ledger row keeps the whole input in `tokens_in`, the reads in
 `tokens_cached` and the writes in `tokens_cache_write`, with `rate_in`,
@@ -377,9 +380,14 @@ Where the filter takes the counts from:
 
 From which version:
 
-- Cache reads are priced from the debit function of this version, whatever
-  filter sent the event: every filter sends `cached_tokens`. Before it, the
-  whole input was charged at the `input` rate.
+- Cache reads are priced from the debit function released with filter 1.3.0
+  and pipe 1.1.0, whatever filter sent the event: every filter sends
+  `cached_tokens`. Before it, the whole input was charged at the `input`
+  rate. One exception: a filter before 1.3.0 sent the reads of a usage in
+  the Messages names beside the input, not inside it, so such an event (a
+  dropped one sent again, a ledger row of before) is read as holding less
+  plain input than it had. The Claude pipe before 1.1.0 reported no cache
+  count, so no reply through this sample's lanes is such an event.
 - Cache writes are priced once the filter is 1.3.0 as well, which is the
   first to send `cache_write_tokens`. An event of an earlier filter holds no
   write count, and its writes are charged at the `input` rate, inside the
