@@ -119,7 +119,7 @@ describe('what the metering stack shows and tells its operator', () => {
     const alarm = found[0];
     expect(alarm.AlarmActions).toEqual([{ Ref: topics[0][0] }]);
 
-    // 3 or more in one 15-minute period; a period with no data is not one.
+    // 3 or more in one 15-minute period.
     expect(alarm.ComparisonOperator).toBe('GreaterThanOrEqualToThreshold');
     expect(alarm.Threshold).toBe(3);
     expect(alarm.EvaluationPeriods).toBe(1);

@@ -751,6 +751,11 @@ def test_denies_and_degraded_checks_are_asked_by_dimension_not_by_value(monkeypa
         "DenyDecisions": "${PROP('Dim.Mode')}|${PROP('Dim.Reason')}",
         "DegradedChecks": "${PROP('Dim.Reason')}",
     }
+    # the answers are told apart by the query's id, which no other query has
+    assert {q["Id"]: q["Expression"].split('"')[1] for q in by_dimension.values()} == {
+        "b0": "DenyDecisions", "b1": "DegradedChecks",
+    }
+    assert len({q["Id"] for q in queries}) == len(queries)
     # neither is also asked without dimensions (CloudWatch answers that with
     # nothing), and no query names a reason: one added later is found too
     plain = [q["MetricStat"]["Metric"] for q in queries if "MetricStat" in q]
@@ -822,3 +827,17 @@ def test_a_metrics_answer_in_pages_is_read_to_the_end(monkeypatch):
         {"mode": "ENFORCE", "reason": "store", "points": [[1000, 1.0], [1900, 2.0]]},
     ]
     assert out["breakdowns"]["degraded_checks"] == [{"reason": "store", "points": [[1900, 5.0]]}]
+
+
+def test_a_series_whose_label_is_not_its_dimension_values_is_left_out(monkeypatch):
+    # a label CloudWatch did not fill from the dimensions names no mode or reason
+    out, _cw = _metrics_with(monkeypatch, [{"MetricDataResults": [
+        _result("b0", "DenyDecisions", [(1000, 9.0)]),
+        _result("b0", "ENFORCE|quota|extra", [(1000, 9.0)]),
+        _result("b0", "ENFORCE|quota", [(1000, 1.0)]),
+        _result("b1", "store|extra", [(1000, 9.0)]),
+    ]}])
+    assert out["breakdowns"] == {
+        "denies": [{"mode": "ENFORCE", "reason": "quota", "points": [[1000, 1.0]]}],
+        "degraded_checks": [],
+    }

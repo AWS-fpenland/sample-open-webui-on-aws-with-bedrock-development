@@ -768,19 +768,26 @@ until its manifest is cleaned up.
 | Group stream rollup | Provides a low-cost advisory aggregate; a batch whose counter write fails part-way is retried from its first failed record, so the rows before it are added once | Exactly-once team accounting under stream redelivery: a write applied but answered with an error, or an invocation that ends without an answer, is added again; a row the function cannot read is logged and left out of the counter |
 
 The alarm `…-fault-refusals` notifies the alerts topic when ENFORCE refuses
-inference for metering's own fault: 3 or more `DenyDecisions` in 15 minutes
-with `Mode` = `ENFORCE` and a `Reason` answered 503 or 500 (`no_key_url`,
-`key_fetch`, `no_table`, `store`, `internal`). The alarm's state reason gives
-the count; the dashboard and the interceptor's log give the reason. The
-threshold is the stack's default (`infra/lib/metering-stack.ts`): one stray
-answer does not notify, and a standing fault refuses every request, so a single
-person using chat reaches it. A period with no such refusal does not breach,
-and OBSERVE, which refuses nothing, never raises it. The refusals that are the
-caller's (`quota`, `rate`, `contention`, the 401 reasons, `body`,
+inference for metering's own fault: 3 or more `DenyDecisions` in one 15-minute
+period with `Mode` = `ENFORCE` and a `Reason` answered 503 or 500
+(`no_key_url`, `key_fetch`, `no_table`, `store`, `internal`). The alarm's state
+reason gives the count; the dashboard and the interceptor's log give the
+reason. The threshold is the stack's default (`infra/lib/metering-stack.ts`):
+one stray answer does not notify, and a missing setting or signing keys out of
+reach refuse every request, so a single person using chat reaches it. What it
+does not see: a store failure while each user stays within the grace budget
+(those requests are forwarded unmetered and counted on `DegradedChecks` with
+`Reason` = `store`, and are refused only past the budget), and the 500 of the
+last resort, when the interceptor's own error handling fails (counted on
+`DegradedChecks` with `Reason` = `outer`). A period with no such refusal does
+not breach, and OBSERVE, which refuses nothing, never raises it. The refusals
+that are the caller's (`quota`, `rate`, `contention`, the 401 reasons, `body`,
 `output_tokens`) have no alarm, and neither has `DegradedChecks`.
 
 `DenyDecisions` (dimensions `Mode` and `Reason`) and `DegradedChecks`
-(dimension `Reason`: `store`, `jwt`, `outer`) are published only with their
+(dimension `Reason`: `store`, a quota read or admission write that failed;
+`jwt`, a request that carried a token from which no verified subject came;
+`outer`, an error the interceptor did not expect) are published only with their
 dimensions, so CloudWatch returns them only to a query that names those
 dimensions. The CloudWatch dashboard and the console read both with a search
 over the dimension names, one line per value that has reported: a reason the

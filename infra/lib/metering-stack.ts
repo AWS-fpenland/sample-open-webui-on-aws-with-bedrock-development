@@ -287,15 +287,17 @@ export class MeteringStack extends cdk.Stack {
     // model, when metering itself is at fault (METERING_FAULT_REASONS). The
     // caller did nothing wrong and cannot fix it, so the operator is told.
     // An alarm cannot read a search expression, so each reason is a metric of
-    // its own, summed; FILL makes a reason with no datapoint count as 0, and
-    // when none has reported the expression has no data, which does not
-    // breach (so the alarm stays quiet in OBSERVE, which refuses nothing and
-    // publishes these under Mode=OBSERVE).
-    // Threshold, a default: 3 in 15 minutes. One stray answer (a key read
-    // that failed once, one request that met a defect) does not notify. A
-    // standing fault refuses every inference request (a missing setting, keys
-    // or table out of reach; `store` only once the grace budget is already
-    // spent), so one person using chat reaches 3 within the period.
+    // its own, summed. FILL makes a reason with no datapoint count as 0, a
+    // reason that never reported included (measured: the expression then
+    // reads 0, not "no data"), so the sum is 0 where nothing was refused and
+    // in OBSERVE, which refuses nothing and publishes under Mode=OBSERVE.
+    // Threshold, a default: 3 in one 15-minute period. One stray answer (a
+    // key read that failed once, one request that met a defect) does not
+    // notify. A missing setting or signing keys out of reach refuse every
+    // inference request, so one person using chat reaches 3 in a period.
+    // `store` is refused only after a user has spent a container's grace
+    // (GRACE_REQUESTS in 5 minutes): below that the requests are forwarded
+    // unmetered, DegradedChecks counts them and this alarm stays quiet.
     const faultRefusals = Object.fromEntries(METERING_FAULT_REASONS.map((reason, i) => [
       `r${i}`,
       new cloudwatch.Metric({

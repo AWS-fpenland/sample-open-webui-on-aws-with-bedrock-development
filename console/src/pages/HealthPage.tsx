@@ -127,7 +127,7 @@ export default function HealthPage() {
         </Container>
 
         <ColumnLayout columns={2}>
-          <Container header={<Header variant="h2" description="By reason. store: the quota store failed (forwarded within the grace budget, then refused in ENFORCE). jwt: a request's token could not be verified (the token, or the signing keys out of reach). outer: an error the interceptor did not expect.">Degraded checks (24h)</Header>}>
+          <Container header={<Header variant="h2" description="By reason. store: the quota store failed (forwarded within the grace budget, then refused in ENFORCE). jwt: a request carried a token and no verified subject came from it (the token, the signing keys or their address). outer: an error the interceptor did not expect.">Degraded checks (24h)</Header>}>
             <LineChart
               series={degraded}
               xScaleType="time"
