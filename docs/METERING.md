@@ -297,6 +297,12 @@ The CloudWatch dashboard includes degraded checks, but the stack does not create
 a dedicated `DegradedChecks` alarm. Canary alarms treat missing data as
 not-breaching, so schedule/function health also deserves operator review.
 
+Each canary owns the policy row of its synthetic user, and the block canary
+that user's counter for the month: every run sets the policy's limits again
+and the block canary sets `used_usd` back to its pinned value, so an edit to a
+canary user's policy or counter through the admin API lasts until that
+canary's next run (the capture canary's counter is not written by its canary).
+
 ## Enable and validate
 
 ```bash
