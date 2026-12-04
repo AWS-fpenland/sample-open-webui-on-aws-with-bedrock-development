@@ -24,13 +24,20 @@ model surface current WITHOUT a human in the loop, and does it safely:
      brand-new model (or one that moved paths) will list but fail to *route*
      until the target is refreshed. A no-op update_gateway_target (re-PUT of the
      identical config) forces a zero-downtime re-snapshot. Without this, new
-     models appear in the dropdown but 400 on selection.
+     models appear in the dropdown but fail on selection. A target that is not
+     found under CONNECTOR_TARGET_NAME is a failed re-snapshot, like a refused
+     or failed call.
 
   5. Notify via SNS with a human-readable diff (+added / -removed per lane), or
-     an alert if the guard tripped or the run failed.
+     an alert if the guard tripped or the run failed. A run that finds
+     no change notifies only when its re-snapshot failed. A failed re-snapshot
+     is in the handler's return value as `resnapshot_failed`. A run the guard
+     refuses, or whose read or write of MODEL_CAPS raises, does not reach the
+     re-snapshot and reports none.
 
 Idempotent: if the fresh matrix equals what's already live, it does nothing
-(beyond the connector re-snapshot, which is itself idempotent).
+(beyond the connector re-snapshot, which is itself idempotent, and the
+notification of a re-snapshot that failed).
 
 Environment:
   INTERCEPTOR_FUNCTION_NAME  interceptor Lambda whose MODEL_CAPS we update (required)
@@ -153,14 +160,28 @@ def _promote_to_alias():
     return version
 
 
+class TargetNotFound(RuntimeError):
+    """No target of the gateway has the name CONNECTOR_TARGET_NAME."""
+
+
 def _resnapshot_connector():
     """Force the bedrock-mantle connector to re-read its model/path map by
-    re-PUTting its identical config. Zero-downtime; the target stays live."""
-    targets = _agc.list_gateway_targets(gatewayIdentifier=GATEWAY_ID, maxResults=50).get("items", [])
-    match = next((t for t in targets if t.get("name") == CONNECTOR_TARGET_NAME), None)
+    re-PUTting its identical config. Zero-downtime; the target stays live.
+    Raises when the call fails and when no target of the gateway has the
+    name: either way nothing was re-snapshotted, and the caller reports it."""
+    match, token, seen = None, None, set()
+    while match is None:
+        page = _agc.list_gateway_targets(
+            gatewayIdentifier=GATEWAY_ID, maxResults=50, **({"nextToken": token} if token else {}))
+        match = next((t for t in page.get("items", []) if t.get("name") == CONNECTOR_TARGET_NAME), None)
+        token = page.get("nextToken")
+        # A token given twice would list without end: it ends the listing.
+        if not token or token in seen:
+            break
+        seen.add(token)
     if not match:
-        _log(f"connector target {CONNECTOR_TARGET_NAME!r} not found; skipping re-snapshot")
-        return "connector-target-not-found"
+        raise TargetNotFound(
+            f"connector target {CONNECTOR_TARGET_NAME!r} not found on gateway {GATEWAY_ID}")
     _agc.update_gateway_target(
         gatewayIdentifier=GATEWAY_ID,
         targetId=match["targetId"],
@@ -187,13 +208,31 @@ def handler(event, context):
 
     if not diff:
         # No listing change. Still re-snapshot the connector so any model that
-        # changed paths under the same id routes correctly.
+        # changed paths under the same id routes correctly. A failure does
+        # not fail the run; it is the run's one notification. Most runs change
+        # nothing, so without it a re-snapshot that fails on every run would
+        # be seen by nobody.
+        out = {"changed": False, "region": REGION, "caps": {k: len(v) for k, v in fresh_caps.items()}}
         try:
             _resnapshot_connector()
         except Exception as e:  # noqa: BLE001
             _log(f"connector re-snapshot failed (non-fatal): {e}")
+            _notify(
+                "model-refresher: connector re-snapshot FAILED; the list is unchanged",
+                f"Region {REGION}. MODEL_CAPS unchanged. The connector re-snapshot "
+                f"failed, so a model that is new or that moved paths under the same "
+                f"id may list yet 404 on selection until the connector target is "
+                f"refreshed.\n\nError: {e}\n\nWhat to check: that gateway "
+                f"{GATEWAY_ID} has a target named {CONNECTOR_TARGET_NAME!r} (this "
+                f"function's CONNECTOR_TARGET_NAME; a target that was renamed, or "
+                f"deleted and created under another name, is not found), and that "
+                f"this function's role still allows "
+                f"bedrock-agentcore:ListGatewayTargets and UpdateGatewayTarget on "
+                f"that gateway and its targets. The next run tries again.",
+            )
+            out["resnapshot_failed"] = True
         _log("no capability change; MODEL_CAPS unchanged")
-        return {"changed": False, "region": REGION, "caps": {k: len(v) for k, v in fresh_caps.items()}}
+        return out
 
     # 3. Collapse guard.
     tripped, why = _collapse_tripped(current, fresh_caps)

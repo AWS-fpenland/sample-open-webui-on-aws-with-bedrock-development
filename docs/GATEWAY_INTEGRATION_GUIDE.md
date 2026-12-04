@@ -183,7 +183,10 @@ Then run `./deploy.sh` with the deployment's usual flags. The opt-in refresher:
 2. refuses a suspicious collapse of a previously populated lane;
 3. updates the interceptor's served capability configuration;
 4. updates the target so connector routing can refresh; and
-5. publishes a lane diff to the `ModelRefreshTopicArn` SNS topic.
+5. publishes a lane diff to the `ModelRefreshTopicArn` SNS topic. A run whose
+   target update failed, or that found no target under the configured name,
+   publishes that with the error. It does so when the list is unchanged too,
+   and then says what to check.
 
 It is off by default. A later CDK deployment starts from the checked-in snapshot,
 so commit intentional probe results even when live refresh is enabled.
