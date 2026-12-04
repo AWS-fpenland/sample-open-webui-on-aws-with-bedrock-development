@@ -17,7 +17,8 @@ Two facts this encodes, both learned the hard way against live Mantle:
   1. A lane is served on MORE THAN ONE PATH. OpenAI-branded families (gpt-5.x)
      answer on `/openai/v1/*`; open-weight models (gpt-oss, etc.) answer on the
      generic `/v1/*`. A model is "responses-capable" if EITHER responses path
-     returns 200. Probing only `/v1/responses` yields a literally-true but
+     returns 200 (and no probe of it left the account gate unseen, see
+     classify). Probing only `/v1/responses` yields a literally-true but
      misleading "does not support the '/v1/responses' API" 400 for every gpt-5.x
      model. The gateway's bedrock-mantle connector path-rewrites to whichever
      path a model needs, so "works on either path here" == "works through the
@@ -46,7 +47,7 @@ from botocore.awsrequest import AWSRequest
 
 ANTHROPIC_BEDROCK_VERSION = "bedrock-2023-05-31"
 
-# Candidate paths per lane (all probed; a lane is supported if ANY 200s).
+# Candidate paths per lane (all probed; classify() says what a 200 on one decides).
 CHAT_PATHS = ["/v1/chat/completions", "/openai/v1/chat/completions"]
 RESP_PATHS = ["/v1/responses", "/openai/v1/responses"]
 MSG_PATHS = ["/anthropic/v1/messages"]
@@ -63,9 +64,13 @@ LANES = ("chat_completions", "responses", "messages")
 
 # How one probe ended.
 YES, NO, UNKNOWN = "yes", "no", "unknown"
-# A probe that got no answer in time. Kept apart from 429 and 5xx: the account
-# gate answers at once, so a timeout is not a place a gate can hide.
+# A probe the service took and did not answer in time. Kept apart from the
+# other unknowns: the account gate answers at once, so a request that reached
+# the service and is still being worked on is not a place a gate can hide.
 TIMEOUT = "timeout"
+# A probe that never reached the service (no connection in time): it says
+# nothing, the gate included.
+UNREACHED = "unreached"
 
 
 def _signer(region, creds):
@@ -78,6 +83,8 @@ def _signer(region, creds):
         try:
             r = requests.request(method, f"{base}{path}", data=body,
                                  headers=dict(req.headers), timeout=timeout)
+        except requests.exceptions.ConnectTimeout:
+            return UNREACHED, ""
         except requests.exceptions.Timeout:
             return TIMEOUT, ""
         try:
@@ -92,13 +99,13 @@ def _signer(region, creds):
 def answer(status):
     """What one probe's status says about the model on that path.
 
-    Only 200 is YES. A timeout, a 429 or a 5xx is UNKNOWN: the model was slow,
-    the account was throttled or the service failed, and none of those says
-    whether the model serves the lane. Every other status is the service
-    refusing the request, NO."""
+    Only 200 is YES. A timeout (ours, or the service's own 408), a 429 or a
+    5xx is UNKNOWN: the model was slow, the account was throttled or the
+    service failed, and none of those says whether the model serves the lane.
+    Every other status is the service refusing the request, NO."""
     if status == 200:
         return YES
-    if status == TIMEOUT or status == 429:
+    if status in (TIMEOUT, UNREACHED, 408, 429):
         return UNKNOWN
     if isinstance(status, int) and 500 <= status <= 599:
         return UNKNOWN
@@ -113,10 +120,12 @@ def classify(probes):
 
       - The account gate, reported on any path, is NO for every lane (fact 2).
       - A lane with a 200 is YES. It is held at UNKNOWN when any probe of the
-        model ended in 429 or 5xx: that path's answer might have been the gate.
+        model ended in 408, 429 or 5xx or never reached the service: that
+        path's answer might have been the gate. A probe the service took and
+        did not answer in time (TIMEOUT) holds nothing: the gate answers at once.
       - A lane with no 200 is UNKNOWN when one of its own paths gave no answer
-        (timeout, 429, 5xx), NO when every path refused."""
-    refusals = " ".join(err or "" for answers in probes.values()
+        (timeout, 408, 429, 5xx), NO when every path refused."""
+    refusals = " ".join(err for answers in probes.values()
                         for status, err in answers if answer(status) == NO)
     if GATE_MARKER in refusals:
         return {lane: NO for lane in probes}
@@ -209,7 +218,7 @@ def settle(matrix, previous):
     caps, kept = {}, {}
     for lane in LANES:
         before = set((previous or {}).get(lane) or [])
-        undecided = set((matrix.get("unknown") or {}).get(lane) or []) - set(matrix[lane])
+        undecided = set((matrix.get("unknown") or {}).get(lane) or [])
         stay = undecided & before
         caps[lane] = sorted(set(matrix[lane]) | stay)
         if undecided:

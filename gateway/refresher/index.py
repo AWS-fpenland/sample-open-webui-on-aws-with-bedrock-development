@@ -11,14 +11,17 @@ model surface current WITHOUT a human in the loop, and does it safely:
      messages), correctly path-aware and account-gate aware. A probe that
      ended in a timeout, a 429 or a 5xx decides nothing: that model keeps the
      state it has in the served list (in if it was in, out if it was out),
-     and the run's report and notification name it.
+     and the run's report and notification name it. The served list is what
+     _current_caps reads: empty where the interceptor has no MODEL_CAPS
+     variable (the metering interceptor as deployed, which serves the file in
+     its package), and there such a model stays out.
 
   2. COLLAPSE GUARD — refuse to apply a matrix that catastrophically shrinks a
      currently-populated lane (a transient Mantle blip can 400 everything). A
      bad probe must never empty every user's model dropdown; instead we alert
      and leave the last-good list in place.
 
-  3. Apply the matrix to the interceptor Lambda's MODEL_CAPS environment
+  3. Apply the settled lists to the interceptor Lambda's MODEL_CAPS environment
      variable (that's where the capability list lives — no gateway config
      change needed to refresh the listing).
 
@@ -33,8 +36,9 @@ model surface current WITHOUT a human in the loop, and does it safely:
      an alert if the guard tripped or the run failed. A run that changes
      nothing notifies only when it has undecided models to name.
 
-Idempotent: if the fresh matrix equals what's already live, it does nothing
-(beyond the connector re-snapshot, which is itself idempotent).
+Idempotent: if the settled lists equal what's already live, it writes nothing
+(beyond the connector re-snapshot, which is itself idempotent, and the
+notification that names undecided models when there are any).
 
 Environment:
   INTERCEPTOR_FUNCTION_NAME  interceptor Lambda whose MODEL_CAPS we update (required)

@@ -168,8 +168,10 @@ catalog model. Only a successful response is treated as lane support; an
 observed account gate excludes the model. A probe that ends in a timeout, a 429
 or a 5xx decides nothing: that model keeps the lane membership it had (in the
 snapshot file for this command, in the served list for the scheduled refresher)
-and the run names it. That heuristic is useful evidence, not a service-level
-guarantee.
+and the run names it. With `--metering`, the interceptor as deployed serves the
+snapshot in its package and the refresher reads its served list as empty until
+a run has written one, so there such a model stays out. That heuristic is
+useful evidence, not a service-level guarantee.
 
 ### Scheduled refresh
 

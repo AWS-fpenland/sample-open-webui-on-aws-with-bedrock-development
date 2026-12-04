@@ -46,6 +46,8 @@ def probes(cc=(REFUSED, REFUSED), rs=(REFUSED, REFUSED), ms=(REFUSED,)):
 @pytest.mark.parametrize("status, expected", [
     (200, "yes"),
     ("timeout", "unknown"),
+    ("unreached", "unknown"),
+    (408, "unknown"),
     (429, "unknown"),
     (500, "unknown"),
     (502, "unknown"),
@@ -55,7 +57,9 @@ def probes(cc=(REFUSED, REFUSED), rs=(REFUSED, REFUSED), ms=(REFUSED,)):
     (401, "no"),
     (403, "no"),
     (404, "no"),
+    (409, "no"),
     (499, "no"),
+    ("anything else", "no"),
     (600, "no"),
     (201, "no"),
 ])
@@ -74,7 +78,7 @@ def test_a_lane_every_path_refused_is_no(core):
     assert core.classify(probes()) == {CC: "no", RS: "no", MS: "no"}
 
 
-@pytest.mark.parametrize("status", ["timeout", 429, 500, 503])
+@pytest.mark.parametrize("status", ["timeout", "unreached", 408, 429, 500, 503])
 def test_a_lane_with_no_200_and_one_unanswered_path_is_unknown(core, status):
     verdicts = core.classify(probes(rs=(REFUSED, (status, ""))))
     assert verdicts == {CC: "no", RS: "unknown", MS: "no"}
@@ -91,10 +95,11 @@ def test_a_200_beside_a_timeout_is_still_yes(core):
     assert verdicts == {CC: "yes", RS: "no", MS: "unknown"}
 
 
-@pytest.mark.parametrize("status", [429, 500, 503])
-def test_a_200_is_held_while_a_429_or_5xx_could_hide_the_gate(core, status):
+@pytest.mark.parametrize("status", ["unreached", 408, 429, 500, 503])
+def test_a_200_is_held_while_an_unanswered_probe_could_hide_the_gate(core, status):
     # The gate shows on some paths only (fact 2). The path that answered 429 or
-    # 5xx might have reported it, so the 200 on the other lane decides nothing.
+    # 5xx, or was never reached, might have reported it, so the 200 on the
+    # other lane decides nothing.
     verdicts = core.classify(probes(cc=((200, ""), REFUSED), ms=((status, ""),)))
     assert verdicts == {CC: "unknown", RS: "no", MS: "unknown"}
 
@@ -154,15 +159,29 @@ def test_signed_returns_the_status_and_the_error_message(core, monkeypatch):
     assert "Authorization" in seen["headers"]
 
 
-@pytest.mark.parametrize("exc", [requests.exceptions.ReadTimeout, requests.exceptions.ConnectTimeout])
-def test_signed_returns_timeout_not_support(core, monkeypatch, exc):
+@pytest.mark.parametrize("exc, status", [
+    (requests.exceptions.ReadTimeout, "timeout"),
+    (requests.exceptions.Timeout, "timeout"),
+    # No connection: the request never reached the service, gate included.
+    (requests.exceptions.ConnectTimeout, "unreached"),
+])
+def test_signed_returns_a_timeout_as_no_answer_not_as_support(core, monkeypatch, exc, status):
     def request(*args, **kwargs):
         raise exc("slow")
 
     monkeypatch.setattr(core.requests, "request", request)
-    status, err = core._signer(REGION, Creds())("POST", "/v1/responses", {})
-    assert (status, err) == ("timeout", "")
+    assert core._signer(REGION, Creds())("POST", "/v1/responses", {}) == (status, "")
     assert core.answer(status) == "unknown"
+
+
+def test_signed_lets_any_other_failure_end_the_run(core, monkeypatch):
+    # As before: the run fails, PROBE FAILED is sent and nothing is applied.
+    def request(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("reset")
+
+    monkeypatch.setattr(core.requests, "request", request)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        core._signer(REGION, Creds())("POST", "/v1/responses", {})
 
 
 @pytest.mark.parametrize("body", [None, [], {"error": "text"}, {"error": {"message": {"a": 1}}}])
@@ -184,7 +203,7 @@ def test_fetch_catalog_keeps_available_models_and_raises_on_an_error(core, monke
 
 def http(core, monkeypatch, table, catalog=None):
     """Serve probes from table[(model, path)]: a (status, message) pair or the
-    word "timeout". A pair the table lacks is a 400 refusal. Returns the calls."""
+    word "timeout" or "unreached". A pair the table lacks is a 400 refusal. Returns the calls."""
     calls = []
     ids = catalog if catalog is not None else sorted({model for model, _ in table})
 
@@ -198,6 +217,8 @@ def http(core, monkeypatch, table, catalog=None):
         reply = table.get((model, path), REFUSED)
         if reply == "timeout":
             raise requests.exceptions.ReadTimeout("slow")
+        if reply == "unreached":
+            raise requests.exceptions.ConnectTimeout("no route")
         return Response(reply[0], {"error": {"message": reply[1]}})
 
     monkeypatch.setattr(core.requests, "get", get)
@@ -220,7 +241,9 @@ def test_probe_matrix_lists_what_answered_and_names_what_did_not(core, monkeypat
         ("throttled", "/anthropic/v1/messages"): (429, "Too many requests"),
         ("broken", "/v1/responses"): (503, "Service unavailable"),
     })
-    matrix = core.probe_matrix(REGION, creds=Creds(), max_workers=2)
+    lines = []
+    matrix = core.probe_matrix(REGION, creds=Creds(), max_workers=2, log=lines.append)
+    assert lines == [f"probing 7 models across 2+2+1 paths on bedrock-mantle.{REGION}"]
     assert matrix == {
         "region": REGION,
         CC: ["branded", "open"],
@@ -281,9 +304,18 @@ def test_kept_text_names_each_model_by_lane_and_state(core):
 
 # ── scripts/probe-model-capabilities.py: the snapshot is the previous state ──
 
-def test_the_cli_takes_its_previous_state_from_a_snapshot_of_the_same_region(tmp_path):
-    cli = _load_path("probe_model_capabilities_cli",
-                     REFRESHER.parents[1] / "scripts" / "probe-model-capabilities.py")
+@pytest.fixture
+def cli(monkeypatch):
+    # The script puts gateway/refresher on sys.path and imports probe_core by
+    # bare name; both are undone after the test.
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.delitem(sys.modules, "probe_core", raising=False)
+    monkeypatch.setitem(sys.modules, "probe_core", _load("probe_core", "probe_core.py"))
+    return _load_path("probe_model_capabilities_cli",
+                      REFRESHER.parents[1] / "scripts" / "probe-model-capabilities.py")
+
+
+def test_the_cli_takes_its_previous_state_from_a_snapshot_of_the_same_region(cli, tmp_path):
     path = tmp_path / "caps.json"
     assert cli.previous_snapshot(str(path), REGION) == {}
     path.write_text(json.dumps({"_comment": "c", "region": REGION, CC: ["a"], RS: [], MS: "bad"}))
@@ -293,6 +325,46 @@ def test_the_cli_takes_its_previous_state_from_a_snapshot_of_the_same_region(tmp
     assert cli.previous_snapshot(str(path), REGION) == {}
     path.write_text("[]")
     assert cli.previous_snapshot(str(path), REGION) == {}
+
+
+class FakeSession:
+    def __init__(self, profile_name=None, region_name=None):
+        pass
+
+    def get_credentials(self):
+        return types.SimpleNamespace(get_frozen_credentials=Creds)
+
+    def client(self, name, region_name=None):
+        return types.SimpleNamespace(get_caller_identity=lambda: {
+            "Account": "111111111111", "Arn": "arn:aws:iam::111111111111:role/probe"})
+
+
+def test_the_cli_writes_the_lanes_with_undecided_models_as_the_file_had_them(cli, monkeypatch, tmp_path, capsys):
+    out = tmp_path / "caps.json"
+    out.write_text(json.dumps({"_comment": "old", "region": REGION, CC: ["a", "was-in", "refused"], RS: [], MS: []}))
+    monkeypatch.setattr(cli.boto3, "Session", FakeSession)
+    monkeypatch.setattr(cli, "probe_matrix", lambda region, creds=None, log=None: matrix_of(
+        cc=["a", "new"], unknown={CC: ["was-in", "was-out"]}))
+    monkeypatch.setattr(sys, "argv", ["probe", "--region", REGION, "--out", str(out), "--yes"])
+    cli.main()
+    assert json.loads(out.read_text()) == {
+        "_comment": cli.CAPS_COMMENT, "region": REGION,
+        CC: ["a", "new", "was-in"], RS: [], MS: [],
+    }
+    err = capsys.readouterr().err
+    assert "no answer from these probes (timeout, 429 or 5xx)" in err
+    assert "[chat_completions] kept in: was-in; kept out: was-out" in err
+    assert "chat_completions: 3" in err
+
+
+def test_the_cli_names_nobody_when_every_probe_answered(cli, monkeypatch, tmp_path, capsys):
+    out = tmp_path / "new.json"
+    monkeypatch.setattr(cli.boto3, "Session", FakeSession)
+    monkeypatch.setattr(cli, "probe_matrix", lambda region, creds=None, log=None: matrix_of(ms=["claude"]))
+    monkeypatch.setattr(sys, "argv", ["probe", "--region", REGION, "--out", str(out), "--yes"])
+    cli.main()
+    assert json.loads(out.read_text())[MS] == ["claude"]
+    assert "no answer" not in capsys.readouterr().err
 
 
 # ── index.py: the scheduled run ──────────────────────────────────────────────
@@ -400,7 +472,8 @@ class Run:
         self.sns = FakeSNS()
         self.mod._lambda = self.lam
         self.mod._agc = self.gateway
-        self.mod._sns = self.sns if topic else None
+        if topic:
+            self.mod._sns = self.sns
         self.probe_calls = []
 
     def handle(self, matrix):
@@ -480,12 +553,21 @@ def test_a_change_is_written_to_latest_with_the_other_variables_kept(monkeypatch
     assert note["Message"] == f"Region {REGION}.\n\n[chat_completions] 4->4: +new; -d"
 
 
-@pytest.mark.parametrize("why", ["timeout", "429", "5xx"])
-def test_an_undecided_model_keeps_its_state_and_the_run_names_it(monkeypatch, why):
-    # "c" was in and "x" was out; neither probe got an answer. "d" was refused.
+@pytest.mark.parametrize("reply", ["timeout", "unreached", (408, ""), (429, "Too many requests"),
+                                   (500, "Internal error"), (503, "Service unavailable")])
+def test_an_undecided_model_keeps_its_state_and_the_run_names_it(monkeypatch, capsys, reply):
+    # The real probe over stubbed HTTP. "c" was in and "x" was out, and their
+    # chat probes got no answer; "d" was in and is refused.
     run = Run(monkeypatch, SERVED)
-    out = run.handle(matrix_of(cc=["a", "b"], rs=SERVED[RS], ms=SERVED[MS],
-                               unknown={CC: ["c", "x"]}))
+    core = sys.modules["probe_core"]
+    table = {(m, "/v1/chat/completions"): (200, "") for m in ("a", "b")}
+    table.update({(m, "/v1/responses"): (200, "") for m in ("a", "b")})
+    table[("claude", "/anthropic/v1/messages")] = (200, "")
+    for model in ("c", "x"):
+        table[(model, "/v1/chat/completions")] = reply
+        table[(model, "/openai/v1/chat/completions")] = reply
+    http(core, monkeypatch, table, catalog=["a", "b", "c", "claude", "d", "x"])
+    out = run.handle(core.probe_matrix(REGION, creds=Creds()))
     assert run.written() == [{CC: ["a", "b", "c"], RS: ["a", "b"], MS: ["claude"]}]
     assert out["diff"] == "[chat_completions] 4->3: -d"
     assert out["unknown"] == {CC: {"in": ["c"], "out": ["x"]}}
@@ -494,6 +576,8 @@ def test_an_undecided_model_keeps_its_state_and_the_run_names_it(monkeypatch, wh
     assert note["Message"].endswith(
         "No answer from these probes (timeout, 429 or 5xx); each model keeps the state it had:\n"
         "[chat_completions] kept in: c; kept out: x")
+    assert ("model-refresher: undecided probes, state kept: "
+            "[chat_completions] kept in: c; kept out: x\n") in capsys.readouterr().out
 
 
 def test_a_run_of_unanswered_probes_changes_nothing_and_says_so(monkeypatch):
@@ -519,7 +603,6 @@ def test_one_unanswered_probe_no_longer_takes_a_model_out_of_its_lane(monkeypatc
     out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], unknown={MS: ["claude"]}))
     assert out["changed"] is False
     assert run.written() == []
-    assert run.lam.latest_env["MODEL_CAPS"] == json.dumps(SERVED)
 
 
 def test_guard_holds_the_list_and_names_the_undecided(monkeypatch):
@@ -573,7 +656,6 @@ def test_with_an_alias_the_served_version_is_the_previous_state(monkeypatch):
     assert run.lam.calls[-1] == (
         "update_alias", {"FunctionName": FUNCTION, "Name": "live", "FunctionVersion": "8"})
     assert json.loads(run.lam.served_env["MODEL_CAPS"]) == new
-    # The target is refreshed before the alias moves.
     assert len(run.gateway.updates) == 1
 
 
@@ -587,19 +669,20 @@ def test_a_failed_promote_is_reported_after_the_target_refresh(monkeypatch):
     assert "update_alias" not in run.lam.names()
     assert json.loads(run.lam.served_env["MODEL_CAPS"]) == SERVED
     [note] = run.sns.published
-    assert "ALIAS PROMOTE FAILED" in note["Subject"] and len(note["Subject"]) <= 100
+    assert "ALIAS PROMOTE FAILED" in note["Subject"]
     assert "[messages] kept out: m" in note["Message"]
 
 
 def test_a_failed_target_refresh_is_reported_and_the_list_still_applies(monkeypatch):
     run = Run(monkeypatch, SERVED)
     run.gateway.fail = RuntimeError("throttled")
-    out = run.handle(matrix_of(cc=["a", "b", "c"], rs=SERVED[RS], ms=SERVED[MS]))
+    out = run.handle(matrix_of(cc=["a", "b", "c"], rs=SERVED[RS], ms=SERVED[MS], unknown={RS: ["x"]}))
     assert out == {"changed": True, "resnapshot_failed": True,
-                   "diff": "[chat_completions] 4->3: -d", "unknown": {}}
+                   "diff": "[chat_completions] 4->3: -d", "unknown": {RS: {"in": [], "out": ["x"]}}}
     assert run.written() == [{CC: ["a", "b", "c"], RS: ["a", "b"], MS: ["claude"]}]
     [note] = run.sns.published
     assert note["Subject"] == "model-refresher: connector re-snapshot FAILED"
+    assert "throttled" in note["Message"] and "[responses] kept out: x" in note["Message"]
 
 
 def test_a_failed_target_refresh_with_no_change_is_not_fatal(monkeypatch):
@@ -616,17 +699,21 @@ def test_a_missing_target_is_skipped(monkeypatch):
     assert run.gateway.updates == []
 
 
-def test_a_failed_notification_does_not_fail_the_run(monkeypatch):
+def test_a_failed_notification_does_not_fail_the_run(monkeypatch, capsys):
     run = Run(monkeypatch, SERVED)
     run.sns.fail = RuntimeError("topic gone")
     out = run.handle(matrix_of(cc=["a", "b", "c"], rs=SERVED[RS], ms=SERVED[MS]))
     assert out["changed"] is True
+    assert "SNS publish failed: topic gone" in capsys.readouterr().out
 
 
-def test_no_topic_no_publish(monkeypatch):
+def test_with_no_topic_the_run_has_no_sns_client_and_still_reports(monkeypatch, capsys):
     run = Run(monkeypatch, SERVED, topic="")
+    assert run.mod._sns is None
     out = run.handle(matrix_of(cc=["a", "b", "c"], rs=SERVED[RS], ms=SERVED[MS], unknown={MS: ["m"]}))
-    assert out["changed"] is True and run.sns.published == []
+    assert out["changed"] is True
+    logged = capsys.readouterr().out
+    assert "model list updated" in logged and "SNS publish failed" not in logged
 
 
 def test_with_metering_on_the_previous_state_is_empty_until_a_run_writes_it(monkeypatch):

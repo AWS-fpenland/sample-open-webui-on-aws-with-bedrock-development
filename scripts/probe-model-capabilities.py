@@ -11,6 +11,10 @@ catalog model is tested on up to five candidate paths with an output limit of
 Classification lives in gateway/refresher/probe_core.py so the CLI and optional
 scheduled refresher remain aligned.
 
+A probe that ends in a timeout, a 429 or a 5xx decides nothing. Such a model
+keeps the lane membership the existing --out file gives it, when that file is
+a snapshot of the same region, and is named on stderr. Run again to settle it.
+
 Usage:
   python3 scripts/probe-model-capabilities.py \
     --profile PROFILE --region us-east-1 --yes
@@ -55,6 +59,7 @@ def main():
     parser.add_argument(
         "--out",
         default=os.path.join(os.path.dirname(__file__), "..", "config", "model-capabilities.json"),
+        help="snapshot to write; read first, as the previous state of models whose probes got no answer",
     )
     parser.add_argument(
         "--yes",
