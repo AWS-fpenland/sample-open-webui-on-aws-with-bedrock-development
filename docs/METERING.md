@@ -156,16 +156,32 @@ normalization. If no nonzero usage is persisted, the outlet emits nothing.
 
 The debit Lambda prices the event and attempts one DynamoDB transaction that:
 
+- inserts the idempotency row `IDEM#<idempotency key>`;
 - inserts a unique `LEDGER#<day>` row;
 - adds actual USD/input/output/request counts to the monthly user counter;
 - subtracts the matched reservation; and
 - changes the matched estimate from OPEN to SETTLED.
 
-Provider response ID is the preferred idempotency input. Duplicate ledger puts
-are counted and skipped. Estimate matching uses the oldest OPEN estimate for the
-same subject and canonical model from a bounded query; concurrent requests can
+Provider response ID is the preferred idempotency input. The idempotency row is
+keyed by that input alone, so a second delivery of the same usage is one debit
+even when it carries another event time; it expires with its ledger row.
+Duplicates are counted (`DuplicateSettles`) and write nothing. An event with no
+response ID, message ID or estimate key is identified by subject and event time
+only.
+
+Estimate matching uses the oldest OPEN estimate for the same subject and
+canonical model. All OPEN estimates share one index partition, so the lookup
+reads it page by page until it finds a match or the partition ends, for at most
+`ESTIMATE_LOOKUP_MAX_PAGES` pages (default 10, about 1 MB each). When that
+bound stops a lookup, `EstimateLookupTruncated` is emitted, the usage still
+lands, and the reservation waits for the sweeper. Concurrent requests can
 associate an event with the wrong same-model estimate even though the actual
 usage still lands once.
+
+A model with no price row settles at $0 and is flagged unpriced. A price read
+that fails is different: it is not cached, the invocation fails, and after the
+retries the event is kept in the debit DLQ, whose alarm fires. Nothing is
+settled at $0 because the catalog could not be read.
 
 Ledger rows expire after roughly 15 months. User counters and policies do not
 use the same TTL. Resetting a counter does not delete ledger history or close
@@ -350,9 +366,20 @@ Also inspect:
 
 ### Redrive debit failures
 
-Failed events land in the metering debit DLQ. Settlement ledger puts are
-idempotent, but redrive only after fixing the failure and reviewing the event
-shape. Verify `DuplicateSettles` and user counters after replay.
+Failed events land in the metering debit DLQ. Settlement is idempotent by
+idempotency key, but redrive only after fixing the failure and reviewing the
+event shape. Verify `DuplicateSettles` and user counters after replay.
+
+After a pricing outage (the catalog rows could not be read), the queue holds
+the usage events of that period, none of them settled. Once a read of the
+table succeeds again, send each message's event back to the function. An event
+that a retry had already settled before it reached the queue changes nothing
+when it is redriven: it is counted in `DuplicateSettles` and no ledger row,
+counter or estimate is written. By then the sweeper has usually closed the
+reservations of those requests. In the default `refund` mode the redriven
+usage is the only debit. In `settle` mode the sweeper has already debited the
+estimate, so compare the swept ledger rows of the period (`source` `SWEEPER`)
+with the queue before replaying, or the same request is charged twice.
 
 ### Roll back enforcement
 
