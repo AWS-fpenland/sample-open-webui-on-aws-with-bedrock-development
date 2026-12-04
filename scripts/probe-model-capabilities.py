@@ -27,7 +27,25 @@ import boto3
 
 # Import the shared probe logic from the refresher package.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "gateway", "refresher"))
-from probe_core import CAPS_COMMENT, PROBE_MAX_TOKENS, probe_matrix  # noqa: E402
+from probe_core import (  # noqa: E402
+    CAPS_COMMENT, LANES, PROBE_MAX_TOKENS, kept_text, probe_matrix, settle,
+)
+
+
+def previous_snapshot(path, region):
+    """The lane lists of the snapshot at `path`, when it is of `region`.
+
+    A probe that ends in a timeout, a 429 or a 5xx decides nothing, and that
+    model keeps the state this snapshot gives it. No file, another region or a
+    file that does not parse: no previous state, such a model stays out."""
+    try:
+        with open(path) as handle:
+            snapshot = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(snapshot, dict) or snapshot.get("region") != region:
+        return {}
+    return {lane: snapshot[lane] for lane in LANES if isinstance(snapshot.get(lane), list)}
 
 
 def main():
@@ -68,18 +86,25 @@ def main():
         file=sys.stderr,
     )
 
-    caps = probe_matrix(
+    output = os.path.abspath(args.out)
+    matrix = probe_matrix(
         args.region,
         creds=credentials.get_frozen_credentials(),
         log=lambda message: print(message, file=sys.stderr),
     )
-    caps = {"_comment": CAPS_COMMENT, **caps}
+    lanes, kept = settle(matrix, previous_snapshot(output, args.region))
+    caps = {"_comment": CAPS_COMMENT, "region": matrix["region"], **lanes}
+    if kept:
+        print(
+            "no answer from these probes (timeout, 429 or 5xx); each model keeps the "
+            f"state it has in {output}:\n{kept_text(kept)}",
+            file=sys.stderr,
+        )
 
-    output = os.path.abspath(args.out)
     with open(output, "w") as handle:
         json.dump(caps, handle, indent=2)
     print(f"wrote {output}", file=sys.stderr)
-    for lane in ("chat_completions", "responses", "messages"):
+    for lane in LANES:
         print(f"  {lane}: {len(caps[lane])}", file=sys.stderr)
 
 
