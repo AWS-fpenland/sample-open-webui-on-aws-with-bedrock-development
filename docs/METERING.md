@@ -146,7 +146,9 @@ When metering is enabled, the Compute stack delivers and seeds
 [`pipe/metering_filter.py`](../pipe/metering_filter.py). It is a global Open
 WebUI filter with two fail-soft hooks:
 
-- **inlet:** reads the user's counter for a rate-limited soft-limit warning;
+- **inlet:** reads the user's counter for a rate-limited soft-limit warning
+  (a negative `est_usd` counts as 0, as in the gateway's check on recorded
+  spend and the admin API's totals);
 - **outlet:** reads normalized usage persisted on the latest assistant message
   and emits one EventBridge usage event.
 
