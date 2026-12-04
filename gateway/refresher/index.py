@@ -25,7 +25,7 @@ model surface current WITHOUT a human in the loop, and does it safely:
      brand-new model (or one that moved paths) will list but fail to *route*
      until the target is refreshed. A no-op update_gateway_target (re-PUT of the
      identical config) forces a zero-downtime re-snapshot. Without this, new
-     models appear in the dropdown but 400 on selection. A target that is not
+     models appear in the dropdown but fail on selection. A target that is not
      found under CONNECTOR_TARGET_NAME is a failed re-snapshot, like a refused
      or failed call.
 
@@ -35,7 +35,10 @@ model surface current WITHOUT a human in the loop, and does it safely:
      operator holds the list, or when its re-snapshot failed. A run publishes
      at most one notification: a failed re-snapshot is named in it, whatever
      else it reports, and the handler's return value carries
-     `resnapshot_failed`.
+     `resnapshot_failed` (a run that raises, on a failed read or write of the
+     row, has no return value: its notification names the failure). A run
+     that does not reach the re-snapshot reports none: in the base sample,
+     one the guard refuses or whose read or write of MODEL_CAPS raises.
 
 Where the served list lives, and what a run does to it:
 
@@ -200,14 +203,16 @@ def _resnapshot_connector():
     re-PUTting its identical config. Zero-downtime; the target stays live.
     Raises when the call fails and when no target of the gateway has the
     name: either way nothing was re-snapshotted, and the caller reports it."""
-    match, token = None, None
+    match, token, seen = None, None, set()
     while match is None:
         page = _agc.list_gateway_targets(
             gatewayIdentifier=GATEWAY_ID, maxResults=50, **({"nextToken": token} if token else {}))
         match = next((t for t in page.get("items", []) if t.get("name") == CONNECTOR_TARGET_NAME), None)
         token = page.get("nextToken")
-        if not token:
+        # A token given twice would list without end: it ends the listing.
+        if not token or token in seen:
             break
+        seen.add(token)
     if not match:
         raise TargetNotFound(
             f"connector target {CONNECTOR_TARGET_NAME!r} not found on gateway {GATEWAY_ID}")

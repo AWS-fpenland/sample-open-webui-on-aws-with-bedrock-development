@@ -405,11 +405,19 @@ class FakeGateway:
         self.targets = [{"name": "bedrock", "targetId": "T1"}] if targets is None else targets
         self.updates = []
         self.fail = None
+        self.fail_list = None
         self.page_size = 50
         self.lists = []
+        self.repeat_token = None
 
     def list_gateway_targets(self, **kwargs):
         self.lists.append(kwargs)
+        # A listing that does not end fails here, not by filling the memory.
+        assert len(self.lists) <= 20, "list_gateway_targets called without end"
+        if self.fail_list:
+            raise self.fail_list
+        if self.repeat_token:
+            return {"items": [], "nextToken": self.repeat_token}
         start = int(kwargs.get("nextToken") or 0)
         page = {"items": list(self.targets[start:start + self.page_size])}
         if start + self.page_size < len(self.targets):
@@ -724,6 +732,46 @@ def test_the_target_is_found_on_a_later_page_of_the_gateways_targets(monkeypatch
     # It stops at the page that has it.
     assert [k.get("nextToken") for k in run.gateway.lists] == [None, "2"]
     assert all(k["gatewayIdentifier"] == "gw-1" for k in run.gateway.lists)
+
+
+def test_a_target_on_no_page_is_not_found_after_every_page(monkeypatch):
+    run = Run(monkeypatch, SERVED)
+    run.gateway.targets = [{"name": f"other-{i}", "targetId": f"O{i}"} for i in range(5)]
+    run.gateway.page_size = 2
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out["resnapshot_failed"] is True and run.gateway.updates == []
+    assert [k.get("nextToken") for k in run.gateway.lists] == [None, "2", "4"]
+    _assert_unchanged_failure_note(run, NOT_FOUND)
+
+
+def test_an_empty_page_with_a_token_does_not_end_the_listing(monkeypatch):
+    run = Run(monkeypatch, SERVED)
+    run.gateway.targets = [None, {"name": "bedrock", "targetId": "T1"}]
+    run.gateway.page_size = 1
+    listing = run.gateway.list_gateway_targets
+    run.gateway.list_gateway_targets = lambda **kw: {
+        k: ([t for t in v if t] if k == "items" else v) for k, v in listing(**kw).items()}
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert "resnapshot_failed" not in out and [u["targetId"] for u in run.gateway.updates] == ["T1"]
+
+
+def test_a_token_given_twice_ends_the_listing_as_not_found(monkeypatch):
+    # Before: a listing whose answer always carried a token never ended.
+    run = Run(monkeypatch, SERVED)
+    run.gateway.repeat_token = "again"
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out["resnapshot_failed"] is True
+    assert [k.get("nextToken") for k in run.gateway.lists] == [None, "again"]
+    _assert_unchanged_failure_note(run, NOT_FOUND)
+
+
+def test_a_failed_listing_of_the_targets_is_a_failed_refresh(monkeypatch, capsys):
+    run = Run(monkeypatch, SERVED)
+    run.gateway.fail_list = RuntimeError("AccessDeniedException")
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out["resnapshot_failed"] is True and run.gateway.updates == []
+    _assert_unchanged_failure_note(run, "AccessDeniedException")
+    assert "model-refresher: connector re-snapshot failed: AccessDeniedException" in capsys.readouterr().out
 
 
 def test_a_failed_notification_does_not_fail_the_run(monkeypatch, capsys):
@@ -1077,6 +1125,19 @@ def test_a_failed_write_leaves_the_row_notifies_and_raises(monkeypatch):
     [note] = run.sns.published
     assert note["Subject"] == "model-refresher: LIST WRITE FAILED — nothing written"
     assert "still serves the row's list" in note["Message"]
+    assert "re-snapshot" not in note["Message"]
+
+
+@FAILURES
+def test_a_failed_target_refresh_is_named_when_the_write_fails(monkeypatch, fail):
+    run = RowRun(monkeypatch, row_item(SERVED, rev=2))
+    error = fail(run)
+    run.table.fail["put_item"] = RuntimeError("ProvisionedThroughputExceededException")
+    with pytest.raises(RuntimeError, match="ProvisionedThroughputExceededException"):
+        run.handle(matrix_of(cc=NEW[CC], rs=NEW[RS], ms=NEW[MS]))
+    [note] = run.sns.published
+    assert note["Subject"] == "model-refresher: LIST WRITE FAILED — nothing written"
+    assert "re-snapshot of this run FAILED" in note["Message"] and error in note["Message"]
 
 
 def test_the_guard_compares_against_the_packaged_file_when_the_row_is_absent(monkeypatch):
