@@ -51,9 +51,10 @@ class _Response:
 
 
 class FakeProjects:
-    """In-memory Projects API: list, create, archive. Names are not unique."""
+    """In-memory Projects API: list (in pages), create, archive. Names are not unique."""
 
-    def __init__(self):
+    def __init__(self, page_size: int = 20):
+        self.page_size = page_size
         self.projects: list[dict] = []
         self.calls: list[tuple[str, str]] = []
         self.fail: dict[tuple[str, str], int | Exception] = {}
@@ -80,6 +81,7 @@ class FakeProjects:
         assert parts.scheme == "https" and parts.hostname == f"bedrock-mantle.{REGION}.api.aws"
         assert req.get_header("Authorization", "").startswith("AWS4-HMAC-SHA256")
         method, path = req.get_method(), parts.path
+        query = dict(urllib.parse.parse_qsl(parts.query))
         self.calls.append((method, path))
         failure = self.fail.get((method, path))
         if isinstance(failure, Exception):
@@ -89,7 +91,16 @@ class FakeProjects:
                 req.full_url, failure, "error", {}, io.BytesIO(b'{"error": {"message": "refused"}}')
             )
         if method == "GET" and path == "/v1/organization/projects":
-            return _Response({"object": "list", "data": [dict(p) for p in self.projects]})
+            ids = [p["id"] for p in self.projects]
+            start = ids.index(query["after"]) + 1 if "after" in query else 0
+            page = [dict(p) for p in self.projects[start:start + self.page_size]]
+            return _Response({
+                "object": "list",
+                "data": page,
+                "first_id": page[0]["id"] if page else None,
+                "last_id": page[-1]["id"] if page else None,
+                "has_more": start + self.page_size < len(self.projects),
+            })
         if method == "POST" and path == "/v1/organization/projects":
             body = json.loads(req.data)
             pid = self.add(body["name"])
@@ -175,14 +186,69 @@ def test_create_makes_a_new_project_when_the_name_is_only_archived(api):
     assert api.status_of(old) == "archived"
 
 
-def test_create_fails_when_the_list_or_a_create_is_refused(api):
+def test_create_finds_a_project_on_a_later_page_of_the_list(api):
+    api.page_size = 2
+    for n in range(5):
+        api.add(f"other-{n}")
+    first = _mapping(prov.handler(_event("Create", ["admins", "basic-users"]), None))
+    assert len(api.projects) == 8
+
+    second = _mapping(prov.handler(_event("Create", ["admins", "basic-users"]), None))
+
+    assert second == first
+    assert len(api.projects) == 8
+
+
+def test_a_list_that_never_ends_is_an_error(api, monkeypatch):
+    def endless(req, timeout):
+        return _Response({"data": [], "has_more": True, "last_id": f"p{len(calls)}"})
+
+    calls = api.calls
+    monkeypatch.setattr(prov, "_urlopen_https", lambda req, timeout: (calls.append(1), endless(req, timeout))[1])
+    with pytest.raises(RuntimeError, match="more than 50 pages"):
+        prov.handler(_event("Create", ["admins"]), None)
+    assert len(calls) == prov.MAX_LIST_PAGES
+
+
+def test_a_list_that_ignores_the_cursor_is_read_once(api, monkeypatch):
+    calls = []
+
+    def same_page(req, timeout):
+        calls.append(req.full_url)
+        if req.get_method() == "GET":
+            return _Response({"data": [], "has_more": True, "last_id": "p1"})
+        return _Response({"id": "new"})
+
+    monkeypatch.setattr(prov, "_urlopen_https", same_page)
+    prov.handler(_event("Create", []), None)
+    assert [u.rsplit("/", 1)[-1] for u in calls] == ["projects", "projects?after=p1", "projects"]
+
+
+def test_a_group_named_like_the_catch_all_shares_its_project(api):
+    mapping = _mapping(prov.handler(_event("Create", ["unassigned"]), None))
+
+    assert list(mapping) == ["unassigned", "*"]
+    assert mapping["unassigned"] == mapping["*"]
+    assert len(api.projects) == 1
+
+
+def test_create_fails_when_the_list_is_refused(api):
     api.fail[("GET", "/v1/organization/projects")] = 403
     with pytest.raises(RuntimeError, match="list projects failed: 403"):
         prov.handler(_event("Create", ["admins"]), None)
 
-    api.fail = {("POST", "/v1/organization/projects"): 400}
+
+def test_create_fails_when_a_create_is_refused(api):
+    api.fail[("POST", "/v1/organization/projects")] = 400
     with pytest.raises(RuntimeError, match=f"create project {PREFIX}admins failed: 400"):
         prov.handler(_event("Create", ["admins"]), None)
+
+
+def test_create_tags_with_the_app_tag_it_is_given(api):
+    event = _event("Create", [])
+    event["ResourceProperties"]["AppTag"] = "another-app"
+    prov.handler(event, None)
+    assert api.projects[0]["tags"] == {"App": "another-app", "CostCenter": "unassigned"}
 
 
 def test_update_adds_a_group_and_leaves_a_removed_groups_project_active(api, caplog):
@@ -206,11 +272,54 @@ def test_update_adds_a_group_and_leaves_a_removed_groups_project_active(api, cap
     assert len(left) == 1 and f"{PREFIX}basic-users" in left[0]
 
 
+def _warnings(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
 def test_update_with_the_same_groups_warns_of_nothing(api, caplog):
     prov.handler(_event("Create", ["admins"]), None)
-    with caplog.at_level(logging.WARNING):
-        prov.handler(_event("Update", ["admins"], old_groups=["admins"]), None)
-    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    prov.handler(_event("Update", ["admins"], old_groups=["admins"]), None)
+    assert _warnings(caplog) == []
+
+
+def test_create_never_names_a_left_project(api, caplog):
+    event = _event("Create", ["admins"], old_groups=["admins", "basic-users"])
+    prov.handler(event, None)
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize("old_groups_json", [None, "not json", "null", "7"])
+def test_update_ends_without_a_readable_previous_configuration(api, caplog, old_groups_json):
+    event = _event("Update", ["admins"])
+    if old_groups_json is not None:
+        event["OldResourceProperties"] = dict(_props([]), Groups=old_groups_json)
+
+    mapping = _mapping(prov.handler(event, None))
+
+    assert list(mapping) == ["admins", "*"]
+    assert not any("left the configuration" in w for w in _warnings(caplog))
+
+
+def test_update_to_a_new_prefix_names_no_left_project(api, caplog):
+    # The old prefix's projects are archived by the old resource's own Delete.
+    prov.handler(
+        _event("Update", ["admins"], old_groups=["admins", "basic-users"], prefix="b-owui-metering-",
+               old_prefix="a-owui-metering-"),
+        None,
+    )
+    assert _warnings(caplog) == []
+
+
+def test_update_to_another_region_names_the_projects_it_leaves(api, caplog):
+    event = _event("Update", ["admins"], old_groups=["admins"])
+    event["OldResourceProperties"]["Region"] = "us-west-2"
+
+    prov.handler(event, None)
+
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "us-west-2" in warnings[0]
+    assert f"{PREFIX}admins" in warnings[0] and f"{PREFIX}unassigned" in warnings[0]
 
 
 def test_delete_archives_its_own_projects_and_no_other_of_the_same_prefix(api):
@@ -227,7 +336,7 @@ def test_delete_archives_its_own_projects_and_no_other_of_the_same_prefix(api):
     assert result == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
     assert [api.status_of(pid) for pid in mapping.values()] == ["archived"] * 3
     assert [api.status_of(pid) for pid in foreign] == ["active"] * 4
-    archived = [path for method, path in api.calls if path.endswith("/archive")]
+    archived = [path for _, path in api.calls if path.endswith("/archive")]
     assert sorted(archived) == sorted(f"/v1/organization/projects/{pid}/archive" for pid in mapping.values())
 
 
@@ -261,6 +370,53 @@ def test_delete_of_an_old_prefix_archives_that_prefixs_projects_only(api):
     assert [api.status_of(pid) for pid in new.values()] == ["active"] * 2
 
 
+def test_delete_archives_its_project_on_a_later_page_of_the_list(api):
+    api.page_size = 2
+    for n in range(5):
+        api.add(f"{PREFIX}other-{n}")
+    mapping = _mapping(prov.handler(_event("Create", ["admins"]), None))
+
+    prov.handler(_event("Delete", ["admins"]), None)
+
+    assert [api.status_of(pid) for pid in mapping.values()] == ["archived"] * 2
+    assert api.active() == {f"{PREFIX}other-{n}" for n in range(5)}
+
+
+def test_delete_without_a_physical_id_answers_the_derived_one(api):
+    event = _event("Delete", [])
+    del event["PhysicalResourceId"]
+    assert prov.handler(event, None) == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
+
+
+def test_delete_answers_the_physical_id_it_was_given(api):
+    event = dict(_event("Delete", []), PhysicalResourceId="given-id")
+    assert prov.handler(event, None) == {"PhysicalResourceId": "given-id"}
+
+
+@pytest.mark.parametrize("groups_json", ["not json", "null"])
+def test_delete_ends_when_its_own_properties_cannot_be_read(api, caplog, groups_json):
+    live = api.add(f"{PREFIX}admins")
+    event = _event("Delete", [])
+    event["ResourceProperties"]["Groups"] = groups_json
+
+    assert prov.handler(event, None) == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
+
+    assert api.status_of(live) == "active"
+    assert not any(path.endswith("/archive") for _, path in api.calls)
+    assert len(_warnings(caplog)) == 1 and PREFIX in _warnings(caplog)[0]
+
+
+def test_delete_ends_on_a_list_it_cannot_read(api, monkeypatch):
+    monkeypatch.setattr(
+        prov, "_urlopen_https", lambda req, timeout: _Response({"data": None, "has_more": False})
+    )
+    assert prov.handler(_event("Delete", ["admins"]), None)["PhysicalResourceId"]
+    monkeypatch.setattr(
+        prov, "_urlopen_https", lambda req, timeout: _Response({"data": ["x", {"status": "active"}]})
+    )
+    assert prov.handler(_event("Delete", ["admins"]), None)["PhysicalResourceId"]
+
+
 def test_delete_does_not_archive_twice(api):
     mapping = _mapping(prov.handler(_event("Create", ["admins"]), None))
     prov.handler(_event("Delete", ["admins"]), None)
@@ -272,26 +428,28 @@ def test_delete_does_not_archive_twice(api):
     assert [api.status_of(pid) for pid in mapping.values()] == ["archived"] * 2
 
 
-def test_delete_ends_when_the_list_fails_and_names_what_it_left(api, caplog):
+@pytest.mark.parametrize(
+    "failure, said", [(500, "500"), (TimeoutError("timed out"), "timed out"), (OSError("no route"), "no route")]
+)
+def test_delete_ends_when_the_list_fails_and_names_what_it_left(api, caplog, failure, said):
     mapping = _mapping(prov.handler(_event("Create", ["admins"]), None))
-    api.fail[("GET", "/v1/organization/projects")] = 500
+    api.fail[("GET", "/v1/organization/projects")] = failure
 
-    with caplog.at_level(logging.WARNING):
-        result = prov.handler(_event("Delete", ["admins"]), None)
+    result = prov.handler(_event("Delete", ["admins"]), None)
 
     assert result == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
     assert [api.status_of(pid) for pid in mapping.values()] == ["active"] * 2
-    text = "\n".join(r.getMessage() for r in caplog.records)
-    assert f"{PREFIX}admins" in text and f"{PREFIX}unassigned" in text and "500" in text
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert f"{PREFIX}admins" in warnings[0] and f"{PREFIX}unassigned" in warnings[0] and said in warnings[0]
 
 
-@pytest.mark.parametrize("failure", [403, TimeoutError("timed out")])
-def test_delete_ends_when_an_archive_fails_and_still_archives_the_rest(api, caplog, failure):
+@pytest.mark.parametrize("failure, said", [(403, "403"), (TimeoutError("timed out"), "timed out")])
+def test_delete_ends_when_an_archive_fails_and_still_archives_the_rest(api, caplog, failure, said):
     mapping = _mapping(prov.handler(_event("Create", ["admins", "basic-users"]), None))
     api.fail[("POST", f"/v1/organization/projects/{mapping['admins']}/archive")] = failure
 
-    with caplog.at_level(logging.WARNING):
-        result = prov.handler(_event("Delete", ["admins", "basic-users"]), None)
+    result = prov.handler(_event("Delete", ["admins", "basic-users"]), None)
 
     assert result == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
     assert api.status_of(mapping["admins"]) == "active"
@@ -299,7 +457,9 @@ def test_delete_ends_when_an_archive_fails_and_still_archives_the_rest(api, capl
     assert api.status_of(mapping["*"]) == "archived"
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
-    assert f"{PREFIX}admins" in warnings[0] and mapping["admins"] in warnings[0]
+    assert f"{PREFIX}admins" in warnings[0] and mapping["admins"] in warnings[0] and said in warnings[0]
+    infos = [r.getMessage() for r in caplog.records if r.getMessage().startswith("delete: archived")]
+    assert len(infos) == 2 and f"{PREFIX}basic-users" in infos[0] and f"{PREFIX}unassigned" in infos[1]
 
 
 def test_an_unknown_request_type_is_refused(api):

@@ -64,28 +64,37 @@ def _call(method: str, path: str, region: str, payload: dict | None = None) -> t
         return e.code, json.loads(e.read() or b"{}")
 
 
-def _project_name(prefix: str, group: str) -> str:
-    return f"{prefix}{'unassigned' if group == '*' else group}"
+MAX_LIST_PAGES = 50
 
 
-def _own_names(groups: list[str], prefix: str) -> dict[str, str]:
-    """name -> group for every project this resource names, catch-all included."""
-    return {_project_name(prefix, g): g for g in [*groups, "*"]}
+def _own_names(groups: list[str], prefix: str) -> list[tuple[str, str]]:
+    """(group, project name) for every project this resource names, catch-all last."""
+    return [(g, f"{prefix}{'unassigned' if g == '*' else g}") for g in [*groups, "*"]]
 
 
 def _list_projects(region: str) -> list[dict]:
-    status, body = _call("GET", "/v1/organization/projects", region)
-    if status != 200:
-        raise RuntimeError(f"list projects failed: {status} {json.dumps(body)[:200]}")
-    return body.get("data", [])
+    """Every project of the account: the list is read to its last page."""
+    projects: list[dict] = []
+    after = None
+    for _ in range(MAX_LIST_PAGES):
+        query = f"?after={urllib.parse.quote(after, safe='')}" if after else ""
+        status, body = _call("GET", f"/v1/organization/projects{query}", region)
+        if status != 200:
+            raise RuntimeError(f"list projects failed: {status} {json.dumps(body)[:200]}")
+        projects.extend(p for p in body.get("data") or [] if isinstance(p, dict))
+        last = body.get("last_id")
+        if not body.get("has_more") or not last or last == after:
+            return projects
+        after = last
+    raise RuntimeError(f"list projects failed: more than {MAX_LIST_PAGES} pages")
 
 
 def _ensure_projects(groups: list[str], prefix: str, region: str, tags: dict) -> dict:
     # An archived project keeps its name, so a name can be listed more than
     # once (a stack deleted and deployed again): only an active one is reused.
-    active = {p["name"]: p for p in _list_projects(region) if p.get("status") == "active"}
+    active = {p.get("name"): p for p in _list_projects(region) if p.get("status") == "active"}
     mapping: dict[str, str] = {}
-    for name, group in _own_names(groups, prefix).items():
+    for group, name in _own_names(groups, prefix):
         proj = active.get(name)
         if proj:
             mapping[group] = proj["id"]
@@ -97,6 +106,7 @@ def _ensure_projects(groups: list[str], prefix: str, region: str, tags: dict) ->
         if status != 200:
             raise RuntimeError(f"create project {name} failed: {status} {json.dumps(body)[:200]}")
         mapping[group] = body["id"]
+        active[name] = body  # a group named like the catch-all shares its project
         log.info(f"created project {name} -> {body['id']}")
     return mapping
 
@@ -104,10 +114,9 @@ def _ensure_projects(groups: list[str], prefix: str, region: str, tags: dict) ->
 def _archive_own_projects(groups: list[str], prefix: str, region: str) -> None:
     """Archive the active projects with this resource's exact names.
 
-    Never raises: a stack's delete must end. What could not be listed or
-    archived is logged by name and stays active.
+    What could not be listed or archived is logged by name and stays active.
     """
-    names = _own_names(groups, prefix)
+    names = {name for _, name in _own_names(groups, prefix)}
     try:
         projects = _list_projects(region)
     except Exception as e:  # noqa: BLE001 — teardown must end
@@ -131,37 +140,46 @@ def _archive_own_projects(groups: list[str], prefix: str, region: str) -> None:
             )
 
 
-def _log_left_groups(event: dict, groups: list[str], prefix: str) -> None:
+def _log_left_projects(event: dict, groups: list[str], prefix: str, region: str) -> None:
     """Name the projects an Update no longer maps. They stay active."""
     old = event.get("OldResourceProperties") or {}
-    try:
-        old_groups = json.loads(old.get("Groups", "[]"))
-    except (TypeError, ValueError):
-        return
     old_prefix = old.get("NamePrefix", prefix)
     if old_prefix != prefix:
         return  # a new prefix is a new physical id: the old one gets its own Delete
-    kept = _own_names(groups, prefix)
-    for name in _own_names(old_groups, old_prefix):
-        if name not in kept:
-            log.warning(
-                f"update: group left the configuration, project {name} is no longer mapped "
-                "and stays active; this stack's delete will not archive it"
-            )
+    try:
+        old_names = {name for _, name in _own_names(json.loads(old.get("Groups", "[]")), prefix)}
+    except (TypeError, ValueError):
+        return
+    old_region = old.get("Region", region)
+    if old_region != region:
+        log.warning(
+            f"update: the Region changed, projects {sorted(old_names)} in {old_region} are no "
+            "longer mapped and stay active; this stack's delete will not archive them"
+        )
+        return
+    kept = {name for _, name in _own_names(groups, prefix)}
+    for name in sorted(old_names - kept):
+        log.warning(
+            f"update: group left the configuration, project {name} is no longer mapped "
+            "and stays active; this stack's delete will not archive it"
+        )
 
 
 def handler(event, context):
     request_type = event["RequestType"]
     props = event.get("ResourceProperties", {}) or {}
-    groups = json.loads(props.get("Groups", "[]"))
     prefix = props.get("NamePrefix", "owui-metering-")
     region = props.get("Region")
-    tags = {"App": props.get("AppTag", "open-webui-sample")}
 
     if request_type in ("Create", "Update"):
+        groups = json.loads(props.get("Groups", "[]"))
+        tags = {"App": props.get("AppTag", "open-webui-sample")}
         mapping = _ensure_projects(groups, prefix, region, tags)
         if request_type == "Update":
-            _log_left_groups(event, groups, prefix)
+            try:
+                _log_left_projects(event, groups, prefix, region)
+            except Exception as e:  # noqa: BLE001 — a log line must not fail the update
+                log.warning(f"update: could not compare with the previous configuration: {e}")
         return {
             "PhysicalResourceId": f"metering-projects-{prefix}",
             "Data": {"ProjectMapJson": json.dumps(mapping)},
@@ -169,7 +187,10 @@ def handler(event, context):
 
     if request_type == "Delete":
         old = event.get("PhysicalResourceId", "")
-        _archive_own_projects(groups, prefix, region)
+        try:
+            _archive_own_projects(json.loads(props.get("Groups", "[]")), prefix, region)
+        except Exception as e:  # noqa: BLE001 — a stack's delete must end
+            log.warning(f"delete: projects named {prefix}… left active: {e}")
         return {"PhysicalResourceId": old or f"metering-projects-{prefix}"}
 
     raise ValueError(f"unexpected RequestType {request_type}")
