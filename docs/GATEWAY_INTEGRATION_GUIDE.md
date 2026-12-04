@@ -195,15 +195,18 @@ The inference target is a custom resource of the gateway stack
 properties are the gateway, the target name, and the connector ID; the stack
 sets the name `bedrock` and the connector `bedrock-mantle`.
 
-- **Create** looks for a target of that name on the gateway first. A target
-  with the requested connector and the gateway's own role as its only
-  credential is taken over, so a deployment retried after a lost or timed-out
-  answer ends with one target. The function cannot tell such a target from one
-  made by hand with the same name and configuration: it takes that one over
-  too, and deletes it when the stack's resource is deleted. A failed target of
-  that name and configuration is deleted and created again. A target of that
-  name with any other configuration is left as it is, and the deployment fails
-  with its ID, connector, and credential types.
+- **Create** looks for a target of that name on the gateway first, and takes
+  over only a target this resource made. The function writes a mark in the
+  description of each target it creates: a digest of the stack ID and the
+  resource's logical ID. A target with that mark, the requested connector, and
+  the gateway's own role as its only credential is taken over, so a deployment
+  retried after a lost or timed-out answer ends with one target. A target with
+  the mark that failed, or that holds another configuration, is deleted and
+  created again. Any other target of that name is left as it is, and the
+  deployment fails with its ID, connector, and credential types. That covers a
+  target made by hand, one made by another stack, and one made for this
+  resource under another logical ID: moving the resource to a new logical ID
+  takes a new target name, or the old target's deletion first.
 - **Update, nothing of the target changed:** no call to the gateway, and no
   check that the target still exists.
 - **Update, another target name:** the new target is created and must be
@@ -211,8 +214,9 @@ sets the name `bedrock` and the connector `bedrock-mantle`.
   The stack's `TargetName` alone is not a rename: the interceptors'
   `TARGET_PREFIX`, the refresher's `CONNECTOR_TARGET_NAME`, and the pipe's
   model prefix name `bedrock` too and change with it.
-- **Update, the same name with another connector:** the old target is deleted
-  before the new one is created, because the name is in use until then. The
+- **Update, the same name with another connector:** the resource's old target
+  is deleted before the new one is created, because the name is in use until
+  then. The
   gateway has no inference target while that runs. If the new target fails,
   CloudFormation's rollback is the same step back to the old connector, and
   the gateway has no target until that ends. Changing a target in place would
@@ -225,9 +229,16 @@ sets the name `bedrock` and the connector `bedrock-mantle`.
 A target the function created that ends `FAILED` is deleted again, and the
 deployment fails with the target's status reasons. A target still being
 created when the function's time ends is left: the deployment fails naming its
-status, and the next deployment with the same name and connector takes it
+status, and the next deployment of the same resource with that name takes it
 over. After a rollback to another name it stays on the gateway under the new
 name until it is deleted by hand or that deployment is run again.
+
+A target made by a version of the function that wrote no mark stays the
+resource's own through the ID CloudFormation holds for it: updates treat it
+as above, and its successor carries the mark. Do not edit the description of
+the inference target; without the mark a retried deployment no longer
+recognizes it. The model refresher sends the description back unchanged when
+it updates the target.
 
 A target whose later update or synchronization failed (`UPDATE_UNSUCCESSFUL`,
 `SYNCHRONIZE_UNSUCCESSFUL`) is taken over as it is; the function's log says so.

@@ -21,29 +21,36 @@ Properties:
 
 The physical id is "<gateway id>/<target id>".
 
-Create looks for a target of that name on the gateway first. One whose
-configuration is the one asked for is adopted: that is the target an earlier
-attempt made before its answer was lost (the function cannot tell it from one
-somebody else made with the same name and configuration, and from then on
-treats it as its own). A FAILED one is deleted and made again. One with another
-configuration is not this resource's, and the create fails without touching it.
+Every target this function creates carries, as its description, a mark made
+of the stack id and the logical id of the resource it is created for. The mark
+is how a later invocation knows a target as this resource's own: a retry has
+it, another resource (this one under a new logical id, another stack) does not.
+The target in the physical id of an Update is this resource's own as well; that
+covers targets made before the mark was written.
+
+Create looks for a target of that name on the gateway first:
+  - its own, with the configuration asked for: adopted. That is the target an
+    earlier attempt made before its answer was lost;
+  - its own, FAILED or with another configuration: deleted and made again;
+  - not its own, whatever it holds: the request fails and the target is left
+    as it is. Taking it over would let the Delete of the resource that made it
+    remove the target under this one.
 
 Update:
   - nothing the target holds changed: no call, the same physical id;
   - another name: the new target is created and its id returned once it is
     READY; CloudFormation then sends Delete for the old physical id, and the
     old target serves until then;
-  - the same name with another connector: the name is taken, so the target of
-    that name with the old connector is deleted and the new one created. The
+  - the same name with another connector: the name is taken, so this
+    resource's target of that name is deleted and the new one created. The
     gateway has no target while that runs. Changing a target in place takes
     UpdateGatewayTarget, which this function's role does not hold. A rollback
     of this case is the same case with the connectors swapped.
 
-Delete addresses the gateway named in the physical id. After the gateway
-itself was replaced that is the old gateway, which the role in
-infra/lib/gateway-stack.ts no longer covers: that Delete is refused.
+Delete addresses the gateway named in the physical id.
 """
 
+import hashlib
 import time
 
 import boto3
@@ -86,6 +93,12 @@ def _held_by(target):
 def _is_asked(target, connector_id):
     """Whether a target read with GetGatewayTarget is the one this resource asks for."""
     return _held_by(target) == (connector_id, ["GATEWAY_IAM_ROLE"])
+
+
+def _mark(stack_id, logical_id):
+    """The description of the targets made for one resource of one stack."""
+    digest = hashlib.sha256(f"{stack_id}/{logical_id}".encode()).hexdigest()[:32]
+    return f"CloudFormation custom resource {digest}"
 
 
 def _reasons(target):
@@ -152,30 +165,32 @@ def _foreign(gateway_id, target_name, found):
     connector, providers = _held_by(found)
     return RuntimeError(
         f"gateway {gateway_id} already has a target named {target_name!r} "
-        f"({found['targetId']}) with another configuration (connector {connector!r}, "
-        f"credential providers {providers}); it is not this resource's and was left as it is")
+        f"({found['targetId']}: connector {connector!r}, credential providers {providers}) "
+        "that this resource did not make; it was left as it is")
 
 
-def _ensure(gateway_id, target_name, connector_id, deadline, replaces=None):
-    """The id of a target of that name and configuration: adopted or created.
+def _ensure(gateway_id, target_name, connector_id, deadline, mark, own_id=""):
+    """The id of this resource's target of that name and configuration:
+    adopted or created.
 
-    `replaces` is the connector this resource's target of that name had before
-    an Update: a target found with it is this resource's own and gives way.
+    `mark` is the description of the targets made for this resource and
+    `own_id` the target in its physical id on this gateway, if any.
     """
-    target_id = _adopt(gateway_id, target_name, connector_id, deadline, replaces)
+    target_id = _adopt(gateway_id, target_name, connector_id, deadline, mark, own_id)
     if target_id:
         return target_id
     try:
         target_id = control.create_gateway_target(
             gatewayIdentifier=gateway_id,
             name=target_name,
+            description=mark,
             targetConfiguration=_configuration(connector_id),
             credentialProviderConfigurations=[{"credentialProviderType": "GATEWAY_IAM_ROLE"}],
         )["targetId"]
     except control.exceptions.ConflictException:
         # The name was taken between the list and the create: the target that
         # has it now is read by the same rules as one found at first.
-        target_id = _adopt(gateway_id, target_name, connector_id, deadline, None)
+        target_id = _adopt(gateway_id, target_name, connector_id, deadline, mark, own_id)
         if target_id:
             return target_id
         raise
@@ -197,19 +212,21 @@ def _ensure(gateway_id, target_name, connector_id, deadline, replaces=None):
     raise error
 
 
-def _adopt(gateway_id, target_name, connector_id, deadline, replaces):
-    """The id of the target of that name when it is the one asked for and
-    exists to stay; None when the name is free, or was made free here.
-    Raises for a target that is not this resource's."""
+def _adopt(gateway_id, target_name, connector_id, deadline, mark, own_id):
+    """The id of the target of that name when it is this resource's, is the
+    one asked for and exists to stay; None when the name is free, or was made
+    free here. Raises for a target that is not this resource's."""
     found = _find(gateway_id, target_name)
     if not found:
         return None
     target_id = found["targetId"]
+    if found.get("description") != mark and target_id != own_id:
+        raise _foreign(gateway_id, target_name, found)
     if not _is_asked(found, connector_id):
-        if not (replaces and _is_asked(found, replaces)):
-            raise _foreign(gateway_id, target_name, found)
+        # This resource's target with what it held before: the name is taken
+        # until it is gone, and this role cannot update one in place.
         print(f"replacing target {target_id} named {target_name!r} "
-              f"(connector {replaces!r}): delete, then create")
+              f"(connector {_held_by(found)[0]!r}): delete, then create")
         _delete(gateway_id, target_id, deadline)
         return None
     print(f"found target {target_id} named {target_name!r} ({found['status']})")
@@ -243,8 +260,7 @@ def handler(event, context):
     request_type = event["RequestType"]
     gateway_id, target_name, connector_id = _held(event.get("ResourceProperties"))
     physical_id = event.get("PhysicalResourceId") or ""
-    # The physical id says where the target is: on a Delete that follows a
-    # replacement the gateway in the properties can be another one.
+    # The physical id says where the target is.
     old_gateway_id, _, old_target_id = physical_id.partition("/")
     if old_target_id == "none":  # the id a Delete with no physical id was answered with
         old_target_id = ""
@@ -260,16 +276,13 @@ def handler(event, context):
     if not gateway_id:
         raise KeyError("GatewayIdentifier")
 
-    replaces = None
     if request_type == "Update":
         old = _held(event.get("OldResourceProperties"))
         if old_target_id and old == (gateway_id, target_name, connector_id):
             print(f"nothing of target {old_target_id} changed; no call")
             return _result(gateway_id, old_target_id, target_name)
-        if old[:2] == (gateway_id, target_name):
-            # Same name, another connector: the name is taken until the old
-            # target is gone, and this role cannot update one in place.
-            replaces = old[2]
+    mark = _mark(event["StackId"], event["LogicalResourceId"])
+    own_id = old_target_id if old_gateway_id == gateway_id else ""
     return _result(
-        gateway_id, _ensure(gateway_id, target_name, connector_id, deadline, replaces),
+        gateway_id, _ensure(gateway_id, target_name, connector_id, deadline, mark, own_id),
         target_name)

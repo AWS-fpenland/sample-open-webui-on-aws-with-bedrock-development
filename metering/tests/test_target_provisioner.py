@@ -9,12 +9,15 @@ both what the handler answered and what it did to the gateway on the way.
 import importlib.util
 import pathlib
 import sys
+import types
 
 import pytest
 
 HERE = pathlib.Path(__file__).resolve().parent
 GW = "gw-abc123"
 MANTLE = "bedrock-mantle"
+STACK = "arn:aws:cloudformation:us-east-1:111111111111:stack/Gateway/0a1b2c3d"
+LOGICAL = "MantleTarget"
 
 
 def _load():
@@ -28,6 +31,8 @@ def _load():
 
 
 prov = _load()
+# The description of the targets made for the resource the tests' events are for.
+OURS = prov._mark(STACK, LOGICAL)
 
 
 class NotFound(Exception):
@@ -48,6 +53,10 @@ class Control:
 
     `settle` says what a target that is CREATING becomes, and after how many
     reads; a DELETING target is gone after `delete_reads` reads.
+
+    `put` places a target as this resource made it (with its mark for a
+    description); `description=None` places one made by hand, by another
+    resource, or by the provisioner before it wrote the mark.
     """
 
     exceptions = _Exceptions
@@ -67,7 +76,8 @@ class Control:
 
     # -- helpers for tests ------------------------------------------------
     def put(self, name, connector=MANTLE, status="READY", gateway=GW,
-            providers=("GATEWAY_IAM_ROLE",), reasons=(), configuration=None):
+            providers=("GATEWAY_IAM_ROLE",), reasons=(), configuration=None,
+            description=OURS):
         self._n += 1
         target_id = f"T{self._n:03d}"
         self.targets[(gateway, target_id)] = {
@@ -76,6 +86,8 @@ class Control:
             "targetConfiguration": configuration or {
                 "inference": {"connector": {"source": {"connectorId": connector}}}},
         }
+        if description is not None:
+            self.targets[(gateway, target_id)]["description"] = description
         if providers is not None:
             self.targets[(gateway, target_id)]["credentialProviderConfigurations"] = [
                 {"credentialProviderType": p} for p in providers]
@@ -118,19 +130,22 @@ class Control:
             raise NotFound(targetId)
         return {k: v for k, v in target.items() if k != "reads"}
 
-    def create_gateway_target(self, gatewayIdentifier, name, targetConfiguration,
+    def create_gateway_target(self, gatewayIdentifier, name, description, targetConfiguration,
                               credentialProviderConfigurations):
+        assert 1 <= len(description) <= 200
         self.calls.append(("create", gatewayIdentifier, name))
         connector = targetConfiguration["inference"]["connector"]["source"]["connectorId"]
         providers = [c["credentialProviderType"] for c in credentialProviderConfigurations]
         if self.create_conflicts:
             # Another writer took the name after the provisioner's list.
-            self.put(name, connector=connector, status="CREATING", gateway=gatewayIdentifier)
+            self.put(name, connector=connector, status="CREATING", gateway=gatewayIdentifier,
+                     description=description)
             raise Conflict(name)
         if name in self.names(gatewayIdentifier):
             raise Conflict(name)
         target_id = self.put(name, connector=connector, status="CREATING",
-                             gateway=gatewayIdentifier, providers=providers)
+                             gateway=gatewayIdentifier, providers=providers,
+                             description=description)
         self.mutations.append(("created", target_id))
         if self.lose_create_answer:
             raise TimeoutError("the answer was lost")
@@ -189,8 +204,9 @@ def _props(name="bedrock", connector=MANTLE, gateway=GW, **extra):
             "GatewayIdentifier": gateway, "TargetName": name, "ConnectorId": connector, **extra}
 
 
-def _event(request_type, props=None, old=None, physical_id=None):
-    event = {"RequestType": request_type, "ResourceProperties": props or _props()}
+def _event(request_type, props=None, old=None, physical_id=None, logical=LOGICAL, stack=STACK):
+    event = {"RequestType": request_type, "ResourceProperties": props or _props(),
+             "StackId": stack, "LogicalResourceId": logical}
     if old is not None:
         event["OldResourceProperties"] = old
     if physical_id is not None:
@@ -261,18 +277,71 @@ def test_create_adopts_a_ready_target_without_waiting(control, clock):
     assert clock.slept == []
 
 
-def test_create_leaves_a_target_of_that_name_with_another_connector(control, clock):
-    control.put("bedrock", connector="some-other-connector")
+def test_create_writes_this_resource_s_mark_on_the_target(control, clock):
+    prov.handler(_event("Create"), Context())
+    prov.handler(_event("Create", props=_props(name="second"), logical="Other"), Context())
+    prov.handler(_event("Create", props=_props(name="third"), stack=STACK + "x"), Context())
 
-    with pytest.raises(RuntimeError, match="another configuration") as raised:
+    marks = [control.targets[(GW, t)]["description"] for t in ("T001", "T002", "T003")]
+    assert marks[0] == OURS and len(set(marks)) == 3
+    # Nothing of the stack id (the account is in it) is readable in the mark.
+    assert "111111111111" not in marks[0] and "Gateway" not in marks[0]
+
+
+def test_a_resource_under_a_new_logical_id_does_not_take_the_target_over(control, clock):
+    """The resource moves to another logical id: CloudFormation sends Create
+    for the new one first and Delete for the old one in cleanup. Were the
+    Create to adopt the serving target, that Delete would remove it and the
+    stack would end complete with no target."""
+    first = prov.handler(_event("Create"), Context())
+
+    with pytest.raises(RuntimeError, match="did not make") as raised:
+        prov.handler(_event("Create", logical="MantleTargetMoved"), Context())
+
+    assert "(T001: connector 'bedrock-mantle'" in str(raised.value)
+    assert len(control.called("create")) == 1 and control.called("delete") == []
+    # The update rolls back; the old resource still holds its target.
+    result = prov.handler(
+        _event("Update", props=_props(Revision="2"), old=_props(),
+               physical_id=first["PhysicalResourceId"]), Context())
+    assert result["PhysicalResourceId"] == first["PhysicalResourceId"]
+    assert control.names() == ["bedrock"]
+    assert control.targets[(GW, "T001")]["status"] == "READY"
+
+
+def test_the_same_resource_in_another_stack_does_not_take_the_target_over(control, clock):
+    prov.handler(_event("Create"), Context())
+
+    with pytest.raises(RuntimeError, match="did not make"):
+        prov.handler(_event("Create", stack=STACK + "-2"), Context())
+
+    assert control.names() == ["bedrock"] and control.called("delete") == []
+
+
+@pytest.mark.parametrize("status", ["READY", "FAILED", "CREATING", "UPDATE_UNSUCCESSFUL"])
+def test_create_leaves_a_target_of_that_name_it_did_not_make(control, clock, status):
+    """Made by hand, by another resource, or before the mark was written:
+    the same name and configuration do not make it this resource's."""
+    control.put("bedrock", status=status, description=None)
+
+    with pytest.raises(RuntimeError, match="did not make"):
         prov.handler(_event("Create"), Context())
 
-    # The error names the target and what it holds, for the operator to compare.
-    assert "(T001)" in str(raised.value) and "'some-other-connector'" in str(raised.value)
+    assert control.called("create") == [] and control.called("delete") == []
+    assert control.targets[(GW, "T001")]["status"] == status
+
+
+def test_create_leaves_a_target_with_another_description(control, clock):
+    control.put("bedrock", description="the team's inference target")
+
+    with pytest.raises(RuntimeError, match="did not make"):
+        prov.handler(_event("Create"), Context())
+
     assert control.called("create") == [] and control.called("delete") == []
 
 
 FOREIGN = {
+    "another connector": {"connector": "some-other-connector"},
     "another credential provider": {"providers": ("OAUTH",)},
     "a second credential provider": {"providers": ("GATEWAY_IAM_ROLE", "OAUTH")},
     "no credential provider": {"providers": ()},
@@ -287,14 +356,29 @@ FOREIGN = {
 
 
 @pytest.mark.parametrize("what", sorted(FOREIGN))
-def test_create_leaves_a_target_of_that_name_that_is_not_the_one_asked_for(control, clock, what):
-    control.put("bedrock", **FOREIGN[what])
+def test_create_leaves_a_target_of_that_name_that_holds_something_else(control, clock, what):
+    control.put("bedrock", description=None, **FOREIGN[what])
 
-    with pytest.raises(RuntimeError, match="another configuration"):
+    with pytest.raises(RuntimeError, match="did not make") as raised:
         prov.handler(_event("Create"), Context())
 
+    # The error names the target and what it holds, for the operator to compare.
+    assert "(T001: connector " in str(raised.value)
     assert control.called("create") == [] and control.called("delete") == []
     assert control.targets[(GW, "T001")]["status"] == "READY"
+
+
+@pytest.mark.parametrize("what", sorted(FOREIGN))
+def test_its_own_target_that_holds_something_else_is_made_again(control, clock, what):
+    """The mark says whose the target is; what it holds says whether it can
+    stay. This role cannot change it in place."""
+    stale = control.put("bedrock", **FOREIGN[what])
+
+    result = prov.handler(_event("Create"), Context())
+
+    assert result["PhysicalResourceId"] == f"{GW}/T002"
+    assert control.mutations == [("delete", stale), ("gone", stale), ("created", "T002")]
+    assert prov._is_asked(control.get_gateway_target(GW, "T002"), MANTLE)
 
 
 def test_create_makes_the_target_when_the_one_listed_is_gone_at_the_read(control, clock):
@@ -361,9 +445,9 @@ def _taken_by(control, **target):
 
 
 def test_create_conflict_with_a_foreign_target_names_it_and_leaves_it(control, clock):
-    _taken_by(control, connector="some-other-connector")
+    _taken_by(control, description=None)
 
-    with pytest.raises(RuntimeError, match=r"\(T001\) with another configuration"):
+    with pytest.raises(RuntimeError, match=r"\(T001: .*did not make"):
         prov.handler(_event("Create"), Context())
 
     assert control.called("delete") == []
@@ -593,9 +677,34 @@ def test_update_rolled_back_to_the_old_name_adopts_the_old_target(control, clock
     assert control.called("create") == [] and control.called("delete") == []
 
 
+def test_a_failed_rename_rolled_back_keeps_a_target_made_before_the_mark(control, clock):
+    """The rename failed, so the physical id is still the old target. That
+    target has no mark (it was made before the mark was written): it is this
+    resource's by its id."""
+    old = control.put("bedrock", description=None)
+
+    result = prov.handler(
+        _event("Update", props=_props(), old=_props(name="bedrock2"),
+               physical_id=f"{GW}/{old}"), Context())
+
+    assert result["PhysicalResourceId"] == f"{GW}/{old}"
+    assert control.called("create") == [] and control.called("delete") == []
+
+
+def test_the_target_in_the_physical_id_is_its_own_on_that_gateway_only(control, clock):
+    there = control.put("bedrock", gateway="gw-new", description=None)
+
+    with pytest.raises(RuntimeError, match="did not make"):
+        prov.handler(
+            _event("Update", props=_props(gateway="gw-new"), old=_props(),
+                   physical_id=f"{GW}/{there}"), Context())
+
+    assert control.called("delete") == [] and control.called("create") == []
+
+
 def test_update_to_another_gateway_creates_there_and_the_delete_goes_to_the_old_one(control, clock):
     """The stub refuses nothing. The role in infra/lib/gateway-stack.ts covers
-    one gateway, so in a deployment this Delete is refused once the gateway
+    one gateway, so in a deployment the Delete is refused once the gateway
     was replaced; what is held here is which gateway each call names."""
     old = control.put("bedrock")
 
@@ -607,12 +716,22 @@ def test_update_to_another_gateway_creates_there_and_the_delete_goes_to_the_old_
     assert control.called("delete") == []
     assert control.targets[(GW, old)]["status"] == "READY"
 
-    # The Delete of the old physical id names the old gateway even when the
-    # properties it carries do not.
-    prov.handler(
-        _event("Delete", props=_props(gateway="gw-new"), physical_id=f"{GW}/{old}"), Context())
+    # The Delete of the old physical id goes to the gateway in that id.
+    prov.handler(_event("Delete", props=_props(), physical_id=f"{GW}/{old}"), Context())
     assert control.called("delete") == [("delete", GW, old)]
     assert control.names(GW) == [] and control.names("gw-new") == ["bedrock"]
+
+
+def test_update_same_name_other_connector_replaces_a_target_made_before_the_mark(control, clock):
+    old = control.put("bedrock", description=None)
+
+    result = prov.handler(
+        _event("Update", props=_props(connector="other-connector"), old=_props(),
+               physical_id=f"{GW}/{old}"), Context())
+
+    assert result["PhysicalResourceId"] == f"{GW}/T002"
+    assert control.mutations == [("delete", old), ("gone", old), ("created", "T002")]
+    assert control.targets[(GW, "T002")]["description"] == OURS
 
 
 def test_update_same_name_other_connector_deletes_then_creates(control, clock):
@@ -683,13 +802,17 @@ def test_update_same_name_other_connector_rolled_back_over_a_remnant_of_the_new_
     assert control.mutations == [("delete", remnant), ("gone", remnant), ("created", "T002")]
 
 
-def test_update_same_name_other_connector_leaves_a_target_with_a_third_configuration(control, clock):
-    control.put("bedrock", connector="a-third-connector")
+def test_update_same_name_other_connector_leaves_a_target_it_did_not_make(control, clock):
+    """Neither the mark nor the physical id says the target under the name is
+    this resource's, whichever connector it holds."""
+    for connector in (MANTLE, "other-connector", "a-third-connector"):
+        control.targets.clear()
+        control.put("bedrock", connector=connector, description=None)
 
-    with pytest.raises(RuntimeError, match="another configuration"):
-        prov.handler(
-            _event("Update", props=_props(connector="other-connector"), old=_props(),
-                   physical_id=f"{GW}/T000"), Context())
+        with pytest.raises(RuntimeError, match="did not make"):
+            prov.handler(
+                _event("Update", props=_props(connector="other-connector"), old=_props(),
+                       physical_id=f"{GW}/T000"), Context())
 
     assert control.called("delete") == [] and control.called("create") == []
 
@@ -709,18 +832,31 @@ def test_update_same_name_other_connector_fails_when_the_old_target_cannot_be_de
     assert control.targets[(GW, old)]["status"] == "READY"
 
 
-def test_update_to_a_new_name_does_not_replace_a_target_holding_the_old_connector(control, clock):
-    """`replaces` is for the same name only: on a rename with a connector
-    change, a target already under the new name is not this resource's."""
+def test_update_to_a_new_name_leaves_a_target_it_did_not_make_under_that_name(control, clock):
     old = control.put("bedrock")
-    control.put("bedrock2")
+    control.put("bedrock2", description=None)
 
-    with pytest.raises(RuntimeError, match="another configuration"):
+    with pytest.raises(RuntimeError, match="did not make"):
         prov.handler(
             _event("Update", props=_props(name="bedrock2", connector="other-connector"),
                    old=_props(), physical_id=f"{GW}/{old}"), Context())
 
     assert control.called("delete") == []
+
+
+def test_update_to_a_new_name_replaces_its_own_remnant_under_that_name(control, clock):
+    """An earlier rename to that name ended before its target settled and was
+    rolled back; the target it left has the mark and another connector."""
+    old = control.put("bedrock")
+    remnant = control.put("bedrock2")
+
+    result = prov.handler(
+        _event("Update", props=_props(name="bedrock2", connector="other-connector"),
+               old=_props(), physical_id=f"{GW}/{old}"), Context())
+
+    assert result["PhysicalResourceId"] == f"{GW}/T003"
+    assert control.mutations == [("delete", remnant), ("gone", remnant), ("created", "T003")]
+    assert control.targets[(GW, old)]["status"] == "READY"
 
 
 def test_update_with_no_usable_physical_id_ensures_the_target(control, clock):
@@ -797,3 +933,48 @@ def test_an_unknown_request_type_is_refused(control, clock):
     with pytest.raises(ValueError):
         prov.handler(_event("Replace"), Context())
     assert control.calls == []
+
+
+# ── The refresher's update of the same target ───────────────────────────────
+
+@pytest.fixture
+def refresher(monkeypatch):
+    monkeypatch.setenv("INTERCEPTOR_FUNCTION_NAME", "interceptor")
+    monkeypatch.setenv("GATEWAY_ID", GW)
+    # The probe (and its HTTP client) is not what is under test here.
+    probe = types.ModuleType("probe_core")
+    probe.CAPS_COMMENT, probe.probe_matrix = "", None
+    monkeypatch.setitem(sys.modules, "probe_core", probe)
+    spec = importlib.util.spec_from_file_location(
+        "model_refresher", HERE.parent.parent / "gateway" / "refresher" / "index.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _Updates:
+    def __init__(self, items):
+        self.items, self.updates = items, []
+
+    def list_gateway_targets(self, **kwargs):
+        return {"items": self.items}
+
+    def update_gateway_target(self, **kwargs):
+        self.updates.append(kwargs)
+
+
+@pytest.mark.parametrize("summary, sent", [
+    ({"description": OURS}, {"description": OURS}),
+    ({}, {}),  # a target made before the mark: no description is invented
+])
+def test_the_refresher_s_update_sends_the_target_s_description_back(refresher, summary, sent):
+    """The refresher sends the target's whole configuration again; the mark
+    the provisioner knows its target by must be in it."""
+    fake = _Updates([{"targetId": "T001", "name": "bedrock", **summary}])
+    refresher._agc = fake
+
+    assert refresher._resnapshot_connector() == "connector-resnapshotted"
+
+    (update,) = fake.updates
+    assert {k: v for k, v in update.items() if k == "description"} == sent
+    assert update["targetId"] == "T001" and update["name"] == "bedrock"
