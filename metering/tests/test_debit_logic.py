@@ -149,6 +149,7 @@ class _FakeTable:
         self.catalog_reads = 0
         self.catalog_error = None
         self.unprocessed = False
+        self.conflicts = 0  # transactions to cancel for a concurrent write
         for r in pricing:
             self.put(r)
 
@@ -228,6 +229,12 @@ class _FakeTable:
     def update_item(self, TableName, Key, **op):
         self._update((Key["pk"]["S"], Key["sk"]["S"]), op)
 
+    @staticmethod
+    def _cancel(codes):
+        raise ClientError({"Error": {"Code": "TransactionCanceledException",
+                                     "Message": f"Transaction cancelled [{', '.join(codes)}]"},
+                           "CancellationReasons": [{"Code": c} for c in codes]}, "TransactWriteItems")
+
     def transact_write_items(self, TransactItems):
         ops = []
         for t in TransactItems:
@@ -235,9 +242,10 @@ class _FakeTable:
             src = op["Item"] if kind == "Put" else op["Key"]
             ops.append((kind, (src["pk"]["S"], src["sk"]["S"]), op))
         if not all(self._check(key, op) for _, key, op in ops):
-            raise ClientError({"Error": {"Code": "TransactionCanceledException",
-                                         "Message": "Transaction cancelled [ConditionalCheckFailed]"}},
-                              "TransactWriteItems")
+            self._cancel(["None" if self._check(key, op) else "ConditionalCheckFailed" for _, key, op in ops])
+        if self.conflicts:
+            self.conflicts -= 1
+            self._cancel(["TransactionConflict"] + ["None"] * (len(ops) - 1))
         for kind, key, op in ops:
             if kind == "Put":
                 self.put(op["Item"])
@@ -386,9 +394,43 @@ def test_model_with_no_price_row_settles_at_zero_flagged_unpriced(table):
     assert table.catalog_reads == 1
 
 
+def test_oldest_of_two_open_estimates_of_the_user_and_model_is_consumed(table):
+    table.open_estimate("newer", "alice", created_at=TS - 5)
+    table.open_estimate("older", "alice", created_at=TS - 50)
+    debit.handler(_usage(), None)
+    assert table.rows[("EST#older", "EST")]["state"] == {"S": "SETTLED"}
+    assert table.rows[("EST#newer", "EST")]["state"] == {"S": "OPEN"}
+
+
+def test_transaction_cancelled_by_a_concurrent_write_raises_and_the_retry_settles_whole(table):
+    table.open_estimate("mine", "alice", created_at=TS - 10, usd="0.02")
+    table.rows[COUNTER] = {"pk": {"S": COUNTER[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0.02"}}
+    before = copy.deepcopy(table.rows)
+    table.conflicts = 1
+
+    with pytest.raises(ClientError):
+        debit.handler(_usage(), None)
+    assert table.rows == before  # not settled without its estimate
+
+    debit.handler(_usage(), None)
+    c = table.counter()
+    assert c["used_usd"] == pytest.approx(USD) and c["est_usd"] == pytest.approx(0.0)
+    assert table.rows[("EST#mine", "EST")]["state"] == {"S": "SETTLED"}
+
+
+def test_same_key_with_other_token_counts_keeps_the_first_debit_and_is_counted(table):
+    debit.handler(_usage(chat_id="c1", message_id="m1", response_id=""), None)
+    before = copy.deepcopy(table.rows)
+
+    debit.handler(_usage(chat_id="c1", message_id="m1", response_id="", ts=TS + 60, output_tokens=900), None)
+
+    assert table.rows == before
+    assert table.metrics.count("DuplicateSettles") == 1 and table.metrics.count("DuplicateSettleMismatch") == 1
+
+
 def test_redrive_after_settlement_changes_nothing(table):
-    """A pricing outage puts the event in the queue; the retry that follows
-    the outage settles it; the operator then redrives the queue."""
+    """A pricing outage fails the event; a later delivery settles it; the
+    operator then redrives the queue, which still holds a copy."""
     table.catalog_error = ClientError({"Error": {"Code": "InternalServerError", "Message": "x"}}, "BatchGetItem")
     with pytest.raises(ClientError):
         debit.handler(_usage(), None)
@@ -400,3 +442,4 @@ def test_redrive_after_settlement_changes_nothing(table):
 
     assert table.rows == before
     assert table.metrics.count("DuplicateSettles") == 1 and table.metrics.count("SettledCalls") == 1
+    assert "DuplicateSettleMismatch" not in table.metrics

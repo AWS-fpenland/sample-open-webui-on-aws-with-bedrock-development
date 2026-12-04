@@ -165,16 +165,20 @@ The debit Lambda prices the event and attempts one DynamoDB transaction that:
 Provider response ID is the preferred idempotency input. The idempotency row is
 keyed by that input alone, so a second delivery of the same usage is one debit
 even when it carries another event time; it expires with its ledger row.
-Duplicates are counted (`DuplicateSettles`) and write nothing. An event with no
+Duplicates are counted (`DuplicateSettles`) and write nothing; a duplicate whose
+token counts differ from the settled row is also counted in
+`DuplicateSettleMismatch`, and the first debit stands. An event with no
 response ID, message ID or estimate key is identified by subject and event time
-only.
+only. A debit settled before the idempotency row existed is recognised only
+when its redelivery carries the same event time.
 
 Estimate matching uses the oldest OPEN estimate for the same subject and
 canonical model. All OPEN estimates share one index partition, so the lookup
 reads it page by page until it finds a match or the partition ends, for at most
 `ESTIMATE_LOOKUP_MAX_PAGES` pages (default 10, about 1 MB each). When that
 bound stops a lookup, `EstimateLookupTruncated` is emitted, the usage still
-lands, and the reservation waits for the sweeper. Concurrent requests can
+lands, and the reservation waits for the sweeper (which refunds it, or in
+`settle` mode debits it in addition to the usage). Concurrent requests can
 associate an event with the wrong same-model estimate even though the actual
 usage still lands once.
 
@@ -373,9 +377,10 @@ event shape. Verify `DuplicateSettles` and user counters after replay.
 After a pricing outage (the catalog rows could not be read), the queue holds
 the usage events of that period, none of them settled. Once a read of the
 table succeeds again, send each message's event back to the function. An event
-that a retry had already settled before it reached the queue changes nothing
-when it is redriven: it is counted in `DuplicateSettles` and no ledger row,
-counter or estimate is written. By then the sweeper has usually closed the
+that has settled all the same (a message sent twice, or an invocation that
+failed after its transaction was written) changes nothing when it is redriven:
+it is counted in `DuplicateSettles` and no ledger row, counter or estimate is
+written. The queue keeps a message for 14 days. By then the sweeper has usually closed the
 reservations of those requests. In the default `refund` mode the redriven
 usage is the only debit. In `settle` mode the sweeper has already debited the
 estimate, so compare the swept ledger rows of the period (`source` `SWEEPER`)
@@ -440,7 +445,10 @@ stack does not delete the metering table (above).
 - Input estimate uses serialized bytes rather than provider tokenization.
 - All-lane persisted usage is not guaranteed by the interceptor.
 - Direct gateway traffic normally refunds after 15 minutes.
-- Estimate matching is oldest same-subject/same-model within a bounded query.
+- Estimate matching is oldest same-subject/same-model, within a bounded number
+  of index pages.
+- Two usage events with one idempotency key are one debit, the first, even when
+  their token counts differ (`DuplicateSettleMismatch`).
 - Missing rates settle at $0 and do not block.
 - Group rollup can double-add after partial stream redelivery.
 - Reconciliation is account-wide and D-2, not an invoice subsystem.

@@ -187,7 +187,7 @@ export class MeteringStack extends cdk.Stack {
       logRetention: logs.RetentionDays.ONE_MONTH,
       deadLetterQueue: debitDlq,
     });
-    // Debit writes ledger/EST/counters + reads estimates — table-scoped only.
+    // Debit writes ledger/IDEM/EST/counters + reads estimates — table-scoped only.
     this.table.grantReadWriteData(debitFn);
     this.alertsTopic.grantPublish(debitFn);
     debitFn.addToRolePolicy(metricsPolicy);

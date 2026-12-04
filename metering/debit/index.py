@@ -116,7 +116,7 @@ def _catalog_entry(model: str) -> dict:
 # one partition and the filter on (sub, model) runs after each page is read.
 # Pages are followed until a match or the end of the partition; the bound keeps
 # one settle inside the function timeout when the partition is very large.
-_ESTIMATE_MAX_PAGES = int(os.environ.get("ESTIMATE_LOOKUP_MAX_PAGES", "10"))
+_ESTIMATE_MAX_PAGES = max(1, int(os.environ.get("ESTIMATE_LOOKUP_MAX_PAGES", "10")))
 
 
 def _find_open_estimate(sub: str, model: str) -> dict | None:
@@ -222,9 +222,8 @@ def _settle(detail: dict):
     # Settle consumes the caller's OPEN admission estimate. The interceptor's
     # estimate key is a gateway-side hash (sub + body + minute) the app-tier
     # capture can never reconstruct, so matching is by CONTENT, not key: the
-    # oldest OPEN estimate for the same (sub, model). The OPEN set is small by
-    # construction (bounded by max-stream-duration × request rate), so a
-    # filtered GSI query, paged to its first match, is cheap. The matched estimate is ALSO the authoritative
+    # oldest OPEN estimate for the same (sub, model), found by a filtered GSI
+    # query paged to its first match (_find_open_estimate). The matched estimate is ALSO the authoritative
     # source for the gateway-observed lane and the fallback price of unpriced
     # models — the app-tier filter can't see either, so we look it up first and
     # let it fill those in below.
@@ -364,20 +363,31 @@ def _settle(detail: dict):
     except ClientError as e:
         if "TransactionCanceled" not in str(e) and "ConditionalCheckFailed" not in str(e):
             raise
-        # Two distinct cancellation causes:
+        codes = [r.get("Code") for r in e.response.get("CancellationReasons") or []]
+        if codes and "ConditionalCheckFailed" not in codes:
+            # cancelled by a concurrent write or throttling, not by one of our
+            # conditions: nothing was read wrong, so let the retry settle it whole
+            raise
+        # Two distinct condition failures:
         #  (a) the idempotency row (or, for a debit older than that row, the
         #      ledger row) exists → duplicate event (EventBridge at-least-once,
         #      or a redrive of the queue) — done, nothing is written;
         #  (b) the matched estimate was concurrently swept/settled → retry once
         #      WITHOUT the estimate branch (the actual still must land).
-        dup = ddb.get_item(TableName=TABLE, Key=idem_key, ConsistentRead=True).get("Item") or ddb.get_item(
-            TableName=TABLE,
-            Key={"pk": ledger_item["pk"], "sk": ledger_item["sk"]},
-            ConsistentRead=True,
-        ).get("Item")
-        if dup:
+        idem = ddb.get_item(TableName=TABLE, Key=idem_key, ConsistentRead=True).get("Item")
+        settled_key = (
+            {"pk": idem["ledger_pk"], "sk": idem["ledger_sk"]} if idem
+            else {"pk": ledger_item["pk"], "sk": ledger_item["sk"]}
+        )
+        settled = ddb.get_item(TableName=TABLE, Key=settled_key, ConsistentRead=True).get("Item")
+        if idem or settled:
             log.info(f"duplicate settle skipped for {key}")
             _metric("DuplicateSettles")
+            if settled and any(settled.get(a) != ledger_item[a] for a in ("tokens_in", "tokens_out")):
+                # same key, other usage: not a redelivery of what was settled.
+                # Still one debit (the first), but visible to the operator.
+                log.warning(f"duplicate settle for {key} carries different token counts; first debit kept")
+                _metric("DuplicateSettleMismatch")
             return
         log.info(f"estimate raced for {key}; settling without estimate consumption")
         ddb.transact_write_items(TransactItems=[idem_put, ledger_put, _counter_update(False)])
