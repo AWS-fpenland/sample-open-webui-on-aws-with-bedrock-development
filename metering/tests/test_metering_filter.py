@@ -469,19 +469,14 @@ def test_the_inlet_says_nothing_below_the_soft_limit_or_without_a_row():
         assert notes == [] and len(table.calls) == 1
 
 
-def test_a_negative_estimate_counts_as_0_in_the_notice_and_its_percentage():
+def test_a_negative_estimate_does_not_hold_the_warning_back():
     # A counter an earlier version left below 0 (docs/METERING.md, Counter
     # reset): recorded spend alone decides, as in the gateway's check and the
     # admin API's totals.
     f = _filter()
     f._ddb = Table(_counter(4, -0.5, 4, 5))
     notes, *_ = _run_inlet(f)
-    assert len(notes) == 1 and "80%" in notes[0]["data"]["content"]
-
-    f = _filter()
-    f._ddb = Table(_counter(4.5, -2, 4, 5))
-    notes, *_ = _run_inlet(f)
-    assert len(notes) == 1 and "90%" in notes[0]["data"]["content"]
+    assert len(notes) == 1
 
     # Below the soft limit on recorded spend, a negative estimate changes nothing.
     f = _filter()
@@ -490,7 +485,15 @@ def test_a_negative_estimate_counts_as_0_in_the_notice_and_its_percentage():
     assert notes == []
 
 
-def test_a_positive_estimate_alone_brings_the_notice():
+def test_the_percentage_with_a_negative_estimate_is_that_of_recorded_spend():
+    for used, est, shown in ((4, -0.5, "80%"), (4.5, -2, "90%")):
+        f = _filter()
+        f._ddb = Table(_counter(used, est, 4, 5))
+        notes, *_ = _run_inlet(f)
+        assert len(notes) == 1 and shown in notes[0]["data"]["content"]
+
+
+def test_a_positive_estimate_alone_brings_the_warning():
     f = _filter()
     f._ddb = Table(_counter(3.5, 0.5, 4, 5))
     notes, *_ = _run_inlet(f)
