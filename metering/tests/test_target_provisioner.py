@@ -60,22 +60,25 @@ class Control:
         self.delete_reads = 1
         self.create_conflicts = False
         self.lose_create_answer = False
+        self.delete_conflicts = False
+        self.vanish_after_list = set()  # target ids deleted between a list and the get
         self._n = 0
         self.mutations = []  # the order targets were made and removed in
 
     # -- helpers for tests ------------------------------------------------
     def put(self, name, connector=MANTLE, status="READY", gateway=GW,
-            providers=("GATEWAY_IAM_ROLE",), reasons=()):
+            providers=("GATEWAY_IAM_ROLE",), reasons=(), configuration=None):
         self._n += 1
         target_id = f"T{self._n:03d}"
         self.targets[(gateway, target_id)] = {
             "targetId": target_id, "name": name, "status": status, "reads": 0,
             "statusReasons": list(reasons),
-            "targetConfiguration": {
+            "targetConfiguration": configuration or {
                 "inference": {"connector": {"source": {"connectorId": connector}}}},
-            "credentialProviderConfigurations": [
-                {"credentialProviderType": p} for p in providers],
         }
+        if providers is not None:
+            self.targets[(gateway, target_id)]["credentialProviderConfigurations"] = [
+                {"credentialProviderType": p} for p in providers]
         return target_id
 
     def names(self, gateway=GW):
@@ -98,11 +101,14 @@ class Control:
 
     def get_gateway_target(self, gatewayIdentifier, targetId):
         self.calls.append(("get", gatewayIdentifier, targetId))
+        if targetId in self.vanish_after_list:
+            self.targets.pop((gatewayIdentifier, targetId), None)
         target = self.targets.get((gatewayIdentifier, targetId))
         if target is None:
             raise NotFound(targetId)
         target["reads"] += 1
-        if target["status"] == "CREATING" and target["reads"] > self.settle[1]:
+        in_progress = ("CREATING", "UPDATING", "SYNCHRONIZING")
+        if target["status"] in in_progress and target["reads"] > self.settle[1]:
             target["status"] = self.settle[0]
             if self.settle[0] != "READY":
                 target["statusReasons"] = ["the connector refused"]
@@ -135,6 +141,8 @@ class Control:
         target = self.targets.get((gatewayIdentifier, targetId))
         if target is None:
             raise NotFound(targetId)
+        if self.delete_conflicts:
+            raise Conflict(targetId)
         target["status"], target["reads"] = "DELETING", 0
         self.mutations.append(("delete", targetId))
         return {"targetId": targetId, "status": "DELETING"}
@@ -256,19 +264,59 @@ def test_create_adopts_a_ready_target_without_waiting(control, clock):
 def test_create_leaves_a_target_of_that_name_with_another_connector(control, clock):
     control.put("bedrock", connector="some-other-connector")
 
+    with pytest.raises(RuntimeError, match="another configuration") as raised:
+        prov.handler(_event("Create"), Context())
+
+    # The error names the target and what it holds, for the operator to compare.
+    assert "(T001)" in str(raised.value) and "'some-other-connector'" in str(raised.value)
+    assert control.called("create") == [] and control.called("delete") == []
+
+
+FOREIGN = {
+    "another credential provider": {"providers": ("OAUTH",)},
+    "a second credential provider": {"providers": ("GATEWAY_IAM_ROLE", "OAUTH")},
+    "no credential provider": {"providers": ()},
+    "no credential list at all": {"providers": None},
+    "an MCP target": {"configuration": {"mcp": {"lambda": {"lambdaArn": "arn"}}}},
+    "an inference target with a provider, not a connector": {
+        "configuration": {"inference": {"provider": {"endpoint": "https://example.com"}}}},
+    "an inference target with an empty connector": {
+        "configuration": {"inference": {"connector": {}}}},
+    "no configuration at all": {"configuration": {"http": None}},
+}
+
+
+@pytest.mark.parametrize("what", sorted(FOREIGN))
+def test_create_leaves_a_target_of_that_name_that_is_not_the_one_asked_for(control, clock, what):
+    control.put("bedrock", **FOREIGN[what])
+
     with pytest.raises(RuntimeError, match="another configuration"):
         prov.handler(_event("Create"), Context())
 
     assert control.called("create") == [] and control.called("delete") == []
+    assert control.targets[(GW, "T001")]["status"] == "READY"
 
 
-def test_create_leaves_a_target_of_that_name_with_another_credential_provider(control, clock):
-    control.put("bedrock", providers=("OAUTH",))
+def test_create_makes_the_target_when_the_one_listed_is_gone_at_the_read(control, clock):
+    gone = control.put("bedrock")
+    control.vanish_after_list.add(gone)
 
-    with pytest.raises(RuntimeError, match="another configuration"):
-        prov.handler(_event("Create"), Context())
+    result = prov.handler(_event("Create"), Context())
 
-    assert control.called("create") == [] and control.called("delete") == []
+    assert result["PhysicalResourceId"] == f"{GW}/T002"
+    assert control.names() == ["bedrock"]
+
+
+@pytest.mark.parametrize("status", ["CREATING", "UPDATING", "SYNCHRONIZING"])
+def test_create_waits_for_a_found_target_that_is_on_its_way(control, clock, status):
+    found = control.put("bedrock", status=status)
+    control.settle = ("READY", 3)
+
+    result = prov.handler(_event("Create"), Context())
+
+    assert result["PhysicalResourceId"] == f"{GW}/{found}"
+    assert control.called("create") == []
+    assert clock.slept == [prov.POLL_SECONDS] * 2  # the find's own read is the first
 
 
 def test_create_replaces_a_failed_target_of_that_name(control, clock):
@@ -314,21 +362,71 @@ def test_create_conflict_with_a_foreign_target_is_raised(control, clock):
     assert control.targets[(GW, "T001")]["status"] == "READY"
 
 
-def test_create_fails_with_the_reason_when_the_target_fails(control, clock):
+def test_create_fails_with_the_reason_and_removes_the_target_it_made_when_it_fails(control, clock):
+    """Nothing was told of the failed target's id, so nothing else would
+    remove it; the name is free for the next attempt."""
     control.settle = ("FAILED", 1)
 
-    with pytest.raises(RuntimeError, match="FAILED, not READY: the connector refused"):
+    with pytest.raises(RuntimeError, match="T001 reached status FAILED, not READY: "
+                                           "the connector refused"):
+        prov.handler(_event("Create"), Context())
+
+    assert control.targets == {}
+    assert control.mutations == [("created", "T001"), ("delete", "T001"), ("gone", "T001")]
+
+
+def test_create_reports_the_failed_create_when_its_target_cannot_be_removed(control, clock, capsys):
+    control.settle = ("FAILED", 1)
+    control.delete_conflicts = True
+
+    with pytest.raises(RuntimeError, match="reached status FAILED"):
+        prov.handler(_event("Create"), Context())
+
+    assert "failed target T001 was not removed: Conflict" in capsys.readouterr().out
+
+
+def test_create_says_so_when_a_failed_target_gives_no_reason(control, clock, capsys):
+    failed = control.put("bedrock", status="FAILED")
+    del control.targets[(GW, failed)]["statusReasons"]
+
+    prov.handler(_event("Create"), Context())
+
+    assert f"target {failed} is FAILED (no reason given); replacing it" in capsys.readouterr().out
+
+
+def test_a_created_target_that_ends_in_another_status_is_an_error_and_is_left(control, clock):
+    control.settle = ("UPDATE_UNSUCCESSFUL", 1)
+
+    with pytest.raises(RuntimeError, match="reached status UPDATE_UNSUCCESSFUL, not READY"):
+        prov.handler(_event("Create"), Context())
+
+    assert control.called("delete") == []
+
+
+def test_a_created_target_that_is_deleted_while_awaited_is_an_error(control, clock):
+    real_get = control.get_gateway_target
+
+    def get(gatewayIdentifier, targetId):
+        if control.called("create"):
+            control.targets.pop((gatewayIdentifier, targetId), None)
+        return real_get(gatewayIdentifier=gatewayIdentifier, targetId=targetId)
+
+    control.get_gateway_target = get
+    with pytest.raises(RuntimeError, match="T001 was deleted while it was awaited"):
         prov.handler(_event("Create"), Context())
 
 
 @pytest.mark.parametrize("status", ["UPDATE_UNSUCCESSFUL", "SYNCHRONIZE_UNSUCCESSFUL"])
-def test_create_does_not_adopt_or_remove_a_target_whose_last_change_failed(control, clock, status):
-    control.put("bedrock", status=status, reasons=["sync failed"])
+def test_create_adopts_as_it_is_a_target_whose_later_change_failed(control, clock, status, capsys):
+    """The target exists with the configuration asked for; a refresh of it
+    that failed afterwards is not the provisioner's to undo by deleting it."""
+    found = control.put("bedrock", status=status, reasons=["sync failed"])
 
-    with pytest.raises(RuntimeError, match=f"{status}, not READY: sync failed"):
-        prov.handler(_event("Create"), Context())
+    result = prov.handler(_event("Create"), Context())
 
+    assert result["PhysicalResourceId"] == f"{GW}/{found}"
     assert control.called("delete") == [] and control.called("create") == []
+    assert f"adopted target {found} ({status}: sync failed)" in capsys.readouterr().out
 
 
 def test_create_stops_waiting_before_the_invocation_ends(control, clock):
@@ -348,10 +446,20 @@ def test_the_wait_has_a_bound_without_a_context(control, clock):
     control.settle = ("READY", 10_000)
     start = clock.now
 
-    with pytest.raises(RuntimeError, match="still CREATING"):
+    with pytest.raises(RuntimeError, match="T001 is still CREATING"):
         prov.handler(_event("Create"), None)
 
     assert clock.now - start <= prov.DEFAULT_BUDGET_SECONDS
+    assert clock.now - start > prov.DEFAULT_BUDGET_SECONDS - 2 * prov.POLL_SECONDS
+
+
+def test_with_less_time_left_than_the_reserve_nothing_is_waited_for(control, clock):
+    start = clock.now
+
+    with pytest.raises(RuntimeError, match="still CREATING"):
+        prov.handler(_event("Create"), Context(seconds=prov.RESERVE_SECONDS - 5))
+
+    assert clock.now == start and clock.slept == []
 
 
 # ── Update ──────────────────────────────────────────────────────────────────
@@ -425,7 +533,9 @@ def test_update_to_a_new_name_that_fails_keeps_the_old_target(control, clock):
                    physical_id=f"{GW}/{old}"), Context())
 
     assert control.targets[(GW, old)]["status"] == "READY"
-    assert control.called("delete") == []
+    # Only the failed new target was removed: no orphan is left under the new name.
+    assert control.called("delete") == [("delete", GW, "T002")]
+    assert control.names() == ["bedrock"]
 
 
 def test_update_rolled_back_to_the_old_name_adopts_the_old_target(control, clock):
@@ -443,6 +553,9 @@ def test_update_rolled_back_to_the_old_name_adopts_the_old_target(control, clock
 
 
 def test_update_to_another_gateway_creates_there_and_the_delete_goes_to_the_old_one(control, clock):
+    """The stub refuses nothing. The role in infra/lib/gateway-stack.ts covers
+    one gateway, so in a deployment this Delete is refused once the gateway
+    was replaced; what is held here is which gateway each call names."""
     old = control.put("bedrock")
 
     result = prov.handler(
@@ -493,6 +606,82 @@ def test_update_same_name_other_connector_retried_after_the_delete(control, cloc
     assert len(control.called("create")) == 1
 
 
+def test_update_same_name_other_connector_rolled_back_after_the_new_target_failed(control, clock):
+    """The forward update deleted the old target and its new one failed. The
+    rollback is the same case with the connectors swapped and must end with a
+    serving target, whatever the first attempt left under the name."""
+    old = control.put("bedrock")
+    control.settle = ("FAILED", 1)
+    with pytest.raises(RuntimeError, match="not READY"):
+        prov.handler(
+            _event("Update", props=_props(connector="other-connector"), old=_props(),
+                   physical_id=f"{GW}/{old}"), Context())
+    control.settle = ("READY", 1)
+
+    result = prov.handler(
+        _event("Update", props=_props(), old=_props(connector="other-connector"),
+               physical_id=f"{GW}/{old}"), Context())
+
+    assert control.names() == ["bedrock"]
+    target_id = result["PhysicalResourceId"].split("/")[1]
+    assert control.targets[(GW, target_id)]["status"] == "READY"
+    connector = control.targets[(GW, target_id)]["targetConfiguration"]["inference"]["connector"]
+    assert connector == {"source": {"connectorId": MANTLE}}
+
+
+def test_update_same_name_other_connector_rolled_back_over_a_remnant_of_the_new_target(control, clock):
+    """The forward attempt ended before its new target settled; the rollback
+    finds that target, with the connector being rolled back from, under the name."""
+    remnant = control.put("bedrock", connector="other-connector")
+
+    result = prov.handler(
+        _event("Update", props=_props(), old=_props(connector="other-connector"),
+               physical_id=f"{GW}/T000"), Context())
+
+    assert result["PhysicalResourceId"] == f"{GW}/T002"
+    assert control.mutations == [("delete", remnant), ("gone", remnant), ("created", "T002")]
+
+
+def test_update_same_name_other_connector_leaves_a_target_with_a_third_configuration(control, clock):
+    control.put("bedrock", connector="a-third-connector")
+
+    with pytest.raises(RuntimeError, match="another configuration"):
+        prov.handler(
+            _event("Update", props=_props(connector="other-connector"), old=_props(),
+                   physical_id=f"{GW}/T000"), Context())
+
+    assert control.called("delete") == [] and control.called("create") == []
+
+
+def test_update_same_name_other_connector_fails_when_the_old_target_cannot_be_deleted(control, clock):
+    """A target in the middle of another change (the refresher's update) is
+    refused by the service; nothing is created over it."""
+    old = control.put("bedrock")
+    control.delete_conflicts = True
+
+    with pytest.raises(Conflict):
+        prov.handler(
+            _event("Update", props=_props(connector="other-connector"), old=_props(),
+                   physical_id=f"{GW}/{old}"), Context())
+
+    assert control.called("create") == []
+    assert control.targets[(GW, old)]["status"] == "READY"
+
+
+def test_update_to_a_new_name_does_not_replace_a_target_holding_the_old_connector(control, clock):
+    """`replaces` is for the same name only: on a rename with a connector
+    change, a target already under the new name is not this resource's."""
+    old = control.put("bedrock")
+    control.put("bedrock2")
+
+    with pytest.raises(RuntimeError, match="another configuration"):
+        prov.handler(
+            _event("Update", props=_props(name="bedrock2", connector="other-connector"),
+                   old=_props(), physical_id=f"{GW}/{old}"), Context())
+
+    assert control.called("delete") == []
+
+
 def test_update_with_no_usable_physical_id_ensures_the_target(control, clock):
     result = prov.handler(
         _event("Update", props=_props(), old=_props(), physical_id="not-ours"), Context())
@@ -520,6 +709,24 @@ def test_delete_of_a_target_that_is_gone_succeeds(control, clock):
     assert control.calls == [("delete", GW, "T404")]
 
 
+def test_delete_needs_only_the_physical_id(control, clock):
+    target = control.put("bedrock")
+
+    result = prov.handler(
+        {"RequestType": "Delete", "PhysicalResourceId": f"{GW}/{target}"}, Context())
+
+    assert result == {"PhysicalResourceId": f"{GW}/{target}"}
+    assert control.targets == {}
+
+
+def test_delete_refused_by_the_service_is_an_error(control, clock):
+    target = control.put("bedrock")
+    control.delete_conflicts = True
+
+    with pytest.raises(Conflict):
+        prov.handler(_event("Delete", physical_id=f"{GW}/{target}"), Context())
+
+
 def test_delete_leaves_other_targets_of_the_gateway(control, clock):
     ours = control.put("bedrock")
     control.put("web-search")
@@ -541,7 +748,7 @@ def test_delete_that_does_not_finish_is_an_error(control, clock):
     target = control.put("bedrock")
     control.delete_reads = 10_000
 
-    with pytest.raises(RuntimeError, match="still DELETING after its delete"):
+    with pytest.raises(RuntimeError, match=f"{target} is still DELETING after its delete"):
         prov.handler(_event("Delete", physical_id=f"{GW}/{target}"), Context())
 
 

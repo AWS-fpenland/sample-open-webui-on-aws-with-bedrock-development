@@ -10,9 +10,8 @@ contract: it RETURNS a result object ({"PhysicalResourceId", "Data"}) rather
 than POSTing to a response URL. The provider framework relays that to
 CloudFormation and polls isComplete if configured.
 
-It creates/deletes the bedrock-mantle inference connector target on the gateway
-via the bedrock-agentcore-control API, so the whole gateway lifecycle stays in
-CDK. The gateway's own execution role provides outbound auth (GATEWAY_IAM_ROLE),
+It creates/deletes the inference connector target on the gateway via the
+bedrock-agentcore-control API, so the whole gateway lifecycle stays in CDK. The gateway's own execution role provides outbound auth (GATEWAY_IAM_ROLE),
 so no credentials are configured on the target.
 
 Properties:
@@ -24,18 +23,25 @@ The physical id is "<gateway id>/<target id>".
 
 Create looks for a target of that name on the gateway first. One whose
 configuration is the one asked for is adopted: that is the target an earlier
-attempt made before its answer was lost. One with another configuration is not
-this resource's, and the create fails without touching it.
+attempt made before its answer was lost (the function cannot tell it from one
+somebody else made with the same name and configuration, and from then on
+treats it as its own). A FAILED one is deleted and made again. One with another
+configuration is not this resource's, and the create fails without touching it.
 
-Update never removes the serving target before its successor is READY, except
-in one case:
+Update:
   - nothing the target holds changed: no call, the same physical id;
-  - another name or another gateway: the new target is created and its id
-    returned; CloudFormation then sends Delete for the old physical id;
-  - the same name on the same gateway with another connector: the name is
-    taken, so the old target is deleted and the new one created. The gateway
-    has no target while that runs. Changing a target in place takes
-    UpdateGatewayTarget, which this function's role does not hold.
+  - another name: the new target is created and its id returned once it is
+    READY; CloudFormation then sends Delete for the old physical id, and the
+    old target serves until then;
+  - the same name with another connector: the name is taken, so the target of
+    that name with the old connector is deleted and the new one created. The
+    gateway has no target while that runs. Changing a target in place takes
+    UpdateGatewayTarget, which this function's role does not hold. A rollback
+    of this case is the same case with the connectors swapped.
+
+Delete addresses the gateway named in the physical id. After the gateway
+itself was replaced that is the old gateway, which the role in
+infra/lib/gateway-stack.ts no longer covers: that Delete is refused.
 """
 
 import time
@@ -50,27 +56,36 @@ RESERVE_SECONDS = 20
 # Used when the context does not say how long is left.
 DEFAULT_BUDGET_SECONDS = 330
 
-# A target in one of these does not change again by itself.
+# A target in one of these is no longer on its way to another status.
 SETTLED = ("READY", "FAILED", "UPDATE_UNSUCCESSFUL", "SYNCHRONIZE_UNSUCCESSFUL")
+# Statuses of a target that exists with its configuration. The last two are a
+# later update or synchronization that failed (the refresher's, for one): the
+# target is still the one asked for, and is adopted as it is.
+ADOPTED = ("READY", "UPDATE_UNSUCCESSFUL", "SYNCHRONIZE_UNSUCCESSFUL")
 
 
 def _deadline(context):
     remaining = getattr(context, "get_remaining_time_in_millis", None)
     budget = remaining() / 1000 - RESERVE_SECONDS if remaining else DEFAULT_BUDGET_SECONDS
-    return time.monotonic() + max(budget, 0)
+    return time.monotonic() + budget
 
 
 def _configuration(connector_id):
     return {"inference": {"connector": {"source": {"connectorId": connector_id}}}}
 
 
-def _is_asked(target, connector_id):
-    """Whether a target read with GetGatewayTarget is the one this resource asks for."""
+def _held_by(target):
+    """(connector id, credential provider types) of a target read with GetGatewayTarget."""
     inference = (target.get("targetConfiguration") or {}).get("inference") or {}
     source = (inference.get("connector") or {}).get("source") or {}
     providers = [c.get("credentialProviderType")
                  for c in target.get("credentialProviderConfigurations") or []]
-    return source.get("connectorId") == connector_id and providers == ["GATEWAY_IAM_ROLE"]
+    return source.get("connectorId"), providers
+
+
+def _is_asked(target, connector_id):
+    """Whether a target read with GetGatewayTarget is the one this resource asks for."""
+    return _held_by(target) == (connector_id, ["GATEWAY_IAM_ROLE"])
 
 
 def _reasons(target):
@@ -133,26 +148,37 @@ def _delete(gateway_id, target_id, deadline):
     _wait_gone(gateway_id, target_id, deadline)
 
 
-def _ensure(gateway_id, target_name, connector_id, deadline):
-    """The id of a READY target of that name and configuration: adopted or created."""
+def _foreign(gateway_id, target_name, found):
+    connector, providers = _held_by(found)
+    return RuntimeError(
+        f"gateway {gateway_id} already has a target named {target_name!r} "
+        f"({found['targetId']}) with another configuration (connector {connector!r}, "
+        f"credential providers {providers}); it is not this resource's and was left as it is")
+
+
+def _ensure(gateway_id, target_name, connector_id, deadline, replaces=None):
+    """The id of a target of that name and configuration: adopted or created.
+
+    `replaces` is the connector this resource's target of that name had before
+    an Update: a target found with it is this resource's own and gives way.
+    """
     found = _find(gateway_id, target_name)
     if found and not _is_asked(found, connector_id):
-        raise RuntimeError(
-            f"gateway {gateway_id} already has a target named {target_name!r} "
-            f"({found['targetId']}) with another configuration; it is not this resource's "
-            "and was left as it is")
+        if not (replaces and _is_asked(found, replaces)):
+            raise _foreign(gateway_id, target_name, found)
+        print(f"replacing target {found['targetId']} named {target_name!r} "
+              f"(connector {replaces!r}): delete, then create")
+        _delete(gateway_id, found["targetId"], deadline)
+        found = None
     if found:
         target_id = found["targetId"]
         print(f"found target {target_id} named {target_name!r} ({found['status']})")
         # None: it was being deleted and is gone, so the name is free.
         settled = _wait_settled(gateway_id, target_id, deadline)
-        if settled and settled["status"] == "READY":
-            print(f"adopted target {target_id}")
+        if settled and settled["status"] in ADOPTED:
+            print(f"adopted target {target_id} ({settled['status']}: {_reasons(settled)})"
+                  if settled["status"] != "READY" else f"adopted target {target_id}")
             return target_id
-        if settled and settled["status"] != "FAILED":
-            raise RuntimeError(
-                f"inference target {target_id} is {settled['status']}, not READY: "
-                f"{_reasons(settled)}")
         if settled:
             # A create that failed serves nothing and holds the name.
             print(f"target {target_id} is FAILED ({_reasons(settled)}); replacing it")
@@ -178,9 +204,16 @@ def _ensure(gateway_id, target_name, connector_id, deadline):
         return target_id
     if not settled:
         raise RuntimeError(f"inference target {target_id} was deleted while it was awaited")
-    raise RuntimeError(
+    error = RuntimeError(
         f"inference target {target_id} reached status {settled['status']}, not READY: "
         f"{_reasons(settled)}")
+    if settled["status"] == "FAILED":
+        # Nothing was told of this target's id, so nothing else would remove it.
+        try:
+            _delete(gateway_id, target_id, deadline)
+        except Exception as exc:  # the failure to report is the create's
+            print(f"failed target {target_id} was not removed: {type(exc).__name__}")
+    raise error
 
 
 def _result(gateway_id, target_id, target_name):
@@ -198,10 +231,7 @@ def _held(props):
 def handler(event, context):
     """CDK custom-resources.Provider onEvent contract: return a dict; raise to fail."""
     request_type = event["RequestType"]
-    props = event.get("ResourceProperties", {}) or {}
-    gateway_id, target_name, connector_id = _held(props)
-    if not gateway_id:
-        raise KeyError("GatewayIdentifier")
+    gateway_id, target_name, connector_id = _held(event.get("ResourceProperties"))
     physical_id = event.get("PhysicalResourceId") or ""
     # The physical id says where the target is: on a Delete that follows a
     # replacement the gateway in the properties can be another one.
@@ -210,26 +240,26 @@ def handler(event, context):
         old_target_id = ""
     deadline = _deadline(context)
 
-    if request_type == "Create":
-        return _result(gateway_id, _ensure(gateway_id, target_name, connector_id, deadline),
-                       target_name)
-
-    if request_type == "Update":
-        old = _held(event.get("OldResourceProperties"))
-        if old_target_id and old == (gateway_id, target_name, connector_id):
-            print(f"nothing of target {old_target_id} changed; no call")
-            return _result(gateway_id, old_target_id, target_name)
-        if old_target_id and old_gateway_id == gateway_id and old[1] == target_name:
-            # Same name, another connector: the name is taken until the old
-            # target is gone, and this role cannot update one in place.
-            print(f"replacing target {old_target_id} named {target_name!r}: delete, then create")
-            _delete(gateway_id, old_target_id, deadline)
-        return _result(gateway_id, _ensure(gateway_id, target_name, connector_id, deadline),
-                       target_name)
-
     if request_type == "Delete":
         if old_target_id:
             _delete(old_gateway_id, old_target_id, deadline)
         return {"PhysicalResourceId": physical_id or f"{gateway_id}/none"}
 
-    raise ValueError(f"unexpected RequestType {request_type}")
+    if request_type not in ("Create", "Update"):
+        raise ValueError(f"unexpected RequestType {request_type}")
+    if not gateway_id:
+        raise KeyError("GatewayIdentifier")
+
+    replaces = None
+    if request_type == "Update":
+        old = _held(event.get("OldResourceProperties"))
+        if old_target_id and old == (gateway_id, target_name, connector_id):
+            print(f"nothing of target {old_target_id} changed; no call")
+            return _result(gateway_id, old_target_id, target_name)
+        if old[:2] == (gateway_id, target_name):
+            # Same name, another connector: the name is taken until the old
+            # target is gone, and this role cannot update one in place.
+            replaces = old[2]
+    return _result(
+        gateway_id, _ensure(gateway_id, target_name, connector_id, deadline, replaces),
+        target_name)

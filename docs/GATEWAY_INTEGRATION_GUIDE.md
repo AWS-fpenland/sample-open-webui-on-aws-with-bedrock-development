@@ -190,34 +190,47 @@ so commit intentional probe results even when live refresh is enabled.
 
 ## Inference target lifecycle
 
-The `bedrock` target is a custom resource of the gateway stack
+The inference target is a custom resource of the gateway stack
 ([`gateway/provisioner/index.py`](../gateway/provisioner/index.py)). Its
-properties are the gateway, the target name, and the connector ID.
+properties are the gateway, the target name, and the connector ID; the stack
+sets the name `bedrock` and the connector `bedrock-mantle`.
 
 - **Create** looks for a target of that name on the gateway first. A target
-  with the requested connector and the gateway's own role as its credential is
-  taken over, so a deployment retried after a lost or timed-out answer ends
-  with one target. A failed target of that name and configuration is deleted
-  and created again. A target of that name with another configuration is left
-  as it is and the deployment fails, naming it.
-- **Update, nothing of the target changed:** no call to the gateway.
-- **Update, another target name (or another gateway):** the new target is
-  created and must be `READY` before CloudFormation deletes the old one. The
-  old target serves until then. Model IDs carry the target name as their
-  prefix, so clients see the new prefix after the change.
+  with the requested connector and the gateway's own role as its only
+  credential is taken over, so a deployment retried after a lost or timed-out
+  answer ends with one target. The function cannot tell such a target from one
+  made by hand with the same name and configuration: it takes that one over
+  too, and deletes it when the stack's resource is deleted. A failed target of
+  that name and configuration is deleted and created again. A target of that
+  name with any other configuration is left as it is, and the deployment fails
+  with its ID, connector, and credential types.
+- **Update, nothing of the target changed:** no call to the gateway, and no
+  check that the target still exists.
+- **Update, another target name:** the new target is created and must be
+  `READY` before CloudFormation deletes the old one, which serves until then.
+  The stack's `TargetName` alone is not a rename: the interceptors'
+  `TARGET_PREFIX`, the refresher's `CONNECTOR_TARGET_NAME`, and the pipe's
+  model prefix name `bedrock` too and change with it.
 - **Update, the same name with another connector:** the old target is deleted
   before the new one is created, because the name is in use until then. The
-  gateway has no inference target while that runs, and none if the create
-  fails until a deployment succeeds. Changing a target in place would take
-  `UpdateGatewayTarget`, which the provisioner's role is not granted. Plan
-  this change for a quiet period, or deploy the new connector under a new
-  target name.
-- **Delete** of a target that is already gone succeeds. Other targets on the
-  gateway are never touched.
+  gateway has no inference target while that runs. If the new target fails,
+  CloudFormation's rollback is the same step back to the old connector, and
+  the gateway has no target until that ends. Changing a target in place would
+  take `UpdateGatewayTarget`, which the provisioner's role is not granted.
+  Plan this change for a quiet period.
+- **Delete** of a target that is already gone succeeds. A delete the service
+  refuses, or one that is not finished when the function's time ends, fails
+  the resource's deletion; run the stack operation again.
 
-The function waits for a target only as long as its own invocation lasts and
-then fails with the target's status and reasons; a later deployment takes the
-same target up again.
+A target the function created that ends `FAILED` is deleted again, and the
+deployment fails with the target's status reasons. A target still being
+created when the function's time ends is left: the deployment fails naming its
+status, and the next deployment with the same name and connector takes it
+over. After a rollback to another name it stays on the gateway under the new
+name until it is deleted by hand or that deployment is run again.
+
+A target whose later update or synchronization failed (`UPDATE_UNSUCCESSFUL`,
+`SYNCHRONIZE_UNSUCCESSFUL`) is taken over as it is; the function's log says so.
 
 ## Optional metering interceptor
 
