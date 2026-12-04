@@ -254,6 +254,7 @@ def _settle_message_sum(detail: dict):
             "now": {a: max(sums[a], charged[a]) for a in _RECORD_COUNTS},
             "chat_id": str(detail["chat_id"]),
             "message_id": str(detail["message_id"]),
+            "ttl": int((seen or {}).get("ttl", {}).get("N", "0")),
         }
         if _charge(detail, due["tokens_in"], due["tokens_out"], due["tokens_cached"], record):
             return
@@ -373,10 +374,9 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
         if matched and matched != routing:
             ledger_item["matched_routing"] = {"S": matched}
     if record:
-        # the row's counts are what this debit charged; these are the event's
+        # the row's counts are what this debit charged; these are the message's
+        # sums after it. The ids of the message are on the record, not here.
         ledger_item["usage_scope"] = {"S": SCOPE_MESSAGE}
-        ledger_item["chat_id"] = {"S": record["chat_id"]}
-        ledger_item["message_id"] = {"S": record["message_id"]}
         ledger_item["sum_in"] = {"N": str(record["now"]["tokens_in"])}
         ledger_item["sum_out"] = {"N": str(record["now"]["tokens_out"])}
     if unpriced and est_used and est_usd > 0:
@@ -446,7 +446,9 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
     if record:
         # In place of the idempotency row: the record moves to the sums after
         # this debit, if it is still what the charge was computed from. Like
-        # that row it has no sub, state or w attribute, and the ledger's TTL.
+        # that row it has no sub, state or w attribute, and it expires with
+        # the last ledger row written under it (an older event sent again
+        # does not bring that forward).
         seen = record["seen"]
         record_values = {f":n{i}": {"N": str(record["now"][a])} for i, a in enumerate(_RECORD_COUNTS)}
         if seen:
@@ -456,13 +458,19 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
                 "TableName": TABLE,
                 "Key": record["key"],
                 "UpdateExpression": "SET tokens_in = :n0, tokens_out = :n1, tokens_cached = :n2, "
-                                    "updated_at = :now, #ttl = :ttl",
+                                    "chat_id = :chat, message_id = :message, updated_at = :now, #ttl = :ttl",
                 "ConditionExpression": (
                     "tokens_in = :s0 AND tokens_out = :s1 AND tokens_cached = :s2" if seen
                     else "attribute_not_exists(pk)"
                 ),
                 "ExpressionAttributeNames": {"#ttl": "ttl"},
-                "ExpressionAttributeValues": {**record_values, ":now": {"N": str(ts)}, ":ttl": ledger_item["ttl"]},
+                "ExpressionAttributeValues": {
+                    **record_values,
+                    ":chat": {"S": record["chat_id"]},
+                    ":message": {"S": record["message_id"]},
+                    ":now": {"N": str(ts)},
+                    ":ttl": {"N": str(max(record["ttl"], int(ledger_item["ttl"]["N"])))},
+                },
             }
         }
 

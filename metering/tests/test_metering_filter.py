@@ -221,9 +221,17 @@ def test_a_continued_reply_is_sent_with_what_its_usage_sums(usage, version, expe
     assert (detail["input_tokens"], detail["output_tokens"], detail["usage_scope"]) == expected
 
 
-def test_a_usage_with_only_the_openai_names_is_sent_from_them(monkeypatch):
-    detail = _detail_of({"prompt_tokens": 1500, "completion_tokens": 300}, "0.13.5", monkeypatch)
-    assert (detail["input_tokens"], detail["output_tokens"], detail["cached_tokens"]) == (1500, 300, 0)
+@pytest.mark.parametrize(
+    "usage, expected",
+    [
+        ({"prompt_tokens": 1500, "completion_tokens": 300}, (1500, 300)),
+        ({"prompt_tokens": 1500}, (1500, 0)),
+        ({"input_tokens": 3700, "prompt_tokens": 1500, "completion_tokens": 300}, (3700, 300)),  # each count by itself
+    ],
+)
+def test_a_usage_without_a_summed_name_is_sent_from_the_openai_name(usage, expected, monkeypatch):
+    detail = _detail_of(usage, "0.13.5", monkeypatch)
+    assert (detail["input_tokens"], detail["output_tokens"], detail["cached_tokens"]) == (*expected, 0)
 
 
 @pytest.mark.parametrize(
