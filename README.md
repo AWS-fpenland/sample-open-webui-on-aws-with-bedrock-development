@@ -48,7 +48,7 @@ For a user, the experience is deliberately simple: open one web application, sig
 
 For a platform team, the project is an inspectable starting point rather than a black-box product. It deploys the application and supporting data services in the team's AWS account, establishes Cognito-backed sign-in and AgentCore JWT validation, preserves the official upstream image, and provides one orchestrated path for deployment and upgrades. Optional governance can be enabled when per-user visibility, admission, attribution, pricing coverage, and an operator console are useful.
 
-The sample is intended to be adapted: review and harden the architecture for your production requirements, own the separately licensed Open WebUI application, validate model availability in each target account and region, and decide whether the optional availability-first governance behavior matches your operating model. With that ownership in place, it demonstrates how AWS managed services can turn an Open WebUI container into a persistent, user-aware, multi-model AI platform built around Amazon Bedrock.
+The sample is intended to be adapted: review and harden the architecture for your production requirements, own the separately licensed Open WebUI application, validate model availability in each target account and region, and decide whether the optional governance behavior (ENFORCE refuses an inference request it cannot meter; OBSERVE is the availability-first mode) matches your operating model. With that ownership in place, it demonstrates how AWS managed services can turn an Open WebUI container into a persistent, user-aware, multi-model AI platform built around Amazon Bedrock.
 
 ## Why run Open WebUI this way?
 
