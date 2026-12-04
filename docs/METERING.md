@@ -43,7 +43,9 @@ Do **not** treat it as:
 - a monthly or daily token-quota engine;
 - enforced group/team quota policy;
 - a zero-overshoot hard limit (a request that fits is admitted whole, so the
-  counter can pass the limit by one request's estimate);
+  counter can pass the limit by one request's estimate; a body repeated within
+  the minute is forwarded on its one estimate, so spend can pass it by up to
+  the request rate times a call's cost);
 - mid-stream cutoff;
 - guaranteed capture for every model/API/upstream release;
 - durable billing for direct-to-gateway callers under the default refund mode;
@@ -80,7 +82,7 @@ Default interceptor values are:
 
 | Control | Default | Semantics |
 |---|---:|---|
-| Hard limit | USD 5 per user/month | A request is denied when previously recorded `used_usd + max(est_usd, 0)` is already at or above the limit. The check and the request's own estimate are one write, so of requests that arrive together only those that find room are admitted. The counter can pass the limit by at most one request's estimate. |
+| Hard limit | USD 5 per user/month | A request is denied when previously recorded `used_usd + max(est_usd, 0)` is already at or above the limit. The check and the request's own estimate are one write, so of requests that arrive together only those that find room are admitted. For requests with distinct bodies the counter can pass the limit by at most one request's estimate. A body the same user repeats within a UTC minute is forwarded on the one estimate each time, so for that case settled spend can pass the limit by up to the request rate (30 a minute by default) times a call's cost; with the request rate disabled, nothing bounds it within the minute. |
 | Soft limit | USD 4 | The seeded Open WebUI filter can show a throttled warning toast from the user's counter snapshot. |
 | Request rate | 30 requests/minute | Per-user UTC-minute bucket. The bucket is counted only while it is under the rate, in the same write as the estimate: requests that arrive together cannot pass it. |
 | Output clamp | 8,192 tokens | Applied to the lane's output-token field (`max_tokens`; `max_output_tokens` on Responses) before forwarding. An absent or `null` field is set to the clamp and a larger value is lowered to it. A whole number written as `256.0` is forwarded as `256`. A value that is not a positive integer is refused (`output_tokens` below). The estimate is priced at the value that is forwarded. |
@@ -115,8 +117,9 @@ The decision uses what is **already recorded**: a request that crosses the
 limit is admitted, and the next request sees the updated counter and is
 denied. Requests that arrive together are decided one after another by the
 store, so those that find no room, or no place in the minute's bucket, get the
-429. The overshoot is at most one request's estimate. The estimate is conservative bookkeeping, not
-provider tokenization.
+429. For requests with distinct bodies the overshoot is at most one request's
+estimate; for a body repeated within the minute it is given below. The
+estimate is conservative bookkeeping, not provider tokenization.
 
 When another write to the same counter (another admission, a settlement, the
 sweeper) gets in between, the transaction is tried again on the counter as it
@@ -131,7 +134,11 @@ same estimate: nothing is added to the counter, the bucket is counted in a
 step of its own, and the request is forwarded, unless the counter is by then
 at the limit or the bucket full. A user who sends the same body again within
 the minute is counted the same way: one estimate, one more in the bucket, and
-each call's actual usage settled when it is reported.
+each call's actual usage settled when it is reported. Each repeat is forwarded
+on the one estimate, so for a repeated body spend can pass the hard limit by
+up to the request rate (30 a minute by default) times a call's cost, not by
+one estimate; with the request rate disabled, nothing bounds it within the
+minute.
 
 The admission path makes two DynamoDB calls for an admitted request (the read
 and the transaction), three for a gateway retry, and one more for each further
@@ -579,8 +586,9 @@ stack does not delete the metering table (above).
 ## Known limits
 
 - Per-user USD/RPM policy only; no enforced token or group quota.
-- Next-request enforcement: the counter can pass the hard limit by one
-  request's estimate.
+- Next-request enforcement: for distinct bodies the counter can pass the hard
+  limit by one request's estimate; for a body repeated within the minute,
+  spend can pass it by up to the request rate times a call's cost.
 - Input estimate uses serialized bytes rather than provider tokenization.
 - All-lane persisted usage is not guaranteed by the interceptor.
 - Direct gateway traffic normally refunds after 15 minutes.
