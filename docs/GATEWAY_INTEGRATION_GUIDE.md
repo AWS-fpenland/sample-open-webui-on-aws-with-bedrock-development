@@ -168,10 +168,11 @@ catalog model. Only a successful response is treated as lane support; an
 observed account gate excludes the model. A probe that ends in a timeout, a 429
 or a 5xx decides nothing: that model keeps the lane membership it had (in the
 snapshot file for this command, in the served list for the scheduled refresher)
-and the run names it. With `--metering`, the interceptor as deployed serves the
-snapshot in its package and the refresher reads its served list as empty until
-a run has written one, so there such a model stays out. That heuristic is
-useful evidence, not a service-level guarantee.
+and the run names it. With `--metering`, the served list is the snapshot in the
+interceptor's package until a run of the refresher has written its row, and the
+refresher compares against that same snapshot, so such a model keeps the
+membership the snapshot gives it. That heuristic is useful evidence, not a
+service-level guarantee.
 
 ### Scheduled refresh
 
@@ -186,14 +187,31 @@ Then run `./deploy.sh` with the deployment's usual flags. The opt-in refresher:
 
 1. probes the live Mantle catalog;
 2. refuses a suspicious collapse of a previously populated lane;
-3. updates the interceptor's served capability configuration;
+3. writes the served capability list;
 4. updates the target so connector routing can refresh; and
 5. publishes a lane diff to the `ModelRefreshTopicArn` SNS topic, with the
    models whose probes got no answer (timeout, 429 or 5xx) and so kept their
    state. A run with such models and no diff still publishes their names.
 
-It is off by default. A later CDK deployment starts from the checked-in snapshot,
-so commit intentional probe results even when live refresh is enabled.
+Where step 3 writes depends on the metering module:
+
+| | Without `--metering` | With `--metering` |
+|---|---|---|
+| The served list | The `MODEL_CAPS` variable of the models filter | One row of the metering table, read by the interceptor; the snapshot in the interceptor's package while there is no valid row |
+| What the refresher changes | That function's configuration | That row. It has no Lambda permission: it cannot change the interceptor's code, configuration, versions or `live` alias |
+| What a deployment does to the list | Sets it back to the checked-in snapshot | Nothing: the row stays, and the snapshot is what is served without it |
+
+With `--metering` the interceptor's code and configuration therefore change
+only by a deployment, behind its CodeDeploy canary. A change of the list is not
+a deployment and has no canary: it is checked for shape before it is written,
+the collapse guard compares it with what is served, and an operator can put the
+earlier list back and hold it there. [`METERING.md`](METERING.md#the-model-list-with-the-scheduled-refresher)
+has the row, those commands and what to do after an upgrade.
+
+It is off by default. Without `--metering`, a later CDK deployment starts from
+the checked-in snapshot, so commit intentional probe results even when live
+refresh is enabled; with `--metering` the snapshot is still what is served
+whenever the row is absent, held without a list or not valid.
 
 ## Inference target lifecycle
 
@@ -256,7 +274,9 @@ A target whose later update or synchronization failed (`UPDATE_UNSUCCESSFUL`,
 
 `./deploy.sh --metering` replaces the base models-only handler with the metering
 interceptor behind a versioned `live` alias and CodeDeploy canary. Model-list
-behavior remains, while inference paths add per-user admission checks,
+behavior remains (the list comes from the interceptor's package or, with the
+scheduled refresher, from its row of the metering table; never from the
+function's environment), while inference paths add per-user admission checks,
 reservations, output clamps, and project/workspace headers. The rest of that
 contract—including what ENFORCE refuses and what OBSERVE forwards—is owned by
 [`METERING.md`](METERING.md).
