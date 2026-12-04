@@ -31,7 +31,7 @@ and the summary line are out the run fails, so the function's Errors metric
 (and the alarm on it) shows that such an estimate exists. A write error that
 is not a cancellation (throttling, the table or the role refusing) ends the
 run where it is, after the metrics and the summary line for what it had
-closed; the next scheduled run starts over.
+closed ("complete": false); the next scheduled run starts over.
 """
 
 import datetime
@@ -191,12 +191,15 @@ def _resolve(est: dict, now: int) -> tuple[str, float, list[str]]:
         return FAILED, 0.0, codes
 
 
-def _report(resolved: int, resolved_usd: float, settled: int, conflicts: int, failed: int):
+def _report(resolved: int, resolved_usd: float, settled: int, conflicts: int, failed: int, complete: bool):
+    """The metrics and the summary line of one run, once. complete is false
+    for a run that an error ended before its last page."""
     if resolved:
         _metric("SweptEstimates", resolved)
         _metric("SweptEstimateUSD", resolved_usd, "None")
     log.info(json.dumps({"resolved": resolved, "usd": round(resolved_usd, 6), "mode": MODE,
-                         "settled_concurrently": settled, "conflicts": conflicts, "failed": failed}))
+                         "settled_concurrently": settled, "conflicts": conflicts, "failed": failed,
+                         "complete": complete}))
 
 
 def handler(event, context):
@@ -204,6 +207,7 @@ def handler(event, context):
     cutoff = now - MAX_STREAM_SECONDS
     resolved, resolved_usd, settled, conflicts, failed = 0, 0.0, 0, 0, 0
     first_failed = ""
+    complete = False
     kwargs = {
         "TableName": TABLE,
         "IndexName": "estimates",
@@ -230,12 +234,13 @@ def handler(event, context):
                         first_failed = f"{est['pk']['S']} [{', '.join(codes) or 'none given'}]"
             lek = page.get("LastEvaluatedKey")
             if not lek:
+                complete = True
                 break
             kwargs["ExclusiveStartKey"] = lek
     finally:
         # Also on the way out with an error (a read or a write the store or
         # the role refused): what this run closed is closed, and is reported.
-        _report(resolved, resolved_usd, settled, conflicts, failed)
+        _report(resolved, resolved_usd, settled, conflicts, failed, complete)
     if failed:
         # The run did all it could and still fails: an estimate that cannot be
         # closed holds its amount on a user's counter until it expires.

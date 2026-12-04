@@ -173,6 +173,7 @@ describe('what the metering stack shows and tells its operator', () => {
     expect(found).toHaveLength(1);
     const alarm = found[0];
     expect(alarm.AlarmActions).toEqual([{ Ref: topics[0][0] }]);
+    expect(alarm.ActionsEnabled).not.toBe(false);
 
     // Lambda's own count of failed invocations, of this function and no other.
     expect(alarm.Metrics).toBeUndefined();
@@ -195,6 +196,7 @@ describe('what the metering stack shows and tells its operator', () => {
       .filter(([, r]) => JSON.stringify(r.Properties.Targets ?? []).includes(`"${sweeper}"`));
     expect(schedules).toHaveLength(1);
     expect(schedules[0][1].Properties.ScheduleExpression).toBe('rate(5 minutes)');
+    expect(schedules[0][1].Properties.State).toBe('ENABLED');
 
     // Lambda does not run a failed scheduled run again: one failed run is
     // one error, so 3 periods with an error are 3 failed runs.

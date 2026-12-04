@@ -246,7 +246,8 @@ export class MeteringStack extends cdk.Stack {
       alarmName: `${envPrefix}open-webui-metering-sweeper-errors`,
       alarmDescription:
         'The metering sweeper failed in each of 3 consecutive 5-minute periods: an estimate it cannot close '
-        + '(its key and the reasons are in the function\'s log), or the table refusing its reads or writes. '
+        + '(its key and the reasons are in the function\'s log), the table or the role refusing its reads or '
+        + 'writes, or runs cut off by the timeout. '
         + 'docs/METERING.md, "Orphaned estimates and direct callers".',
       metric: sweeperFn.metricErrors({ statistic: 'Sum', period: cdk.Duration.minutes(5) }),
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,

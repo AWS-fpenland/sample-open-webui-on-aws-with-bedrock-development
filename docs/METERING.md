@@ -448,12 +448,15 @@ estimates behind it, of every user, are closed in the same run. When the pages
 are finished and `SweptEstimates`, `SweptEstimateUSD` and the summary line
 (with the count as `failed`) are out, the run fails, naming the count, the
 first such estimate and its reasons. Such an estimate stays OPEN, on its
-user's counter, and fails every run until its cause is removed or its row
-expires, 7 days after its admission (the expiry deletes the row and takes
-nothing off the counter); no code of this version writes one. A write
+user's counter, and fails every run for as long as its cause lasts: one run
+where the reason was a throttled write; where the cause is in the rows
+themselves, until it is removed or DynamoDB deletes the expired row, 7 days
+after its admission at the earliest (the deletion takes nothing off the
+counter). No writer of this version makes such rows. A write
 that fails without a cancellation (throttling, the table or the role
 refusing) ends the run where it is, after the metrics and the summary line for
-what it had closed; the next run starts over 5 minutes later. Lambda does not
+what it had closed (`"complete": false` on the line); the next run starts
+over 5 minutes later. Lambda does not
 run a failed sweep again (the function's asynchronous retries are 0): the
 schedule is the retry, and a failed run is one error on the function's
 `Errors` metric. The alarm `…-sweeper-errors`
@@ -889,7 +892,9 @@ after the deployment that adds it.
 The alarm `…-sweeper-errors` notifies the alerts topic when the sweeper
 function's `Errors` (`AWS/Lambda`) is 1 or more in each of three consecutive
 5-minute periods, the schedule's rate: three failed runs in a row. One failed
-run does not notify, and a period with no run does not breach. It fires for an
+run does not notify, and a period with no run does not breach. It notifies
+once, when it goes to `ALARM`, and not again while the runs keep failing,
+whatever the cause then is. It fires for an
 estimate the sweeper cannot close (the other estimates are still closed; the
 key and the reasons are in the function's log), for a table or a role that
 refuses its reads or writes, and for runs cut off by the timeout. It does not
