@@ -187,7 +187,9 @@ The supported script:
 
 1. validates local tools, AWS credentials, account, and configuration;
 2. installs CDK dependencies and optionally builds the metering console;
-3. vendors current SDK dependencies required by provisioner/refresher assets;
+3. vendors the SDK packages the provisioner/refresher assets need, from each
+   directory's `requirements.txt` (exact versions with hashes), and again
+   whenever that file has changed since the last run;
 4. bootstraps the target account/region unless skipped;
 5. resolves the selected Open WebUI image reference;
 6. runs `cdk deploy --all` with the selected feature/sizing contexts;
