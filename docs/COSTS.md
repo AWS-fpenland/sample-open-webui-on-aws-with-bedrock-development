@@ -29,7 +29,7 @@ forecast as an invoice.
 | Network | Two-AZ VPC, two NAT gateways by default, internal ALB, selected gateway/interface endpoints | NAT hours and processed GB, endpoint-hours per AZ, ALB hours/LCUs, internet and regional transfer |
 | Edge delivery | CloudFront distribution with caching disabled for the application behavior | Requests and data transfer; this sample does not claim static-cache savings |
 | Identity | Cognito user pool and Managed Login | Monthly active users and any federation/MFA features you add |
-| Storage and secrets | S3 uploads, Secrets Manager secrets, CloudWatch logs | Stored GB, requests, retention, retrieval, log ingestion |
+| Storage and secrets | S3 uploads, Secrets Manager secrets, CloudWatch logs, CloudWatch alarms (six without metering; the metering module and its gateway add their own) | Stored GB, requests, retention, retrieval, log ingestion, alarm count |
 | Gateway integration | AgentCore gateway plus provisioner/interceptor Lambdas | Gateway/request pricing, Lambda requests/duration, logs |
 | Model inference | Bedrock-compatible models reached through `bedrock-mantle` | Input, output, cache, tier, context, and routing dimensions for each selected model |
 

@@ -11,6 +11,7 @@ import { AuthStack } from '../lib/auth-stack';
 import { GatewayStack } from '../lib/gateway-stack';
 import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
+import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
 const app = new cdk.App();
@@ -70,6 +71,16 @@ const cognitoDomainPrefix = envConfig
   ? `open-webui-${envConfig.environment}-${process.env.CDK_DEFAULT_ACCOUNT}`
   : `open-webui-${process.env.CDK_DEFAULT_ACCOUNT}`;
 
+// Where every alarm of this deployment notifies (lib/alarm-notification.ts):
+// an e-mail address, or the ARN of a topic the operator has. Not given, the
+// alarms exist and notify nobody new. Context or deploy.config.json; a
+// deployment made with `environment` reads its own key first
+// (`devAlarmNotification`, `prodAlarmNotification`), as for the domain.
+const alarmNotification = checkedAlarmNotification(
+  (envKey ? getConfig(`${envKey}AlarmNotification`) : undefined) ?? getConfig('alarmNotification'),
+  env.region,
+);
+
 // Network Stack
 const networkStack = new NetworkStack(app, `${prefix}Network`, { env });
 
@@ -81,6 +92,8 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
   auroraMinCapacity: envConfig?.auroraMinCapacity,
   auroraMaxCapacity: envConfig?.auroraMaxCapacity,
   auroraDeletionProtection: envConfig?.auroraDeletionProtection,
+  environmentPrefix: envConfig?.environment,
+  alarmEmail: alarmNotification.kind === 'email' ? alarmNotification.address : undefined,
 });
 dataStack.addDependency(networkStack);
 
@@ -165,6 +178,13 @@ computeStack.addDependency(authStack);
 computeStack.addDependency(gatewayStack);
 if (meteringStack) {
   computeStack.addDependency(meteringStack);
+}
+
+// The notification target, on every alarm of every stack but the one that
+// gates ECS deployments, which stays as it was: no action.
+const notifyArn = alarmTopicArn(alarmNotification, envConfig?.environment);
+if (notifyArn) {
+  cdk.Aspects.of(app).add(new NotifyAlarms(notifyArn, [computeStack.deploymentGateAlarm]));
 }
 
 app.synth();

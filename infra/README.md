@@ -57,6 +57,7 @@ contract. Not every CDK context key has a shell flag.
 | `meteringGsiPhase` | unset | One-time staged GSI rollout for older metering tables. Consumer flag: `--metering-gsi-phase 1`. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
+| `alarmNotification` | unset | An e-mail address, or the ARN of a standard SNS topic in the deployment's Region, that every alarm of every stack notifies (`lib/alarm-notification.ts`); the alarm that gates ECS deployments is left out. An address makes one topic in Data with the address subscribed; an ARN makes nothing. Unset, the base alarms have no action. Anything else is refused. Context or `deploy.config.json` (`devAlarmNotification`/`prodAlarmNotification` for a named environment); no shell flag. |
 | `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. |
 | `fargateCpu` / `fargateMemory` | 1024 / 2048 | Task sizing; consumer flags: `--cpu`, `--memory`. |
 | `environment` | unset | Maintainer dev/prod presets with prefixed stack names. `deploy.sh` expects default unprefixed outputs and does not support this context end to end. |
