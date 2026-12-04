@@ -65,6 +65,7 @@ export interface MeteringStackProps extends cdk.StackProps {
  *   EST#<key> / EST                open admission estimates (sweeper-resolved)
  *   LEDGER#<yyyy-mm-dd> / ts#key   append-only usage ledger (TTL ~15 months)
  *   IDEM#<key>[#in#out] / IDEM     one per settled usage event (same TTL as its ledger row)
+ *   DEBITED#<digest> / DEBITED     tokens charged so far for one message's summed usage (same TTL)
  *   AUDIT#<yyyy-mm-dd> / ts#actor  admin-action audit records
  */
 export class MeteringStack extends cdk.Stack {
