@@ -375,16 +375,43 @@ idempotency key, but redrive only after fixing the failure and reviewing the
 event shape. Verify `DuplicateSettles` and user counters after replay.
 
 After a pricing outage (the catalog rows could not be read), the queue holds
-the usage events of that period, none of them settled. Once a read of the
-table succeeds again, send each message's event back to the function. An event
-that has settled all the same (a message sent twice, or an invocation that
-failed after its transaction was written) changes nothing when it is redriven:
-it is counted in `DuplicateSettles` and no ledger row, counter or estimate is
-written. The queue keeps a message for 14 days. By then the sweeper has usually closed the
-reservations of those requests. In the default `refund` mode the redriven
-usage is the only debit. In `settle` mode the sweeper has already debited the
-estimate, so compare the swept ledger rows of the period (`source` `SWEEPER`)
-with the queue before replaying, or the same request is charged twice.
+the usage events of that period, none of them settled. Nothing consumes the
+queue, and each message's body is the usage event itself, so a redrive hands
+each body back to the debit function. Once a read of the table succeeds again,
+run this with the deployment's resource prefix; it takes one message at a
+time, invokes the function with it, and deletes the message only after the
+invocation was accepted (202):
+
+```bash
+QUEUE_URL=$(aws sqs get-queue-url --queue-name <prefix>open-webui-metering-debit-dlq \
+  --query QueueUrl --output text)
+while :; do
+  MSG=$(aws sqs receive-message --queue-url "$QUEUE_URL" --visibility-timeout 120 \
+    --wait-time-seconds 5 --query 'Messages[0].[ReceiptHandle,Body]' --output text)
+  if [ -z "$MSG" ] || [ "$MSG" = "None" ]; then break; fi
+  HANDLE=${MSG%%$'\t'*}
+  BODY=${MSG#*$'\t'}
+  STATUS=$(aws lambda invoke --function-name <prefix>open-webui-metering-debit \
+    --invocation-type Event --cli-binary-format raw-in-base64-out \
+    --payload "$BODY" --query StatusCode --output text /dev/null)
+  if [ "$STATUS" != 202 ]; then echo "invoke answered $STATUS; message kept"; break; fi
+  aws sqs delete-message --queue-url "$QUEUE_URL" --receipt-handle "$HANDLE"
+done
+```
+
+An event that fails again comes back to the queue after the function's
+retries, so the redrive is finished when the queue stays empty: the DLQ alarm
+returns to OK, the users' counters show the usage of the period, and
+`DuplicateSettles` counts the events that had settled already. Such an event (a
+message sent twice, or an invocation that failed after its transaction was
+written) changes nothing when it is redriven: no ledger row, counter or
+estimate is written. The queue keeps a message for 14 days.
+
+By then the sweeper has usually closed the reservations of those requests. In
+the default `refund` mode the redriven usage is the only debit. In `settle`
+mode the sweeper has already debited the estimate, so compare the swept ledger
+rows of the period (`source` `SWEEPER`) with the queue before replaying, or the
+same request is charged twice.
 
 ### Roll back enforcement
 
@@ -448,7 +475,8 @@ stack does not delete the metering table (above).
 - Estimate matching is oldest same-subject/same-model, within a bounded number
   of index pages.
 - Two usage events with one idempotency key are one debit, the first, even when
-  their token counts differ (`DuplicateSettleMismatch`).
+  their token counts differ (`DuplicateSettleMismatch`). A reply continued on
+  the same message is such a second event when it carries no response ID.
 - Missing rates settle at $0 and do not block.
 - Group rollup can double-add after partial stream redelivery.
 - Reconciliation is account-wide and D-2, not an invoice subsystem.
