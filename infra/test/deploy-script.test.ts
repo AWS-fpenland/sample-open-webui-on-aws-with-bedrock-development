@@ -499,7 +499,11 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
   const PROVISIONER = 'gateway/provisioner';
   const REFRESHER = 'gateway/refresher';
   const installs = (r: Run) => r.calls.filter((c) => c.startsWith('pip3 install'));
-  const sha256 = (file: string) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const WHEELS = '--platform manylinux2014_x86_64 --implementation cp --python-version 3.12';
+  /** The first line of .vendored: the lock file's SHA-256 and the platform asked for. */
+  const key = (file: string) => `${createHash('sha256').update(fs.readFileSync(file)).digest('hex')} ${WHEELS}`;
+  const target = (call: string) => /--target (\S+)/.exec(call)![1];
+  const version = (r: Run, d = PROVISIONER) => fs.readFileSync(path.join(r.dir, d, 'boto3', 'version'), 'utf-8').trim();
   const stamp = (r: Run, d = PROVISIONER) => fs.readFileSync(path.join(r.dir, d, '.vendored'), 'utf-8').split('\n').filter(Boolean);
   const has = (r: Run, ...p: string[]) => fs.existsSync(path.join(r.dir, ...p));
   const lock = (r: Run, text: string, d = PROVISIONER) => fs.writeFileSync(path.join(r.dir, d, 'requirements.txt'), text);
@@ -510,16 +514,18 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
     expect(installs(r)).toHaveLength(1);
     const call = installs(r)[0];
     for (const flag of [
-      '--require-hashes', '--only-binary=:all:', '--platform manylinux2014_x86_64', '--implementation cp',
-      '--python-version 3.12', `-r ${path.join(r.dir, PROVISIONER, 'requirements.txt')}`,
+      '--require-hashes', '--only-binary=:all:', '--no-compile', WHEELS,
+      `-r ${path.join(r.dir, PROVISIONER, 'requirements.txt')}`,
     ]) {
       expect(call).toContain(flag);
     }
-    // pip writes to a directory of its own; the script moves the result beside the handler.
-    expect(call).not.toContain(`--target ${path.join(r.dir, PROVISIONER)}`);
+    // pip writes to a directory of its own, outside the checkout; the script moves the
+    // result beside the handler and removes the directory.
+    expect(path.resolve(target(call)).startsWith(path.resolve(r.dir) + path.sep)).toBe(false);
+    expect(fs.existsSync(target(call))).toBe(false);
     expect(has(r, PROVISIONER, 'boto3', 'version')).toBe(true);
     const [hash, ...names] = stamp(r);
-    expect(hash).toBe(sha256(path.join(r.dir, PROVISIONER, 'requirements.txt')));
+    expect(hash).toBe(key(path.join(r.dir, PROVISIONER, 'requirements.txt')));
     expect(names).toContain('boto3');
     expect(names.every((n) => has(r, PROVISIONER, n))).toBe(true);
     // The refresher is off: nothing of it is installed.
@@ -555,7 +561,7 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
     expect(has(two, PROVISIONER, 'left-behind')).toBe(false);
     expect(has(two, PROVISIONER, 'left-behind-1.0.0.dist-info')).toBe(false);
     expect(has(two, PROVISIONER, 'index.py')).toBe(true);
-    expect(stamp(two)).toEqual([sha256(path.join(two.dir, PROVISIONER, 'requirements.txt')), 'boto3', 'boto3-2.0.0.dist-info']);
+    expect(stamp(two)).toEqual([key(path.join(two.dir, PROVISIONER, 'requirements.txt')), 'boto3', 'boto3-2.0.0.dist-info']);
   });
 
   test('a vendored package that is gone installs again', () => {
@@ -581,15 +587,48 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
   test('an install that fails stops before cdk deploy and leaves the last tree and its record as they were', () => {
     const first = run({ config: saved });
     const before = stamp(first);
+    const installed = version(first);
     lock(first, 'boto3==2.0.0 \\\n    --hash=sha256:00\n');
     const r = run({ config: saved, dir: first.dir, pipRc: 1 });
     expect(r.status).not.toBe(0);
     expect(r.out).toContain('Failed to vendor the provisioner packages');
     expect(deploys(r)).toEqual([]);
     expect(stamp(r)).toEqual(before);
-    expect(has(r, PROVISIONER, 'boto3', 'version')).toBe(true);
+    expect(version(r)).toBe(installed);
+    expect(fs.existsSync(target(installs(r)[0]))).toBe(false);
     // The next run, with pip working, installs: the record still names the old lock file.
     expect(installs(run({ config: saved, dir: first.dir }))).toHaveLength(1);
+  });
+
+  test('an install that leaves nothing stops before cdk deploy and keeps the last tree and its record', () => {
+    const first = run({ config: saved });
+    const before = stamp(first);
+    lock(first, '# no requirement\n');
+    const r = run({ config: saved, dir: first.dir });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('pip installed nothing for the provisioner');
+    expect(deploys(r)).toEqual([]);
+    expect(stamp(r)).toEqual(before);
+    expect(fs.existsSync(target(installs(r)[0]))).toBe(false);
+    fs.copyFileSync(path.join(REPO, PROVISIONER, 'requirements.txt'), path.join(r.dir, PROVISIONER, 'requirements.txt'));
+    // The lock file put back: the tree that was kept is still the one it installs.
+    const back = run({ config: saved, dir: first.dir });
+    expect(back.status).toBe(0);
+    expect(installs(back)).toEqual([]);
+  });
+
+  test.each([
+    ['only the key, no name', (k: string) => `${k}\n`],
+    ['a last name that is gone, on a line with no newline', (k: string) => `${k}\nboto3\ngone`],
+    ['the key of another platform', (k: string) => `${k.replace('x86_64', 'aarch64')}\nboto3\n`],
+  ])('a record holding %s is not "already vendored"', (_what, text) => {
+    const first = run({ config: saved });
+    const [k] = stamp(first);
+    fs.writeFileSync(path.join(first.dir, PROVISIONER, '.vendored'), text(k));
+    const again = run({ config: saved, dir: first.dir });
+    expect(again.status).toBe(0);
+    expect(installs(again)).toHaveLength(1);
+    expect(stamp(again)[0]).toBe(k);
   });
 
   test('with the refresher on, its lock file is installed too, and again only when it changed', () => {
@@ -598,7 +637,7 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
     expect(installs(r)).toHaveLength(2);
     expect(installs(r)[1]).toContain(`-r ${path.join(r.dir, REFRESHER, 'requirements.txt')}`);
     expect(installs(r)[1]).toContain('--require-hashes');
-    expect(stamp(r, REFRESHER)[0]).toBe(sha256(path.join(r.dir, REFRESHER, 'requirements.txt')));
+    expect(stamp(r, REFRESHER)[0]).toBe(key(path.join(r.dir, REFRESHER, 'requirements.txt')));
     expect(has(r, REFRESHER, 'requests', 'version')).toBe(true);
 
     const again = run({ config: saved, env: 'ENABLE_MODEL_REFRESH=true\n', dir: r.dir });
@@ -621,6 +660,14 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
     const direct = fs.readFileSync(path.join(REPO, d, 'requirements.in'), 'utf-8')
       .split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split(/[<>=~!]/)[0].trim());
     for (const name of direct) expect(requirements.some((l) => l.startsWith(`${name}==`))).toBe(true);
+    // Each locked version is inside its range: the floor is why the package is vendored.
+    const floors = fs.readFileSync(path.join(REPO, d, 'requirements.in'), 'utf-8').matchAll(/^([a-z0-9-]+)>=([0-9.]+)$/gm);
+    for (const [, name, floor] of floors) {
+      const locked = requirements.find((l) => l.startsWith(`${name}==`))!.slice(name.length + 2).replace(/ \\$/, '');
+      const [a, b] = [locked, floor].map((v) => v.split('.').map(Number));
+      const at = a.findIndex((n, i) => n !== (b[i] ?? 0));
+      expect(at === -1 || a[at] > (b[at] ?? 0)).toBe(true);
+    }
   });
 
   test('the wheels asked for are those of the functions as the stack declares them', () => {
