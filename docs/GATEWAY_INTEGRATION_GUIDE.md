@@ -188,6 +188,37 @@ Then run `./deploy.sh` with the deployment's usual flags. The opt-in refresher:
 It is off by default. A later CDK deployment starts from the checked-in snapshot,
 so commit intentional probe results even when live refresh is enabled.
 
+## Inference target lifecycle
+
+The `bedrock` target is a custom resource of the gateway stack
+([`gateway/provisioner/index.py`](../gateway/provisioner/index.py)). Its
+properties are the gateway, the target name, and the connector ID.
+
+- **Create** looks for a target of that name on the gateway first. A target
+  with the requested connector and the gateway's own role as its credential is
+  taken over, so a deployment retried after a lost or timed-out answer ends
+  with one target. A failed target of that name and configuration is deleted
+  and created again. A target of that name with another configuration is left
+  as it is and the deployment fails, naming it.
+- **Update, nothing of the target changed:** no call to the gateway.
+- **Update, another target name (or another gateway):** the new target is
+  created and must be `READY` before CloudFormation deletes the old one. The
+  old target serves until then. Model IDs carry the target name as their
+  prefix, so clients see the new prefix after the change.
+- **Update, the same name with another connector:** the old target is deleted
+  before the new one is created, because the name is in use until then. The
+  gateway has no inference target while that runs, and none if the create
+  fails until a deployment succeeds. Changing a target in place would take
+  `UpdateGatewayTarget`, which the provisioner's role is not granted. Plan
+  this change for a quiet period, or deploy the new connector under a new
+  target name.
+- **Delete** of a target that is already gone succeeds. Other targets on the
+  gateway are never touched.
+
+The function waits for a target only as long as its own invocation lasts and
+then fails with the target's status and reasons; a later deployment takes the
+same target up again.
+
 ## Optional metering interceptor
 
 `./deploy.sh --metering` replaces the base models-only handler with the metering
