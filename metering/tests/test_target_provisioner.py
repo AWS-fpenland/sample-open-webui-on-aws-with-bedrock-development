@@ -691,6 +691,45 @@ def test_a_failed_rename_rolled_back_keeps_a_target_made_before_the_mark(control
     assert control.called("create") == [] and control.called("delete") == []
 
 
+def test_a_rename_rolled_back_takes_again_a_target_made_before_the_mark(control, clock):
+    """The rename succeeded and something later in the stack update failed:
+    the rollback has the new target in the physical id, and the old one, made
+    before the mark was written, is under the old name."""
+    old = control.put("bedrock", description=None)
+    forward = prov.handler(
+        _event("Update", props=_props(name="bedrock2"), old=_props(),
+               physical_id=f"{GW}/{old}"), Context())
+    assert forward["PhysicalResourceId"] == f"{GW}/T002"
+
+    result = prov.handler(
+        _event("Update", props=_props(), old=_props(name="bedrock2"),
+               physical_id=forward["PhysicalResourceId"]), Context())
+
+    assert result["PhysicalResourceId"] == f"{GW}/{old}"
+    assert len(control.called("create")) == 1 and control.called("delete") == []
+    # CloudFormation then deletes the new target; the old one serves.
+    prov.handler(_event("Delete", physical_id=forward["PhysicalResourceId"]), Context())
+    assert control.names() == ["bedrock"]
+    assert control.targets[(GW, old)]["status"] == "READY"
+
+
+@pytest.mark.parametrize("target", [
+    {"description": "the team's inference target"},
+    {"description": None, "connector": "some-other-connector"},
+    {"description": None, "providers": ("OAUTH",)},
+])
+def test_an_update_leaves_an_unmarked_target_that_is_described_or_holds_something_else(
+        control, clock, target):
+    control.put("bedrock", **target)
+
+    with pytest.raises(RuntimeError, match="did not make"):
+        prov.handler(
+            _event("Update", props=_props(), old=_props(name="bedrock2"),
+                   physical_id=f"{GW}/T000"), Context())
+
+    assert control.called("delete") == [] and control.called("create") == []
+
+
 def test_the_target_in_the_physical_id_is_its_own_on_that_gateway_only(control, clock):
     there = control.put("bedrock", gateway="gw-new", description=None)
 
@@ -804,8 +843,8 @@ def test_update_same_name_other_connector_rolled_back_over_a_remnant_of_the_new_
 
 def test_update_same_name_other_connector_leaves_a_target_it_did_not_make(control, clock):
     """Neither the mark nor the physical id says the target under the name is
-    this resource's, whichever connector it holds."""
-    for connector in (MANTLE, "other-connector", "a-third-connector"):
+    this resource's, and it does not hold what is asked."""
+    for connector in (MANTLE, "a-third-connector"):
         control.targets.clear()
         control.put("bedrock", connector=connector, description=None)
 

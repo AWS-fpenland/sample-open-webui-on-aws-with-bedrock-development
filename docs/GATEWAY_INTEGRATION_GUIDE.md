@@ -242,7 +242,9 @@ name until it is deleted by hand or that deployment is run again.
 
 A target made by a version of the function that wrote no mark stays the
 resource's own through the ID CloudFormation holds for it: updates treat it
-as above, and its successor carries the mark. Do not edit the description of
+as above, and its successor carries the mark. When a rename is rolled back,
+that ID is the new target's; the update then takes the old target again if it
+has no description and still holds the requested connector and credential. Do not edit the description of
 the inference target; without the mark a retried deployment no longer
 recognizes it. The model refresher sends the description back unchanged when
 it updates the target.

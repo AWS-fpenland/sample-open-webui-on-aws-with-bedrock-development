@@ -25,8 +25,10 @@ Every target this function creates carries, as its description, a mark made
 of the stack id and the logical id of the resource it is created for. The mark
 is how a later invocation knows a target as this resource's own: a retry has
 it, another resource (this one under a new logical id, another stack) does not.
-The target in the physical id of an Update is this resource's own as well; that
-covers targets made before the mark was written.
+Targets made before the mark was written have none. On an Update that stays on
+the gateway, the target in the physical id is this resource's own as well, and
+so is a target of the name with no description that holds what is asked (the
+old target, when a rename is rolled back). A Create has neither.
 
 Create looks for a target of that name on the gateway first:
   - its own, with the configuration asked for: adopted. That is the target an
@@ -169,14 +171,16 @@ def _foreign(gateway_id, target_name, found):
         "that this resource did not make; it was left as it is")
 
 
-def _ensure(gateway_id, target_name, connector_id, deadline, mark, own_id=""):
+def _ensure(gateway_id, target_name, connector_id, deadline, mark, own_id="", updating=False):
     """The id of this resource's target of that name and configuration:
     adopted or created.
 
     `mark` is the description of the targets made for this resource and
-    `own_id` the target in its physical id on this gateway, if any.
+    `own_id` the target in its physical id on this gateway, if any;
+    `updating` says the request is an Update on that gateway.
     """
-    target_id = _adopt(gateway_id, target_name, connector_id, deadline, mark, own_id)
+    target_id = _adopt(
+            gateway_id, target_name, connector_id, deadline, mark, own_id, updating)
     if target_id:
         return target_id
     try:
@@ -190,7 +194,8 @@ def _ensure(gateway_id, target_name, connector_id, deadline, mark, own_id=""):
     except control.exceptions.ConflictException:
         # The name was taken between the list and the create: the target that
         # has it now is read by the same rules as one found at first.
-        target_id = _adopt(gateway_id, target_name, connector_id, deadline, mark, own_id)
+        target_id = _adopt(
+            gateway_id, target_name, connector_id, deadline, mark, own_id, updating)
         if target_id:
             return target_id
         raise
@@ -212,7 +217,7 @@ def _ensure(gateway_id, target_name, connector_id, deadline, mark, own_id=""):
     raise error
 
 
-def _adopt(gateway_id, target_name, connector_id, deadline, mark, own_id):
+def _adopt(gateway_id, target_name, connector_id, deadline, mark, own_id, updating):
     """The id of the target of that name when it is this resource's, is the
     one asked for and exists to stay; None when the name is free, or was made
     free here. Raises for a target that is not this resource's."""
@@ -220,7 +225,12 @@ def _adopt(gateway_id, target_name, connector_id, deadline, mark, own_id):
     if not found:
         return None
     target_id = found["targetId"]
-    if found.get("description") != mark and target_id != own_id:
+    # On an Update on the same gateway the resource exists already, and a target of the name with
+    # no description and what is asked is the one it had before the mark was
+    # written: a rename rolled back finds it so, with the new target in the
+    # physical id. On a Create nothing of the kind can be this resource's.
+    unmarked = updating and not found.get("description") and _is_asked(found, connector_id)
+    if found.get("description") != mark and target_id != own_id and not unmarked:
         raise _foreign(gateway_id, target_name, found)
     if not _is_asked(found, connector_id):
         # This resource's target with what it held before: the name is taken
@@ -282,7 +292,10 @@ def handler(event, context):
             print(f"nothing of target {old_target_id} changed; no call")
             return _result(gateway_id, old_target_id, target_name)
     mark = _mark(event["StackId"], event["LogicalResourceId"])
-    own_id = old_target_id if old_gateway_id == gateway_id else ""
+    # What the physical id says of this resource holds on its gateway only.
+    same_gateway = old_gateway_id == gateway_id
+    own_id = old_target_id if same_gateway else ""
     return _result(
-        gateway_id, _ensure(gateway_id, target_name, connector_id, deadline, mark, own_id),
+        gateway_id, _ensure(gateway_id, target_name, connector_id, deadline, mark, own_id,
+                            request_type == "Update" and same_gateway),
         target_name)
