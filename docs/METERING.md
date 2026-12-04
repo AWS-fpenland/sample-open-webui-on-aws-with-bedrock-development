@@ -158,7 +158,9 @@ The debit Lambda prices the event and attempts one DynamoDB transaction that:
 
 - inserts a unique `LEDGER#<day>` row;
 - adds actual USD/input/output/request counts to the monthly user counter;
-- subtracts the matched reservation; and
+- subtracts the matched reservation from the counter that holds it, the one
+  of the month the estimate was admitted in (the same counter, except for a
+  reply that ends in the month after its request); and
 - changes the matched estimate from OPEN to SETTLED.
 
 Provider response ID is the preferred idempotency input. Duplicate ledger puts
