@@ -469,6 +469,39 @@ def test_the_inlet_says_nothing_below_the_soft_limit_or_without_a_row():
         assert notes == [] and len(table.calls) == 1
 
 
+def test_a_negative_estimate_counts_as_0_in_the_notice_and_its_percentage():
+    # A counter an earlier version left below 0 (docs/METERING.md, Counter
+    # reset): recorded spend alone decides, as in the gateway's check and the
+    # admin API's totals.
+    f = _filter()
+    f._ddb = Table(_counter(4, -0.5, 4, 5))
+    notes, *_ = _run_inlet(f)
+    assert len(notes) == 1 and "80%" in notes[0]["data"]["content"]
+
+    f = _filter()
+    f._ddb = Table(_counter(4.5, -2, 4, 5))
+    notes, *_ = _run_inlet(f)
+    assert len(notes) == 1 and "90%" in notes[0]["data"]["content"]
+
+    # Below the soft limit on recorded spend, a negative estimate changes nothing.
+    f = _filter()
+    f._ddb = Table(_counter(3.9, -0.5, 4, 5))
+    notes, *_ = _run_inlet(f)
+    assert notes == []
+
+
+def test_a_positive_estimate_alone_brings_the_notice():
+    f = _filter()
+    f._ddb = Table(_counter(3.5, 0.5, 4, 5))
+    notes, *_ = _run_inlet(f)
+    assert len(notes) == 1 and "80%" in notes[0]["data"]["content"]
+
+    f = _filter()
+    f._ddb = Table(_counter(3.5, 0.25, 4, 5))
+    notes, *_ = _run_inlet(f)
+    assert notes == []
+
+
 def test_the_inlet_warns_again_after_the_snooze_and_at_100_percent_without_a_hard_limit():
     f = _filter()
     f._ddb = Table(_counter(9, 0, 4, 0))
