@@ -57,6 +57,13 @@ npx tsc --noEmit
 npx cdk synth --quiet
 ```
 
+The app has no default for the image or for the application's address, so a
+synthesis names both: `-c openWebuiImage=<registry/name@sha256:digest>` and
+`-c appHost=<host>` (or a custom domain with its certificate).
+`npm run synth:offline` names a placeholder for each, with lookups off and
+the CloudFront prefix list id of `us-east-1`: it makes no AWS call and its
+output is not for deploying.
+
 Run `npx cdk diff` only with an account/profile you have independently verified.
 Do not deploy resources merely to make a contribution check pass.
 
