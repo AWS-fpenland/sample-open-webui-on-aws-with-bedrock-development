@@ -174,6 +174,9 @@ def model_refresher_serves(switch, table):
     mod.BUNDLED_CAPS = BUNDLED
     mod._ddb = table
     mod._agc = mock.MagicMock()
+    # A real page: a mock's answer has a `nextToken` on every page, without end.
+    mod._agc.list_gateway_targets.return_value = {
+        "items": [{"name": mod.CONNECTOR_TARGET_NAME, "targetId": "T1"}]}
     bases = []
     settle = mod.settle
     mod.settle = lambda fresh, current: bases.append(current) or settle(fresh, current)
