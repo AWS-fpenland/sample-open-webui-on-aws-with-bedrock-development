@@ -123,3 +123,81 @@ def test_model_normalization_and_routing_derivation():
     ]:
         ref = debit.parse_model_ref(raw)
         assert (ref.key, ref.routing) == (want_key, want_routing), raw
+
+
+# ---- the threshold stamp while a transaction holds the counter --------------
+
+import pytest  # noqa: E402
+from botocore.exceptions import ClientError  # noqa: E402
+
+
+class _HeldCounter:
+    """The two calls _threshold_check makes, on one counter row. update_item
+    refuses its first `times` calls the way DynamoDB refuses a plain write to
+    an item that a transaction holds."""
+
+    def __init__(self, times, code="TransactionConflictException"):
+        self.times, self.code = times, code
+        self.item = {"used_usd": {"N": "1"}}
+        self.tries = []
+
+    def get_item(self, **kw):
+        return {"Item": dict(self.item)}
+
+    def query(self, **kw):  # no policy rows: the defaults hold
+        return {"Items": []}
+
+    def update_item(self, **kw):
+        self.tries.append(kw)
+        if len(self.tries) <= self.times:
+            raise ClientError({"Error": {"Code": self.code, "Message": "Transaction is ongoing for the item"}},
+                              "UpdateItem")
+        self.item["hard_limit_usd"] = kw["ExpressionAttributeValues"][":h"]
+        return {}
+
+
+def _hold_stamp(monkeypatch, times, **kw):
+    counter, waits = _HeldCounter(times, **kw), []
+    monkeypatch.setattr(debit, "ddb", counter)
+    monkeypatch.setattr(debit, "_resolve_limits", lambda sub: (5.0, 4.0))
+    monkeypatch.setattr(debit.time, "sleep", waits.append)
+    monkeypatch.setattr(debit.random, "uniform", lambda low, high: (low, high))
+    return counter, waits
+
+
+def test_threshold_stamp_refused_for_a_transactions_hold_is_tried_again(monkeypatch):
+    counter, waits = _hold_stamp(monkeypatch, 2)
+
+    debit._threshold_check("alice", "2026-01")
+
+    assert len(counter.tries) == 3
+    assert all(t["Key"] == {"pk": {"S": "USE#alice#2026-01"}, "sk": {"S": "COUNTER"}} for t in counter.tries)
+    assert counter.item["hard_limit_usd"] == {"N": "5.0"}  # stamped by the third try
+    # a random wait before each further try, its ceiling doubled each time
+    assert waits == [(0, 0.02), (0, 0.04)]
+
+
+def test_threshold_stamp_held_through_every_try_is_left_to_the_next_settlement(monkeypatch, caplog):
+    counter, waits = _hold_stamp(monkeypatch, 99)
+
+    with caplog.at_level("WARNING"):
+        debit._threshold_check("alice", "2026-01")  # does not raise: the settlement stands
+
+    assert len(counter.tries) == debit.STAMP_ATTEMPTS == 5
+    assert waits == [(0, 0.02), (0, 0.04), (0, 0.08), (0, 0.16)]  # none after the last try
+    assert "hard_limit_usd" not in counter.item
+    assert "threshold check found the counter busy for alice" in caplog.text
+
+    counter.times = 0  # the hold is over: the next settlement stamps
+    debit._threshold_check("alice", "2026-01")
+    assert counter.item["hard_limit_usd"] == {"N": "5.0"}
+
+
+def test_threshold_stamp_refused_for_any_other_cause_is_not_tried_again(monkeypatch, caplog):
+    counter, waits = _hold_stamp(monkeypatch, 99, code="ProvisionedThroughputExceededException")
+
+    with caplog.at_level("WARNING"):
+        debit._threshold_check("alice", "2026-01")
+
+    assert len(counter.tries) == 1 and waits == []
+    assert "threshold check failed for alice" in caplog.text

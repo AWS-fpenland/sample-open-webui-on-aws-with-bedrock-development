@@ -178,6 +178,20 @@ A five-minute sweeper looks for OPEN estimates older than 15 minutes:
 - **`refund` (deployed default):** close as REFUNDED and subtract the estimate;
 - **`settle`:** close at the estimate and create an estimate-based ledger row.
 
+An estimate that a settlement closed first is skipped. One whose write
+DynamoDB cancelled because another write held the estimate or its counter is
+not closed: it stays OPEN and the next run takes it. `SweptEstimates` and
+`SweptEstimateUSD` count only what the sweeper closed itself. In `settle` mode
+the ledger row is dated by the estimate (its `created_at`), not by the sweep,
+so an estimate made in a month's last minutes and swept in the next month is
+in the same month on the ledger, on the user counter and on the group counter.
+
+While a settlement's or the sweeper's transaction holds a user's counter,
+DynamoDB refuses a plain write to it. The debit function's threshold stamp
+(the limits and the alert level it writes after a settlement) tries again, up
+to five times in all after a short random wait; a stamp still refused is left
+to that user's next settlement.
+
 The stack currently hard-codes `refund`; it exposes no `deploy.sh` flag for
 strict settlement. A direct caller can receive inference through the gateway
 without producing an Open WebUI filter event, so its reservation is normally
