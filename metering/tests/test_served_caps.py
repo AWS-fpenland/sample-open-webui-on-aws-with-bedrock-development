@@ -69,6 +69,7 @@ ROWS = [
     ("the chat lane is empty and the row is held", item({CC: [], RS: [], MS: []}, hold={"BOOL": True}),
      BUNDLED_LANES, "bundled"),
     ("only the chat lane has models", item({CC: ["solo"], RS: [], MS: []}), {CC: ["solo"], RS: [], MS: []}, "row"),
+    ("caps is JSON nested too deep to parse", item("[" * 100_000), BUNDLED_LANES, "bundled"),
     ("an unknown key beside the lanes", item({CC: ["x"], RS: [], MS: [], "region": "eu"}),
      {CC: ["x"], RS: [], MS: []}, "row"),
 ]
@@ -92,9 +93,24 @@ class Table:
         self.writes = getattr(self, "writes", []) + [kwargs]
 
 
+@pytest.fixture(autouse=True)
+def _environment_and_modules_as_found():
+    """The loaders here set variables and replace modules; put both back."""
+    env, probe_core = dict(os.environ), sys.modules.get("probe_core")
+    yield
+    os.environ.clear()
+    os.environ.update(env)
+    if probe_core is None:
+        sys.modules.pop("probe_core", None)
+    else:
+        sys.modules["probe_core"] = probe_core
+
+
 # ── the three readers ─────────────────────────────────────────────────────────
 
 def interceptor(switch, table):
+    """The interceptor with `table` as the client of its row read. The client
+    of everything else it does (`mod.ddb`) is a mock the tests can ask."""
     mod = load_interceptor(mock.MagicMock(), MODEL_CAPS_ROW=switch)
     mod.BUNDLED_CAPS = BUNDLED
     if switch == "on":
@@ -102,6 +118,22 @@ def interceptor(switch, table):
         mod.caps_ddb = table
     mod.cw = mock.MagicMock()
     return mod
+
+
+def bare_interceptor(**env):
+    """index.py as Lambda loads it: nothing replaced after the import. Returns
+    (module, the keyword arguments of each boto3 client it built)."""
+    built = []
+    for name in ("MODEL_CAPS", "MODEL_CAPS_ROW"):
+        os.environ.pop(name, None)
+    os.environ.update({"TABLE": "metering", "JWKS_URL": "https://example.invalid/jwks.json", **env})
+    with mock.patch("boto3.client") as bc:
+        bc.side_effect = lambda svc, **kw: built.append((svc, kw)) or mock.MagicMock()
+        spec = importlib.util.spec_from_file_location(
+            "metering_interceptor_bare", ROOT / "gateway" / "metering-interceptor" / "index.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    return mod, built
 
 
 def listing(mod):
@@ -194,21 +226,32 @@ def test_the_coverage_join_reads_what_the_rule_serves(name, row, want, source):
 @pytest.mark.parametrize("name,row,want,source", ROWS, ids=IDS)
 def test_switched_off_the_row_is_not_read_and_the_packaged_file_is_served(name, row, want, source):
     # A row left by an earlier period with the model refresher on.
-    table = Table(row, fail=AssertionError("the row is not read with the switch off"))
-    assert interceptor_serves("off", table) == BUNDLED_LANES
+    table = Table(row)
+    mod = interceptor("off", table)
+    assert listing(mod) == BUNDLED_LANES
+    # Neither a client for the row, nor a read of it through the other client.
+    assert mod.caps_ddb is None and not mod.ddb.get_item.called
     assert pricing_refresher_serves("off", table) == BUNDLED_LANES
     assert table.reads == []
 
 
-def test_the_refresher_writes_only_what_the_rule_serves():
-    # Every `caps` the table says is not served is one normalize refuses, and
-    # normalize is the refresher's last check before its write.
+def test_the_coverage_join_uses_the_packaged_file_when_the_row_cannot_be_read():
+    for error in (RuntimeError("timed out"), KeyError("Item"), OSError("connection reset")):
+        table = Table(item(ROW_LIST), fail=error)
+        assert pricing_refresher_serves("on", table) == BUNDLED_LANES
+        assert len(table.reads) == 1
+
+
+def test_normalize_refuses_exactly_what_the_rule_does_not_serve():
+    # Every `caps` the table says is not served is one normalize refuses.
+    # normalize is the refresher's last check before its write
+    # (test_model_refresher.py runs that refusal).
     for name, row, want, source in ROWS:
         if row is None or "caps" not in row or "S" not in row["caps"]:
             continue
         try:
             parsed = json.loads(row["caps"]["S"])
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         assert (served_caps.normalize(parsed) is not None) == (source == "row"), name
     written = served_caps.normalize(ROW_LIST)
@@ -236,6 +279,8 @@ def test_the_packaged_file_in_the_repository_is_a_list_the_rule_serves():
 # ── the interceptor's read ────────────────────────────────────────────────────
 
 def metrics(mod):
+    # The interceptor's role may write to this namespace and no other.
+    assert all(c.kwargs["Namespace"] == "Metering" for c in mod.cw.put_metric_data.call_args_list)
     return [(c.kwargs["MetricData"][0]["MetricName"],
              {d["Name"]: d["Value"] for d in c.kwargs["MetricData"][0]["Dimensions"]})
             for c in mod.cw.put_metric_data.call_args_list]
@@ -254,6 +299,30 @@ def test_switched_off_the_interceptor_builds_no_client_for_the_row():
     mod = interceptor("off", Table())
     assert mod.caps_ddb is None and mod.CAPS_ROW == "off"
     assert interceptor("", Table()).caps_ddb is None
+
+
+def test_as_lambda_loads_it_the_list_is_the_packaged_file_whatever_the_environment_holds():
+    # Nothing is replaced after the import here, so a read of MODEL_CAPS at
+    # import (the form before the row) shows.
+    packaged = json.loads((ROOT / "config" / "model-capabilities.json").read_text())
+    left = json.dumps({CC: ["left.over-model"], RS: [], MS: []})
+    for env in ({"MODEL_CAPS": left}, {"MODEL_CAPS": left, "MODEL_CAPS_ROW": "on"}, {}):
+        mod, _ = bare_interceptor(**env)
+        assert mod.BUNDLED_CAPS == packaged
+        assert "left.over-model" not in json.dumps(mod.BUNDLED_CAPS)
+
+
+def test_without_the_variable_the_row_is_not_read():
+    # A function of a version before the switch, or a variable removed by hand.
+    mod, built = bare_interceptor()
+    assert mod.CAPS_ROW == "off" and mod.caps_ddb is None
+    assert [kw for svc, kw in built if svc == "dynamodb"] == [{}]
+
+
+def test_the_row_is_read_at_most_once_a_minute():
+    # docs/METERING.md states the minute.
+    mod, _ = bare_interceptor(MODEL_CAPS_ROW="on")
+    assert mod.CAPS_CACHE_TTL == 60
 
 
 def test_a_good_read_is_cached_for_the_ttl_and_read_again_after_it():
@@ -338,15 +407,8 @@ def test_the_listing_is_answered_when_the_store_and_the_metric_both_fail():
 
 
 def test_the_row_client_gives_up_within_about_two_seconds():
-    seen = []
-    env = {"MODEL_CAPS_ROW": "on"}
-    with mock.patch("boto3.client") as bc:
-        bc.side_effect = lambda svc, **kw: seen.append((svc, kw)) or mock.MagicMock()
-        os.environ.update({"TABLE": "metering", "JWKS_URL": "https://example.invalid/jwks.json", **env})
-        spec = importlib.util.spec_from_file_location(
-            "metering_interceptor_client", ROOT / "gateway" / "metering-interceptor" / "index.py")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-    [config] = [kw["config"] for svc, kw in seen if svc == "dynamodb" and "config" in kw]
+    mod, built = bare_interceptor(MODEL_CAPS_ROW="on")
+    [config] = [kw["config"] for svc, kw in built if svc == "dynamodb" and "config" in kw]
     assert (config.connect_timeout, config.read_timeout) == (1, 1)
     assert config.retries == {"total_max_attempts": 1}
+    assert mod.caps_ddb is not None

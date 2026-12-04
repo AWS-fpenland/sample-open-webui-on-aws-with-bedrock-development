@@ -52,6 +52,12 @@ function statementsOf(template: Template, prefix: string): Statement[] {
   const [, fn] = one(template, 'AWS::Lambda::Function', prefix);
   const role = fn.Properties.Role['Fn::GetAtt'][0];
   expect(template.Resources[role].Properties.Policies ?? []).toEqual([]);
+  if (prefix === 'ModelRefresher') {
+    // And no managed policy but the one for the function's own logs.
+    const managed = template.Resources[role].Properties.ManagedPolicyArns as unknown[];
+    expect(managed).toHaveLength(1);
+    expect(JSON.stringify(managed[0])).toMatch(/:iam::aws:policy\/service-role\/AWSLambdaBasicExecutionRole"/);
+  }
   return Object.values(template.Resources)
     .filter((r) => r.Type === 'AWS::IAM::Policy' && (r.Properties.Roles as any[]).some((x) => x.Ref === role))
     .flatMap((r) => r.Properties.PolicyDocument.Statement as Statement[]);
@@ -173,6 +179,7 @@ describe('the model refresher and the capability list', () => {
     const reads = service(statementsOf(on[GATEWAY], 'MeteringInterceptorA'), 'dynamodb');
     expect(reads).toHaveLength(1);
     expect(actions(reads[0])).toContain('dynamodb:GetItem');
+    expect(reads[0].Condition).toBeUndefined();
   });
 
   test('the gateway stack still exports the function name and ARN that earlier metering stacks import', () => {

@@ -108,7 +108,7 @@ event. It runs in the background and does not replace or patch upstream code.
 | [`gateway/metering-interceptor/index.py`](../gateway/metering-interceptor/index.py) | Model listing plus optional quota admission, reservation, request mutation, and attribution headers |
 | [`gateway/provisioner/index.py`](../gateway/provisioner/index.py) | Inference-target create/update/delete lifecycle |
 | [`config/model-capabilities.json`](../config/model-capabilities.json) | Checked-in, dated lane snapshot for a specific probe context |
-| [`gateway/refresher/`](../gateway/refresher/) | Optional scheduled catalog probe, collapse guard, interceptor update, target refresh, and SNS diff |
+| [`gateway/refresher/`](../gateway/refresher/) | Optional scheduled catalog probe, collapse guard, write of the served list, target refresh, and SNS diff |
 | [`pipe/seed.py`](../pipe/seed.py) | Idempotent installation of runtime connections and pipe |
 | [`pipe/gateway_anthropic_pipe.py`](../pipe/gateway_anthropic_pipe.py) | Claude discovery, OAuth lookup, Messages translation, invocation, streaming, tools, images, and usage normalization |
 
@@ -192,6 +192,11 @@ Then run `./deploy.sh` with the deployment's usual flags. The opt-in refresher:
 5. publishes a lane diff to the `ModelRefreshTopicArn` SNS topic, with the
    models whose probes got no answer (timeout, 429 or 5xx) and so kept their
    state. A run with such models and no diff still publishes their names.
+
+With `--metering` the target is refreshed first, on every run: also when the
+guard refuses, when the list is held and when the list could not be read.
+Without it the order is as numbered, and a run the guard refuses refreshes no
+target.
 
 Where step 3 writes depends on the metering module:
 
@@ -306,7 +311,9 @@ contract—including what ENFORCE refuses and what OBSERVE forwards—is owned b
 1. Confirm the seeder completed in `/ecs/open-webui` logs.
 2. Confirm `gw`/`gwr` connection rows exist in Open WebUI.
 3. Check that the expected IDs are in `config/model-capabilities.json` for the
-   target region/account.
+   target region/account, or, with `--metering` and the scheduled refresher,
+   in its row of the metering table
+   ([how to read it](METERING.md#read-put-back-hold-release)).
 4. Inspect interceptor logs for the model-list path and flavor header.
 
 ### Claude lane is empty or shows a discovery error

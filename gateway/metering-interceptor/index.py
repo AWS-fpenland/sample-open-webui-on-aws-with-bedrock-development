@@ -7,7 +7,9 @@ Superset of gateway/interceptor/index.py (the base sample's models filter),
 installed on the gateway ONLY when the metering module is enabled. Behavior
 per request (docs/METERING.md, "Enforcement contract"):
 
-  GET …/models            → capability-filtered synthetic list (unchanged)
+  GET …/models            → capability-filtered synthetic list (the same
+                            answer as the base filter; the list is the
+                            packaged file or the model refresher's row)
   POST inference paths    → 1. verify the caller's JWT (JWKS, refresh-on-kid)
                             2. read the user's counter and policy (one
                                consistent BatchGetItem)
@@ -373,7 +375,7 @@ def _quota_error(reset_hint: str):
     }
 
 
-# ── models listing (unchanged behavior from the base interceptor) ───────────
+# ── models listing (the base interceptor's answer; the list by served_caps) ──
 
 def _served_caps() -> dict:
     """The capability list this request is answered from (served_caps.py).

@@ -496,7 +496,7 @@ The refresher writes one row of the metering table:
 | `rev` | N | 1 on the first write, one more on each later write |
 | `updated_at` | N | Epoch seconds of the write |
 | `previous` | S | JSON of the list that write replaced; on the first write, the packaged snapshot |
-| `hold` | BOOL | Set by an operator: the refresher writes nothing while it is true |
+| `hold` | BOOL | Set by an operator: the refresher writes nothing while it is there with any value but `false` |
 
 One rule decides what is served, and the interceptor's listing, the refresher's
 comparison and the pricing coverage join all use it
@@ -507,8 +507,9 @@ comparison and the pricing coverage join all use it
 - otherwise the packaged snapshot. That covers no row, a row without `caps`,
   and a `caps` that is not valid.
 
-The refresher has no permission on the interceptor function. It reads and
-writes this row and nothing else in the table, so the interceptor's code and
+The refresher has no permission on the interceptor function. Of the table it
+may read and write the `CONFIG#MODEL_CAPS` partition, which holds this row and
+nothing else, so the interceptor's code and
 configuration change only by a deployment, behind the canary. The list is not
 in the interceptor's environment; a `MODEL_CAPS` variable there is not read.
 
@@ -531,12 +532,22 @@ What stands in for a canary:
 - the collapse guard refuses a run in which a populated lane loses more than
   half its models, compared with what is served (the packaged snapshot when
   there is no valid row);
-- the write is conditional on the row being as the run read it, so it never
-  overwrites an operator's change or hold made during the run; and
+- the write is conditional on the row having the `rev` the run read and no
+  `hold`, so it never overwrites a hold, a deletion or another run's write
+  made during the run (a `caps` edited by hand without `hold` is not seen:
+  set `hold` with it); and
 - every write keeps the list it replaced in `previous`.
 
 Every refusal is published to the `ModelRefreshTopicArn` topic. Subscribe to
 it: it is also where a held row is reported, on every run.
+
+The guard has one case with no automatic way out: the packaged snapshot was
+probed in another Region or account, or a lane has lost more than half its
+models for good, and there is no valid row. Every run is then refused and the
+snapshot stays served. Probe again
+(`scripts/probe-model-capabilities.py`, see the
+[gateway guide](GATEWAY_INTEGRATION_GUIDE.md#manual-snapshot-refresh)), commit
+`config/model-capabilities.json` and deploy; the notification says the same.
 
 ### Read, put back, hold, release
 
@@ -583,9 +594,10 @@ did not apply on every run, so a hold is not forgotten.
 - **Upgrading a deployment that had both the module and the refresher.** Until
   the refresher's next run the served list is the packaged snapshot, not the
   list the earlier refresher had last written to the function. Invoke the
-  refresher once after the deployment (the `ModelRefresher` function of the
-  gateway stack, with an empty event) instead of waiting for the schedule, or
-  accept the snapshot for that time. The interceptor's new version goes
+  refresher once after the deployment (the function of the gateway stack
+  whose name contains `ModelRefresher`, with an empty event; find it with
+  `aws lambda list-functions --query "Functions[?contains(FunctionName, 'ModelRefresher')].FunctionName"`)
+  instead of waiting for the schedule, or accept the snapshot for that time. The interceptor's new version goes
   through the canary like any deployment; during it, the new version serves
   the snapshot and then the row, and the old version serves what it served.
 - **The gateway stack is updated before the metering stack.** A run of the

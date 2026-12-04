@@ -17,13 +17,16 @@ table that the refresher writes:
       previous    S     JSON of the list this write replaced (on the first
                         write: the packaged file)
       hold        BOOL  set by an operator; the refresher writes nothing
-                        while it is true
+                        while it is there with any value but false
 
 THE RULE (served): the row's list is served when the switch is on (the
 refresher is deployed: MODEL_CAPS_ROW=on) and the row holds a valid `caps`;
 otherwise the packaged file. The interceptor's listing, the model refresher's
-diff base and the pricing refresher's coverage join all call `served`, so the
-three never disagree about one row (metering/tests/test_served_caps.py).
+diff base and the pricing refresher's coverage join all take what they read
+through `served`, so the three never disagree about one row
+(metering/tests/test_served_caps.py). What each does when it could not read
+the row is its own: the interceptor keeps the last list it read, the model
+refresher stops, the coverage join uses the packaged file.
 
 A valid `caps` is a JSON object whose three lanes are each a list of non-empty
 strings, with at least one model in the chat lane. Anything else is not
@@ -73,7 +76,7 @@ def row_caps(item):
         return None
     try:
         return normalize(json.loads(attr["S"]))
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested too deep to parse
         return None
 
 

@@ -794,7 +794,10 @@ NEW = {CC: ["a", "b", "c", "new"], RS: ["a", "b"], MS: ["claude"]}
 
 def test_row_mode_has_no_lambda_client_at_all(monkeypatch):
     run = RowRun(monkeypatch)
-    run.handle(matrix_of(cc=NEW[CC], rs=NEW[RS], ms=NEW[MS]))
+    # No client of any service is built during a run, and none of Lambda exists.
+    monkeypatch.setattr(run.mod.boto3, "client", lambda *a, **k: pytest.fail(f"client built during the run: {a}"))
+    out = run.handle(matrix_of(cc=NEW[CC], rs=NEW[RS], ms=NEW[MS]))
+    assert out["changed"] is True
     assert run.mod._lambda is None
     assert not hasattr(run.mod, "_promote_to_alias") and not hasattr(run.mod, "INTERCEPTOR_ALIAS")
 
@@ -867,16 +870,23 @@ def test_the_target_is_refreshed_before_the_row_is_written(monkeypatch):
     assert seen == [1] and len(run.gateway.updates) == 1
 
 
+def client_error(code, message):
+    """An error shaped as botocore raises it: the code is in `response`."""
+    from botocore.exceptions import ClientError
+    return ClientError({"Error": {"Code": code, "Message": message}}, "GetItem")
+
+
 @pytest.mark.parametrize("error", [
-    RuntimeError("ResourceNotFoundException: Requested resource not found"),
-    RuntimeError("AccessDeniedException"),
+    client_error("ResourceNotFoundException", "Requested resource not found"),
+    client_error("AccessDeniedException", "not authorized to perform: dynamodb:GetItem"),
+    client_error("ConditionalCheckFailedException", "not a read's error, and still not an absent row"),
     RuntimeError("timed out"),
-])
+], ids=["no table yet", "denied", "odd code", "timeout"])
 def test_a_failed_read_ends_the_run_with_no_write_and_a_notification(monkeypatch, error):
     # The table not existing yet is one of these: Gateway deploys before Metering.
     run = RowRun(monkeypatch, row_item(SERVED))
     run.table.fail["get_item"] = error
-    with pytest.raises(RuntimeError):
+    with pytest.raises(type(error)):
         run.handle(matrix_of(cc=NEW[CC], rs=NEW[RS], ms=NEW[MS]))
     assert run.table.names() == ["get_item"]
     assert len(run.gateway.updates) == 1          # the target does not depend on the row
@@ -999,13 +1009,52 @@ def test_the_guard_compares_against_the_packaged_file_when_the_row_is_absent(mon
     [note] = run.sns.published
     assert "COLLAPSE GUARD TRIPPED" in note["Subject"] and "the packaged file" in note["Message"]
     assert "delete the row" not in note["Message"]
+    # The way out when the probe is right and the packaged file is not.
+    assert "probe-model-capabilities.py" in note["Message"]
+
+
+def test_the_guard_compares_against_the_row_and_not_the_packaged_file(monkeypatch):
+    # Against the packaged file (4 chat models) three would pass; against the
+    # row (8) it is a collapse.
+    wide = {CC: [f"w{i}" for i in range(8)], RS: SERVED[RS], MS: SERVED[MS]}
+    run = RowRun(monkeypatch, row_item(wide, rev=2))
+    out = run.handle(matrix_of(cc=["a", "b", "c"], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out["guard_tripped"] is True and out["reason"] == "[chat_completions] 8->3 (< 50% of previous)"
+    assert run.table.names() == ["get_item"]
+    # And the other way: a row narrower than the packaged file is the base.
+    narrow = {CC: ["a", "b"], RS: [], MS: []}
+    run = RowRun(monkeypatch, row_item(narrow, rev=2))
+    out = run.handle(matrix_of(cc=["a"]))
+    assert out["changed"] is True and run.caps() == {CC: ["a"], RS: [], MS: []}
+
+
+def test_a_released_row_without_caps_is_left_alone_when_the_probe_agrees(monkeypatch):
+    # After "put the packaged list back" and then "release": not malformed,
+    # so with no diff there is nothing to write.
+    released = row_item(None, rev=4, previous=SERVED)
+    run = RowRun(monkeypatch, dict(released))
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out["changed"] is False
+    assert run.table.names() == ["get_item"] and run.table.row == released and run.sns.published == []
+    # With a diff it is written, on the condition of its rev.
+    out = run.handle(matrix_of(cc=NEW[CC], rs=NEW[RS], ms=NEW[MS]))
+    assert out["rev"] == 5 and run.caps() == NEW
+
+
+def test_a_failed_target_refresh_is_named_in_what_a_held_run_publishes(monkeypatch):
+    run = RowRun(monkeypatch, row_item(SERVED, rev=2, hold={"BOOL": True}))
+    run.gateway.fail = RuntimeError("throttled")
+    out = run.handle(matrix_of(cc=NEW[CC], rs=NEW[RS], ms=NEW[MS]))
+    assert out["held"] is True
+    [note] = run.sns.published
+    assert "re-snapshot of this run FAILED" in note["Message"] and "throttled" in note["Message"]
 
 
 def test_a_guard_trip_against_a_row_says_how_to_drop_a_leftover_row(monkeypatch):
     stale = {CC: ["o1", "o2", "o3", "o4"], RS: [], MS: []}
     run = RowRun(monkeypatch, row_item(stale, rev=9))
     # The guard counts: a row left from an earlier period that lists more
-    # than half again of what the Region answers now trips it.
+    # than twice what the Region answers now trips it.
     out = run.handle(matrix_of(cc=["a"], rs=SERVED[RS], ms=SERVED[MS]))
     assert out["guard_tripped"] is True and run.table.names() == ["get_item"]
     assert json.loads(run.table.row["caps"]["S"]) == stale

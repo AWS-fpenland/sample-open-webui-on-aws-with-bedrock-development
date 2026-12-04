@@ -285,8 +285,10 @@ def _run_env(fresh):
 
 
 def _row_condition(item):
-    """The condition of the row write: the row is as this run read it and
-    nobody holds it. Returns (expression, names, values)."""
+    """The condition of the row write: the row has the `rev` this run read
+    (or is still absent) and nobody holds it. Returns (expression, names,
+    values). An edit by hand that neither changes `rev` nor sets `hold` is not
+    seen: docs/METERING.md tells the operator to set `hold` with it."""
     if not item:
         return "attribute_not_exists(pk)", None, None
     names = {"#h": "hold", "#r": "rev"}
@@ -338,6 +340,12 @@ def _run_row(fresh):
         )
         raise
 
+    # A re-snapshot that failed is named in whatever this run publishes.
+    resnapshot_note = (
+        f"\n\nThe connector re-snapshot of this run FAILED — new models may list "
+        f"yet 404 on selection until the connector target is refreshed. Error: "
+        f"{resnapshot_error}" if resnapshot_error is not None else "")
+
     # 4. Compare to the served list, by the one rule.
     state = served_caps.row_state(item)
     current, source = served_caps.served(served_caps.SWITCH_ON, item, BUNDLED_CAPS)
@@ -354,7 +362,7 @@ def _run_row(fresh):
             "model-refresher: list HELD by an operator — nothing written",
             f"Region {REGION}. {where} has `hold` set; the interceptor serves "
             f"{serving}. To let the refresher write again, remove `hold` or delete "
-            f"the row.\n\n{proposed}{unknown_note}",
+            f"the row.\n\n{proposed}{unknown_note}{resnapshot_note}",
         )
         return {"changed": False, "held": True, "diff": diff, "unknown": kept}
 
@@ -375,12 +383,17 @@ def _run_row(fresh):
             f"\n\nIf the row is left from an earlier period (the refresher was "
             f"turned off and on again) and the probe is right, delete the row: "
             f"the packaged file is then served and the next run compares against it."
-            if source == "row" else "")
+            if source == "row" else
+            f"\n\nIf the probe is right (the packaged file was probed in another "
+            f"Region or account, or a lane has lost models for good), the guard "
+            f"refuses every run until the packaged file agrees: probe again with "
+            f"scripts/probe-model-capabilities.py, commit "
+            f"config/model-capabilities.json and deploy.")
         _notify(
             "model-refresher: COLLAPSE GUARD TRIPPED — no changes applied",
             f"Region {REGION}. A lane shrank suspiciously (likely a transient Mantle "
             f"error), so the live list ({serving}) was left untouched.\n\nGuard hit: {why}\n\n"
-            f"Proposed diff (NOT applied):\n{diff}{leftover}{unknown_note}",
+            f"Proposed diff (NOT applied):\n{diff}{leftover}{unknown_note}{resnapshot_note}",
         )
         return {"changed": False, "guard_tripped": True, "reason": why, "unknown": kept}
 
@@ -391,7 +404,7 @@ def _run_row(fresh):
             "model-refresher: probe result is not a servable list — nothing written",
             f"Region {REGION}. The settled list has no chat model or is not three "
             f"lanes of model ids, so the row was left as it is and the interceptor "
-            f"serves {serving}.\n\nProposed diff (NOT applied):\n{diff}{unknown_note}",
+            f"serves {serving}.\n\nProposed diff (NOT applied):\n{diff}{unknown_note}{resnapshot_note}",
         )
         return {"changed": False, "refused": True, "diff": diff, "unknown": kept}
 
@@ -421,14 +434,14 @@ def _run_row(fresh):
                 f"Region {REGION}. {where} was written or held by someone else "
                 f"between this run's read and its write, so the write was refused "
                 f"and the row is as they left it. The next run compares again."
-                f"\n\nProposed diff (NOT applied):\n{diff}{unknown_note}",
+                f"\n\nProposed diff (NOT applied):\n{diff}{unknown_note}{resnapshot_note}",
             )
             return {"changed": False, "write_refused": True, "diff": diff, "unknown": kept}
         _notify(
             "model-refresher: LIST WRITE FAILED — nothing written",
             f"Region {REGION}. {where} could not be written; the interceptor still "
             f"serves {serving}. The next run tries again.\n\nError: {e}\n\n"
-            f"Proposed diff (NOT applied):\n{diff}{unknown_note}",
+            f"Proposed diff (NOT applied):\n{diff}{unknown_note}{resnapshot_note}",
         )
         raise
     _log(f"row written at rev {rev}")

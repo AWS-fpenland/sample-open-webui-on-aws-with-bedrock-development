@@ -150,12 +150,17 @@ def test_served_caps_is_the_packaged_matrix_and_no_read_when_the_switch_is_off()
     assert mod.CAPS_ROW == "off"
     mod._bundled_caps = lambda: {"_comment": "x", "chat_completions": ["a.bundled"]}
 
-    class NoRead:
-        def get_item(self, **kwargs):
-            raise AssertionError("the row is not read where the model refresher is not deployed")
+    reads = []
 
-    mod.ddb = NoRead()
+    class Counted:
+        def get_item(self, **kwargs):
+            reads.append(kwargs)
+            return {}
+
+    mod.ddb = Counted()
     assert mod._served_caps() == {"chat_completions": ["a.bundled"], "responses": [], "messages": []}
+    # The row is not read where the model refresher is not deployed.
+    assert reads == []
 
 
 def test_the_refresher_has_no_lambda_client_and_no_interceptor_setting():
