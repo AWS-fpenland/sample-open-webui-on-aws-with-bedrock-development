@@ -942,8 +942,9 @@ def refresher(monkeypatch):
     monkeypatch.setenv("INTERCEPTOR_FUNCTION_NAME", "interceptor")
     monkeypatch.setenv("GATEWAY_ID", GW)
     # The probe (and its HTTP client) is not what is under test here.
+    # Whatever the refresher imports from it is there, and is nothing.
     probe = types.ModuleType("probe_core")
-    probe.CAPS_COMMENT, probe.probe_matrix = "", None
+    probe.__getattr__ = lambda name: None
     monkeypatch.setitem(sys.modules, "probe_core", probe)
     spec = importlib.util.spec_from_file_location(
         "model_refresher", HERE.parent.parent / "gateway" / "refresher" / "index.py")
