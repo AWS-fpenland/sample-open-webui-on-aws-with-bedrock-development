@@ -1,18 +1,20 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
-"""Rollup tests: what a batch adds to the group counters, and that a batch
-that fails part-way reports the first record not applied, so a retry from
-that record adds nothing twice. Offline: DynamoDB is a double."""
+"""Rollup tests: what a batch adds to the group counters, that a batch whose
+write fails part-way reports the first record not applied, so a retry from
+that record adds nothing twice, and that a record that cannot be read does
+not hold the others back. Offline: DynamoDB is a double."""
 
 import importlib.util
-import os
 import pathlib
+
+import pytest
 
 HERE = pathlib.Path(__file__).resolve().parent
 
 
 class FakeDDB:
-    """Keeps the counters; fails the Nth update_item (1-based) once."""
+    """Keeps the counters; refuses every write to a group whose name it is given."""
 
     def __init__(self, fail_on_group=None):
         self.fail_on_group = fail_on_group
@@ -22,6 +24,9 @@ class FakeDDB:
     def update_item(self, TableName, Key, UpdateExpression, ExpressionAttributeValues):
         pk = Key["pk"]["S"]
         assert Key["sk"] == {"S": "COUNTER"}
+        assert UpdateExpression == (
+            "ADD used_usd :u, used_in :i, used_out :o, req_count :n SET updated_at = :now, w = :w")
+        assert set(ExpressionAttributeValues) == {":u", ":i", ":o", ":n", ":now", ":w"}
         if self.fail_on_group and self.fail_on_group in pk:
             raise RuntimeError("ProvisionedThroughputExceededException")
         v = ExpressionAttributeValues
@@ -34,8 +39,13 @@ class FakeDDB:
         self.writes.append(pk)
 
 
+@pytest.fixture
+def load(monkeypatch):
+    monkeypatch.setenv("TABLE", "t")
+    return _load
+
+
 def _load(ddb):
-    os.environ["TABLE"] = "t"
     spec = importlib.util.spec_from_file_location("rollup_index", HERE.parent / "rollup" / "index.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -60,9 +70,9 @@ A = "GROUP#team-a#2026-01"
 B = "GROUP#team-b#2026-01"
 
 
-def test_a_batch_adds_each_settled_ledger_row_once():
+def test_a_batch_adds_each_settled_ledger_row_once(load):
     ddb = FakeDDB()
-    mod = _load(ddb)
+    mod = load(ddb)
     out = mod.handler({"Records": [
         _rec(1), _rec(2, state="SETTLED_AT_ESTIMATE"),
         _rec(3, group="team-b", usd="1.25", tin="7", tout="3"),
@@ -80,15 +90,15 @@ def test_a_batch_adds_each_settled_ledger_row_once():
     assert ddb.writes == [A, B, "GROUP#unassigned#2026-02"]
 
 
-def test_an_empty_batch_reports_no_failure_and_writes_nothing():
+def test_an_empty_batch_reports_no_failure_and_writes_nothing(load):
     ddb = FakeDDB()
-    assert _load(ddb).handler({"Records": []}, None) == {"batchItemFailures": []}
+    assert load(ddb).handler({"Records": []}, None) == {"batchItemFailures": []}
     assert ddb.writes == []
 
 
-def test_a_write_that_fails_at_the_third_record_reports_it_and_the_retry_counts_the_first_two_once():
+def test_a_write_that_fails_at_the_third_record_reports_it_and_the_retry_counts_the_first_two_once(load):
     ddb = FakeDDB(fail_on_group="team-b")
-    mod = _load(ddb)
+    mod = load(ddb)
     batch = [_rec(1), _rec(2), _rec(3, group="team-b"), _rec(4), _rec(5, group="team-b")]
     out = mod.handler({"Records": batch}, None)
     assert out == {"batchItemFailures": [{"itemIdentifier": "3"}]}
@@ -103,18 +113,39 @@ def test_a_write_that_fails_at_the_third_record_reports_it_and_the_retry_counts_
     assert ddb.counters[B] == {"usd": 1.0, "in": 20, "out": 4, "n": 2, "w": "2026-01"}
 
 
-def test_a_third_record_that_cannot_be_read_is_reported_after_the_first_two_are_written():
+@pytest.mark.parametrize("bad", [
+    {"tin": "not-a-number"}, {"usd": "not-a-number"}, {"tout": ""},
+])
+def test_a_record_that_cannot_be_read_is_left_out_and_the_rest_are_counted_once(load, bad):
     ddb = FakeDDB()
-    mod = _load(ddb)
-    batch = [_rec(1), _rec(2), _rec(3, tin="not-a-number"), _rec(4)]
+    mod = load(ddb)
+    batch = [_rec(1), _rec(2), _rec(3, **bad), _rec(4), _rec(5, group="team-b")]
     out = mod.handler({"Records": batch}, None)
-    assert out == {"batchItemFailures": [{"itemIdentifier": "3"}]}
-    assert ddb.counters == {A: {"usd": 1.0, "in": 20, "out": 4, "n": 2, "w": "2026-01"}}
+    # not reported: a retry could not read it either, and would drop 4 and 5 with it
+    assert out == {"batchItemFailures": []}
+    assert ddb.counters == {A: {"usd": 1.5, "in": 30, "out": 6, "n": 3, "w": "2026-01"},
+                            B: {"usd": 0.5, "in": 10, "out": 2, "n": 1, "w": "2026-01"}}
+    assert ddb.writes == [A, B]
 
 
-def test_a_failed_write_reports_the_first_record_of_its_run_not_the_last():
+def test_a_record_with_no_image_is_passed_over(load):
+    ddb = FakeDDB()
+    mod = load(ddb)
+    out = mod.handler({"Records": [{"eventName": "INSERT", "dynamodb": {"SequenceNumber": "1"}}, _rec(2)]}, None)
+    assert out == {"batchItemFailures": []}
+    assert ddb.counters[A]["n"] == 1
+
+
+def test_the_same_group_in_two_months_is_two_counters(load):
+    ddb = FakeDDB()
+    mod = load(ddb)
+    mod.handler({"Records": [_rec(1, day="2026-01-31"), _rec(2, day="2026-02-01")]}, None)
+    assert ddb.counters[A]["n"] == 1 and ddb.counters["GROUP#team-a#2026-02"]["n"] == 1
+
+
+def test_a_failed_write_reports_the_first_record_of_its_run_not_the_last(load):
     ddb = FakeDDB(fail_on_group="team-a")
-    mod = _load(ddb)
+    mod = load(ddb)
     # records 2 and 3 are one write; it fails when record 4 (another group) closes it
     batch = [_rec(1, group="team-b"), _rec(2), _rec(3), _rec(4, group="team-b")]
     out = mod.handler({"Records": batch}, None)
@@ -122,17 +153,17 @@ def test_a_failed_write_reports_the_first_record_of_its_run_not_the_last():
     assert ddb.counters == {B: {"usd": 0.5, "in": 10, "out": 2, "n": 1, "w": "2026-01"}}
 
 
-def test_a_failed_last_write_reports_the_first_record_of_its_run():
+def test_a_failed_last_write_reports_the_first_record_of_its_run(load):
     ddb = FakeDDB(fail_on_group="team-b")
-    mod = _load(ddb)
+    mod = load(ddb)
     out = mod.handler({"Records": [_rec(1), _rec(2, group="team-b"), _rec(3, group="team-b")]}, None)
     assert out == {"batchItemFailures": [{"itemIdentifier": "2"}]}
     assert list(ddb.counters) == [A]
 
 
-def test_an_unreadable_record_whose_pending_write_fails_reports_the_pending_run():
+def test_an_unreadable_record_does_not_hide_a_failed_write_of_the_run_around_it(load):
     ddb = FakeDDB(fail_on_group="team-a")
-    mod = _load(ddb)
-    out = mod.handler({"Records": [_rec(1), _rec(2), _rec(3, tin="x")]}, None)
+    mod = load(ddb)
+    out = mod.handler({"Records": [_rec(1), _rec(2), _rec(3, tin="x"), _rec(4)]}, None)
     assert out == {"batchItemFailures": [{"itemIdentifier": "1"}]}
     assert ddb.counters == {}

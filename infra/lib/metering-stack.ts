@@ -245,7 +245,7 @@ export class MeteringStack extends cdk.Stack {
         maxBatchingWindow: cdk.Duration.seconds(10),
         retryAttempts: 3,
         bisectBatchOnError: true,
-        // The handler returns the first record it could not apply; Lambda
+        // The handler returns the first record whose write failed; Lambda
         // retries from that record, so the ones before it are not added again.
         reportBatchItemFailures: true,
         filters: [

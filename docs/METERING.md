@@ -369,7 +369,7 @@ until its manifest is cleaned up.
 | Capture canary | Synthetic EventBridge event reaches debit/counter settlement | Open WebUI filter health, real model usage, or estimate matching |
 | Disable seeded filter | Stops new Open WebUI usage events while chat continues | Capture canary failure—the canary bypasses the filter |
 | Nightly reconciliation | Compares D-2 ledger token totals with the Cost Explorer usage types the stack's own account was billed in the stack's Region, above a volume floor ([what it compares](#what-the-reconciliation-compares)) | Deployment/project-isolated invoice accuracy: two deployments in one account and Region share the comparison |
-| Group stream rollup | Provides a low-cost advisory aggregate; a batch that fails part-way is retried from its first failed record, so the rows before it are added once | Exactly-once team accounting under stream redelivery: a write applied but answered with an error, or an invocation that ends without an answer, is added again |
+| Group stream rollup | Provides a low-cost advisory aggregate; a batch whose counter write fails part-way is retried from its first failed record, so the rows before it are added once | Exactly-once team accounting under stream redelivery: a write applied but answered with an error, or an invocation that ends without an answer, is added again; a row the function cannot read is logged and left out of the counter |
 
 The CloudWatch dashboard includes degraded checks, but the stack does not create
 a dedicated `DegradedChecks` alarm, and none on `DenyDecisions`. To tell
@@ -399,13 +399,17 @@ after the deployment that adds it.
 
 `ReconciliationDriftPct` is, for day D-2, the difference between the tokens of
 the settled ledger rows and the tokens Cost Explorer reports, as a percentage
-of the billed tokens, for each model and for all of them (`Model` `ALL`). The
+of the billed tokens and without its sign, for each model and for all of them
+(`Model` `ALL`), where at least the volume floor was billed. The
 billed side is every page of one Cost Explorer query, limited to:
 
 - the account the reconciler runs in (the linked account). In an account that
   pays for others, the usage of the other accounts is left out;
-- the Region of the metering stack, which is the Region the gateway calls.
-  Usage of the same models in another Region is left out; and
+- the Region of the metering stack, which is the Region the gateway calls
+  as the stacks are wired (a gateway stack given another `mantleRegion` would
+  need the reconciler's `MANTLE_REGION` set to it). Cost Explorer reports a
+  Region for these usage types, so the query filters on it. Usage of the
+  same models in another Region is left out; and
 - the usage types of the gateway's endpoint (`…-mantle-input-tokens-…`,
   `…-mantle-output-tokens-…`).
 
@@ -573,7 +577,8 @@ stack does not delete the metering table (above).
 - Missing rates settle at $0 and do not block.
 - Group rollup can double-add when a counter write is applied but answered
   with an error, or when an invocation ends without an answer (a timeout); a
-  batch that fails part-way is retried from its first failed record.
+  batch whose write fails part-way is retried from its first failed record.
+  A ledger row it cannot read is logged and left out of the group counter.
 - Reconciliation is D-2 and covers the stack's account and Region, not the
   deployment: it is not an invoice subsystem.
 - Policy expiry is manual.

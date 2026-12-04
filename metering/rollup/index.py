@@ -12,17 +12,19 @@ Input: INSERT events for LEDGER# rows (stream filtered by the CDK event source).
 Effect: ADD usd/tokens to GROUP#<billing_group>#<window> counters.
 Idempotency: stream delivery is at-least-once. Records are applied in stream
 order, one write per run of consecutive records of the same group and month,
-so what has been applied is always a prefix of the batch. When a record cannot
-be read or a write fails, the handler returns that record as the first failed
-one (the event source mapping reports batch item failures) and Lambda retries
-from it: the records before it are not delivered again. What remains: a write
-that was applied but answered with an error, and an invocation that ends
-without returning (a timeout), are delivered again and added twice. Group
-ceilings are soft and advisory; exact chargeback always comes from the ledger,
-never these counters.
+so what has been applied is always a prefix of the batch. When a write fails,
+the handler returns the first record of that write as the first failed one
+(the event source mapping reports batch item failures) and Lambda retries from
+it: the records before it are not delivered again. A record that cannot be
+read is logged and left out, not reported: it would fail every retry and take
+the records after it with it. What remains, and is added twice: a write that
+was applied but answered with an error; an invocation that ends without
+returning (a timeout); and a ledger row inserted twice with one idempotency
+key, when a failed write lies between the two (they are one row only within
+one invocation). Group ceilings are soft and advisory; exact chargeback always
+comes from the ledger, never these counters.
 """
 
-import datetime
 import logging
 import os
 import time
@@ -61,7 +63,7 @@ def _failed(rec: dict) -> dict:
 def handler(event, context):
     seen: set[str] = set()
     run: dict | None = None  # consecutive records of one (group, window), not yet written
-    rows = writes = 0
+    rows = writes = unread = 0
     for rec in event.get("Records", []):
         try:
             if rec.get("eventName") != "INSERT":
@@ -81,15 +83,14 @@ def handler(event, context):
             usd = float(img.get("usd", {}).get("N", "0"))
             tin = int(img.get("tokens_in", {}).get("N", "0"))
             tout = int(img.get("tokens_out", {}).get("N", "0"))
-        except Exception:  # noqa: BLE001 - a record that cannot be read is the first failure
-            log.exception("ledger record could not be read")
-            if run:
-                try:
-                    _flush(run)
-                except Exception:  # noqa: BLE001
-                    log.exception("group counter write failed")
-                    return _failed(run["first"])
-            return _failed(rec)
+        except Exception:  # noqa: BLE001
+            # A record that cannot be read never will be: reporting it would
+            # retry it until the attempts run out and drop the records after
+            # it with it. It is left out and named; the ledger still has it.
+            log.exception("ledger record left out of the group counters: %s",
+                          (rec.get("dynamodb") or {}).get("SequenceNumber") if isinstance(rec, dict) else None)
+            unread += 1
+            continue
         if run and run["key"] != key:
             try:
                 _flush(run)
@@ -113,6 +114,6 @@ def handler(event, context):
             log.exception("group counter write failed")
             return _failed(run["first"])
         writes += 1
-    if writes:
-        log.info(f"rolled up {rows} ledger rows in {writes} group counter writes")
+    if writes or unread:
+        log.info(f"rolled up {rows} ledger rows in {writes} group counter writes; {unread} left out")
     return {"batchItemFailures": []}
