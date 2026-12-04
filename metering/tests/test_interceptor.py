@@ -99,9 +99,17 @@ class FakeDdb:
 
 
 # ── module load with env + stubs ────────────────────────────────────────────
-def load_interceptor(fake_ddb, enforce="ENFORCE"):
+TEST_BUNDLED_CAPS = {"_comment": "test", "region": "us-east-1",
+                     "chat_completions": ["qwen.qwen3-32b"], "responses": [],
+                     "messages": ["anthropic.claude-haiku-4-5"]}
+
+
+def load_interceptor(fake_ddb, enforce="ENFORCE", **env_over):
     env = {
-        "MODEL_CAPS": json.dumps({"chat_completions": ["qwen.qwen3-32b"], "messages": ["anthropic.claude-haiku-4-5"]}),
+        # A variable an earlier model refresher could have left on the function:
+        # the interceptor does not read it (test_served_caps.py).
+        "MODEL_CAPS": json.dumps({"chat_completions": ["left.over-model"]}),
+        "MODEL_CAPS_ROW": "off",
         "TABLE": "metering",
         "JWKS_URL": "https://example.invalid/jwks.json",
         "ENFORCE_MODE": enforce,
@@ -111,6 +119,7 @@ def load_interceptor(fake_ddb, enforce="ENFORCE"):
         "HARD_DEFAULT_USD": "5",
         "PROJECT_MAP": json.dumps({"engineering": "proj_eng", "*": "proj_default"}),
     }
+    env.update(env_over)
     os.environ.pop("PRICE_MAP", None)  # removed: estimates read the DynamoDB catalog
     os.environ.update(env)
     spec = importlib.util.spec_from_file_location(
@@ -120,6 +129,8 @@ def load_interceptor(fake_ddb, enforce="ENFORCE"):
         bc.side_effect = lambda svc, **kw: fake_ddb if svc == "dynamodb" else mock.MagicMock()
         sys.modules["metering_interceptor"] = mod
         spec.loader.exec_module(mod)
+    # The packaged capability file, as these tests have it.
+    mod.BUNDLED_CAPS = dict(TEST_BUNDLED_CAPS)
     mod._jwks["keys"] = {k["kid"]: k for k in JWKS["keys"]}
     mod._jwks["fetched"] = time.time()
     mod._fetch_jwks = lambda: None  # no network in tests

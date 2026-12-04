@@ -108,7 +108,7 @@ event. It runs in the background and does not replace or patch upstream code.
 | [`gateway/metering-interceptor/index.py`](../gateway/metering-interceptor/index.py) | Model listing plus optional quota admission, reservation, request mutation, and attribution headers |
 | [`gateway/provisioner/index.py`](../gateway/provisioner/index.py) | Inference-target create/update/delete lifecycle |
 | [`config/model-capabilities.json`](../config/model-capabilities.json) | Checked-in, dated lane snapshot for a specific probe context |
-| [`gateway/refresher/`](../gateway/refresher/) | Optional scheduled catalog probe, collapse guard, interceptor update, target refresh, and SNS diff |
+| [`gateway/refresher/`](../gateway/refresher/) | Optional scheduled catalog probe, collapse guard, write of the served list, target refresh, and SNS diff |
 | [`pipe/seed.py`](../pipe/seed.py) | Idempotent installation of runtime connections and pipe |
 | [`pipe/gateway_anthropic_pipe.py`](../pipe/gateway_anthropic_pipe.py) | Claude discovery, OAuth lookup, Messages translation, invocation, streaming, tools, images, and usage normalization |
 
@@ -165,8 +165,11 @@ git diff -- config/model-capabilities.json
 
 The probe tries the supported candidate API paths for every available Mantle
 catalog model. A successful response—or a timeout after request acceptance—is
-treated as lane support; an observed account gate excludes the model. That
-heuristic is useful evidence, not a service-level guarantee.
+treated as lane support; an observed account gate excludes the model. With
+`--metering`, the served list is the snapshot in the interceptor's package
+until a run of the refresher has written its row, and the refresher compares
+against that same snapshot. That heuristic is useful evidence, not a
+service-level guarantee.
 
 ### Scheduled refresh
 
@@ -181,18 +184,42 @@ Then run `./deploy.sh` with the deployment's usual flags. The opt-in refresher:
 
 1. probes the live Mantle catalog;
 2. refuses a suspicious collapse of a previously populated lane;
-3. updates the interceptor's served capability configuration;
+3. writes the served capability list;
 4. updates the target so connector routing can refresh; and
 5. publishes a lane diff to the `ModelRefreshTopicArn` SNS topic.
 
-It is off by default. A later CDK deployment starts from the checked-in snapshot,
-so commit intentional probe results even when live refresh is enabled.
+With `--metering` the target is refreshed first, on every run: also when the
+guard refuses, when the list is held and when the list could not be read.
+Without it the order is as numbered, and a run the guard refuses refreshes no
+target.
+
+Where step 3 writes depends on the metering module:
+
+| | Without `--metering` | With `--metering` |
+|---|---|---|
+| The served list | The `MODEL_CAPS` variable of the models filter | One row of the metering table, read by the interceptor; the snapshot in the interceptor's package while there is no valid row |
+| What the refresher changes | That function's configuration | That row. It has no Lambda permission: it cannot change the interceptor's code, configuration, versions or `live` alias |
+| What a deployment does to the list | Sets it back to the checked-in snapshot | Nothing: the row stays, and the snapshot is what is served without it |
+
+With `--metering` the interceptor's code and configuration therefore change
+only by a deployment, behind its CodeDeploy canary. A change of the list is not
+a deployment and has no canary: it is checked for shape before it is written,
+the collapse guard compares it with what is served, and an operator can put the
+earlier list back and hold it there. [`METERING.md`](METERING.md#the-model-list-with-the-scheduled-refresher)
+has the row, those commands and what to do after an upgrade.
+
+It is off by default. Without `--metering`, a later CDK deployment starts from
+the checked-in snapshot, so commit intentional probe results even when live
+refresh is enabled; with `--metering` the snapshot is still what is served
+whenever the row is absent, held without a list or not valid.
 
 ## Optional metering interceptor
 
 `./deploy.sh --metering` replaces the base models-only handler with the metering
 interceptor behind a versioned `live` alias and CodeDeploy canary. Model-list
-behavior remains, while inference paths add per-user admission checks,
+behavior remains (the list comes from the interceptor's package or, with the
+scheduled refresher, from its row of the metering table; never from the
+function's environment), while inference paths add per-user admission checks,
 reservations, output clamps, and project/workspace headers. The rest of that
 contract—including availability-first exceptions—is owned by
 [`METERING.md`](METERING.md).
@@ -222,7 +249,9 @@ contract—including availability-first exceptions—is owned by
 1. Confirm the seeder completed in `/ecs/open-webui` logs.
 2. Confirm `gw`/`gwr` connection rows exist in Open WebUI.
 3. Check that the expected IDs are in `config/model-capabilities.json` for the
-   target region/account.
+   target region/account, or, with `--metering` and the scheduled refresher,
+   in its row of the metering table
+   ([how to read it](METERING.md#read-put-back-hold-release)).
 4. Inspect interceptor logs for the model-list path and flavor header.
 
 ### Claude lane is empty or shows a discovery error
