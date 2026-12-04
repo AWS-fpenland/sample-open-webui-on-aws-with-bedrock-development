@@ -58,7 +58,7 @@ describe('the data layer, as deployed by default', () => {
     const group = redis(data);
     expect(group.NumCacheClusters).toBe(1);
     expect(group.AutomaticFailoverEnabled).toBe(false);
-    expect(group.MultiAZEnabled).toBeUndefined();
+    expect(group.MultiAZEnabled).toBe(false);
   });
 
   test('what the data stores already had is still there', () => {
@@ -98,14 +98,17 @@ describe('the data layer\'s settings', () => {
   }, TIMEOUT);
 
   test('the config file sets them, as numbers or as text; redisFailover=off is one node', () => {
+    // The number 0 here is the case a read with || would take for "not given"
+    // (the context test above passes the text "0", which || would let through).
     const s = withConfigFile(
-      { auroraBackupRetentionDays: 21, redisSnapshotRetentionDays: 0, redisFailover: 'off' }, []);
+      { auroraBackupRetentionDays: '21', redisSnapshotRetentionDays: 0, redisFailover: 'off' }, []);
     expect(s.status).toBe(0);
     const data = s.templates['OpenWebUI-Data'];
     expect(cluster(data).BackupRetentionPeriod).toBe(21);
     expect(redis(data).SnapshotRetentionLimit).toBe(0);
     expect(redis(data).NumCacheClusters).toBe(1);
     expect(redis(data).AutomaticFailoverEnabled).toBe(false);
+    expect(redis(data).MultiAZEnabled).toBe(false);
   }, TIMEOUT);
 
   test('context wins over the config file', () => {
@@ -123,6 +126,23 @@ describe('the data layer\'s settings', () => {
     expect(cluster(data).BackupRetentionPeriod).toBe(7);
     expect(redis(data).NumCacheClusters).toBe(1);
     expect(redis(data).SnapshotRetentionLimit).toBe(3);
+  }, TIMEOUT);
+
+  test('a named environment: its own context key, then the plain context key, then its key in the file', () => {
+    const s = withConfigFile(
+      { devAuroraBackupRetentionDays: 30, devRedisSnapshotRetentionDays: 4, devRedisFailover: 'off' },
+      ['-c', 'environment=dev',
+        // Its own key in context wins over the plain one beside it.
+        '-c', 'devRedisFailover=on', '-c', 'redisFailover=off',
+        // The plain key in context is this run's deployment, and wins over the file.
+        '-c', 'auroraBackupRetentionDays=9',
+        // An empty value is not a value: the file's applies.
+        '-c', 'redisSnapshotRetentionDays=']);
+    expect(s.status).toBe(0);
+    const data = s.templates['OpenWebUI-Dev-Data'];
+    expect(redis(data).NumCacheClusters).toBe(2);
+    expect(cluster(data).BackupRetentionPeriod).toBe(9);
+    expect(redis(data).SnapshotRetentionLimit).toBe(4);
   }, TIMEOUT);
 
   test('a value the setting does not take stops the synthesis and names the setting', () => {

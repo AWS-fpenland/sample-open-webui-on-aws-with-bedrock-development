@@ -24,7 +24,8 @@ export const DATA_SETTING_DEFAULTS: DataSettings = {
 const AURORA_BACKUP_DAYS = { min: 1, max: 35 };
 const REDIS_SNAPSHOT_DAYS = { min: 0, max: 35 };
 
-function absent(value: unknown): boolean {
+/** Not given: the next source, or the default, applies. */
+export function absent(value: unknown): boolean {
   return value === undefined || value === null || value === '';
 }
 

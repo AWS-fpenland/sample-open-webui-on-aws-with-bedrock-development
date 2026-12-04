@@ -207,9 +207,9 @@ Region `Global`); sampled requests are in the AWS WAF console.
 ### Data layer: backups and failover
 
 Three settings of the Data stack. None has a `deploy.sh` flag: give each as
-CDK context (`-c auroraBackupRetentionDays=14`) or as a key of
-`infra/deploy.config.json`, which `deploy.sh` and a bare `cdk deploy` both
-read. In the file, a deployment made with `--environment` reads its own key
+a key of `infra/deploy.config.json`, which `deploy.sh` and a bare
+`cdk deploy` both read, or, with bare CDK, as context
+(`-c auroraBackupRetentionDays=14`). In the file, a deployment made with `--environment` reads its own key
 (`devAuroraBackupRetentionDays`, `prodRedisFailover`, …), not the plain one.
 A value a setting does not take stops the synthesis.
 
@@ -234,19 +234,21 @@ Know these before you change them:
   CPU of a `cache.t3.micro` while it runs (see
   [Snapshot and restore](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/backups.html)).
   ElastiCache chooses the daily window. If the cache slows down during it,
-  set `redisSnapshotRetentionDays` to `0`, or turn `redisFailover` on.
+  set `redisSnapshotRetentionDays` to `0`.
 - **What a Redis snapshot is for.** Redis holds state the application's
   tasks share (WebSocket sessions among it), not chats or files. A snapshot is restored
   into a new cache, never into the running one; the stack does not do that
   for you.
 - **In place.** All three change an existing deployment without replacing
-  the cluster or the replication group. CloudFormation documents the three
-  Redis properties as updated without interruption. For the cluster's
+  the cluster or the replication group. CloudFormation documents the Redis
+  properties they set as updated without interruption. For the cluster's
   retention period its reference says "some interruptions" and the Aurora
   guide says an outage doesn't occur during this change
   ([Modifying an Aurora DB cluster](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Modifying.html)).
   A redeploy of a deployment made before these settings existed moves
-  Aurora from 1 day to 7 and turns the daily Redis snapshot on.
+  Aurora from 1 day to 7 and turns the daily Redis snapshot on. Going from
+  `redisFailover=on` back to `off` removes the second node; that update has
+  not been tried on a running group.
 
 ### 4. Review registration and groups
 
@@ -582,8 +584,8 @@ What the sample does not do in the data layer, and you decide:
 - **No customer managed key.** Aurora, Redis, the upload bucket and the
   secrets are encrypted with keys AWS manages for the service: you do not
   control their key policy and cannot disable them.
-- **No Redis AUTH token.** The replication group accepts any TLS connection
-  that its security group lets in; today that is the application's tasks.
+- **No Redis AUTH token.** Redis does not authenticate its clients; its
+  security group admits only the application's tasks.
 - **No access log on the upload bucket.** There is no record of who read or
   wrote which uploaded object, unless you turn on S3 server access logging or
   CloudTrail data events.

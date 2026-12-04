@@ -11,7 +11,7 @@ import { AuthStack } from '../lib/auth-stack';
 import { GatewayStack } from '../lib/gateway-stack';
 import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
-import { checkedDataSettings } from '../lib/data-settings';
+import { absent, checkedDataSettings } from '../lib/data-settings';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
 const app = new cdk.App();
@@ -150,7 +150,7 @@ function getDataSetting(key: string): unknown {
     app.node.tryGetContext(key),
     fileConfig[scopedKey ?? key],
   ];
-  return candidates.find((value) => value !== undefined && value !== null && value !== '');
+  return candidates.find((value) => !absent(value));
 }
 const dataSettings = checkedDataSettings({
   auroraBackupRetentionDays: getDataSetting('auroraBackupRetentionDays'),

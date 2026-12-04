@@ -139,7 +139,8 @@ export class DataStack extends cdk.Stack {
       transitEncryptionEnabled: true,
       atRestEncryptionEnabled: true,
       automaticFailoverEnabled: redisFailover,
-      ...(redisFailover ? { multiAzEnabled: true } : {}),
+      // Written out when off too: going back to one node says so.
+      multiAzEnabled: redisFailover,
       // A daily snapshot, kept this many days; 0 takes none. Written out
       // even when 0, so that an update turns snapshots off.
       snapshotRetentionLimit: redisSnapshotRetentionDays,
