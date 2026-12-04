@@ -71,7 +71,11 @@ class _Table:
 
     update_item applies the SET and REMOVE clauses of the expression it is
     given, with if_not_exists and attribute name placeholders, as DynamoDB
-    does; anything else in an expression fails the test."""
+    does; anything else in an expression fails the test. So does a reserved
+    word written as an attribute name without a placeholder, which DynamoDB
+    refuses (only the words this table's attributes could meet are listed)."""
+
+    RESERVED = {"state", "status", "name", "value", "user", "data", "counter", "timestamp", "ttl", "comment"}
 
     def __init__(self):
         self.items = {}
@@ -93,6 +97,7 @@ class _Table:
         used_values = set()
         for assignment in re.split(r",\s*(?![^(]*\))", clauses["set"]):
             target, value = (part.strip() for part in assignment.split("=", 1))
+            assert target.lower() not in self.RESERVED, assignment
             target = names.get(target, target)
             assert re.fullmatch(r"\w+", target), assignment
             kept = re.fullmatch(r"if_not_exists\((\w+),\s*(:\w+)\)", value)
@@ -197,7 +202,7 @@ def _operator_edits_policy(table, hard_usd, until=None):
         "updated_by": {"S": "operator-sub"},
         "updated_at": {"N": str(now)},
         "state": {"S": "POLICY"},
-        "created_at": {"N": str(now)},
+        "created_at": {"N": str(now - 7)},  # not the second the canary's next run reads
     }
     if until:
         item["override_until"] = {"N": str(until)}
