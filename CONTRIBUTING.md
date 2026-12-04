@@ -43,6 +43,8 @@ for any authenticated UI capture.
 
 ### Metering Python
 
+The tests need `pytest`, `boto3`, `cryptography`, and `requests`:
+
 ```bash
 python3 -m pytest metering/tests -q
 ```
