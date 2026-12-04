@@ -64,7 +64,8 @@ export interface MeteringStackProps extends cdk.StackProps {
  *   RPM#<sub>#<minute> / RPM       per-minute rate buckets (TTL)
  *   EST#<key> / EST                open admission estimates (sweeper-resolved)
  *   LEDGER#<yyyy-mm-dd> / ts#key   append-only usage ledger (TTL ~15 months)
- *   IDEM#<key>[#in#out] / IDEM     one per settled usage event (same TTL as its ledger row)
+ *   IDEM#<key>[#in#out] / IDEM     one per settled usage event that is not a message sum (its ledger row's TTL)
+ *   DEBITED#<digest> / DEBITED     tokens charged so far for one message's summed usage (its last ledger row's TTL)
  *   AUDIT#<yyyy-mm-dd> / ts#actor  admin-action audit records
  */
 export class MeteringStack extends cdk.Stack {
@@ -478,6 +479,12 @@ export class MeteringStack extends cdk.Stack {
         ],
       }));
     }
+    // The admin API starts a refresh asynchronously (POST /pricing/refresh
+    // answers 202), and the schedule below invokes the same way. Lambda would
+    // run a failed asynchronous invocation twice more; a refresh is one run
+    // per request, and a failed one is seen (PricingRefreshFailure, the alarm
+    // below) and asked for again, or made by the next day's schedule.
+    pricingRefresherFn.configureAsyncInvoke({ retryAttempts: 0 });
     // Daily refresh (published rates change infrequently; overrides are instant).
     new events.Rule(this, 'PricingRefreshSchedule', {
       schedule: events.Schedule.rate(cdk.Duration.hours(24)),
@@ -589,7 +596,7 @@ export class MeteringStack extends cdk.Stack {
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
     this.table.grantReadWriteData(adminFn);
-    // Admin can trigger an on-demand pricing refresh from the console.
+    // Admin can start an on-demand pricing refresh from the console.
     pricingRefresherFn.grantInvoke(adminFn);
     // Console read surfaces beyond the table — all read-only, resource-scoped
     // where the service supports it (GetMetricData has no resource ARNs).
