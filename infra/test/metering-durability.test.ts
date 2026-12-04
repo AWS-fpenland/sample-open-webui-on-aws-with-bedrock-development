@@ -205,7 +205,13 @@ describe('what the metering stack must not lose', () => {
     );
     expect(reconciler).toHaveLength(1);
     expect(packagedFiles[reconciler[0][0]]).toEqual(
-      expect.arrayContaining(['index.py', 'pricing/__init__.py', 'pricing/identity.py']),
+      expect.arrayContaining([
+        'index.py',
+        'pricing/__init__.py',
+        'pricing/identity.py',
+        'pricing/offers.py',
+        'pricing/resolver.py',
+      ]),
     );
   });
 

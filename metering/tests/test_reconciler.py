@@ -275,8 +275,11 @@ def test_an_unknown_ending_of_the_endpoint_is_reported_as_not_recognised(load):
     mod.ce = FakeCE([_page([
         _group("EUC1-vendor.model-a-mantle-input-tokens-standard", 1),
         _group("EUC1-vendor.model-a-mantle-reasoning-tokens-standard", 9),
-        # an upper-case or numbered tier is not a tier this pattern knows
-        _group("EUC1-vendor.model-a-mantle-input-tokens-Tier2", 4),
+        # a tier is lower-case words: no upper case, no digit
+        _group("EUC1-vendor.model-a-mantle-input-tokens-Global", 4),
+        _group("EUC1-vendor.model-a-mantle-output-tokens-1h-standard", 6),
+        # input or output comes directly after the endpoint's mark
+        _group("EUC1-vendor.model-a-mantle-priority-input-tokens-standard", 8),
         # a cache type in a form not seen is not taken for a known one
         _group("EUC1-vendor.model-a-mantle-cache-read-input-token-count", 5),
         # not the endpoint's: not compared and not reported
@@ -287,9 +290,29 @@ def test_an_unknown_ending_of_the_endpoint_is_reported_as_not_recognised(load):
     assert bill["models"] == {"vendor.model-a": {"input": 1_000, "output": 0}}
     assert bill["left_out"] == {"cache": {}, "not_recognised": {
         "EUC1-vendor.model-a-mantle-cache-read-input-token-count": 5.0,
-        "EUC1-vendor.model-a-mantle-input-tokens-Tier2": 4.0,
+        "EUC1-vendor.model-a-mantle-input-tokens-Global": 4.0,
+        "EUC1-vendor.model-a-mantle-output-tokens-1h-standard": 6.0,
+        "EUC1-vendor.model-a-mantle-priority-input-tokens-standard": 8.0,
         "EUC1-vendor.model-a-mantle-reasoning-tokens-standard": 9.0,
     }}
+
+
+def test_quantities_are_whole_tokens_and_left_out_ones_rounded_and_in_order(load):
+    mod = load()
+    mod.ce = FakeCE([
+        _page([_group("EUC1-vendor.model-a-mantle-input-tokens-standard", "1.001"),
+               _group("EUC1-vendor.model-b-mantle-cache-read-tokens-standard", "0.1"),
+               _group("EUC1-vendor.model-a-mantle-cache-read-tokens-standard", "0.1")], token="p2"),
+        _page([_group("EUC1-vendor.model-a-mantle-cache-read-tokens-standard", "0.2")]),
+    ])
+    bill = mod._billed_sums("2026-01-10", ACCOUNT)
+    # 1.001 thousand is 1,001 tokens, not the 1,000 a float's floor gives
+    assert bill["models"] == {"vendor.model-a": {"input": 1_001, "output": 0}}
+    # 0.1 + 0.2 as floats is 0.30000000000000004
+    assert list(bill["left_out"]["cache"].items()) == [
+        ("EUC1-vendor.model-a-mantle-cache-read-tokens-standard", 0.3),
+        ("EUC1-vendor.model-b-mantle-cache-read-tokens-standard", 0.1),
+    ]
 
 
 def test_handler_reports_and_logs_what_was_left_out_and_publishes_nothing_for_it(load, caplog):
@@ -322,11 +345,15 @@ def test_a_ledger_id_with_a_version_suffix_meets_the_bills_model_name(load):
         _ledger("vendor.model-b-v2", 500, 0),
         # no alias of it is billed: keeps its name, no billed side
         _ledger("vendor.model-c-20250101-v1:0", 50, 0),
+        # two ids of one billed name, and the name itself not in the ledger
+        _ledger("vendor.model-d-20250101-v1:0", 40, 0),
+        _ledger("vendor.model-d-20250601-v2:0", 60, 0),
     ]}])
     mod.ce = FakeCE([_page([
         _group("EUC1-vendor.model-a-mantle-input-tokens-global-standard", 1),
         _group("EUC1-vendor.model-b-mantle-input-tokens-standard", 9),
         _group("EUC1-vendor.model-b-v2-mantle-input-tokens-standard", 0.5),
+        _group("EUC1-vendor.model-d-mantle-input-tokens-standard", 0.1),
     ])])
     mod.cw = FakeCW()
     report = mod.handler({}, CONTEXT)
@@ -336,9 +363,11 @@ def test_a_ledger_id_with_a_version_suffix_meets_the_bills_model_name(load):
         "vendor.model-b": {"metered": 0, "billed": 9000, "drift_pct": 100.0},
         "vendor.model-b-v2": {"metered": 500, "billed": 500, "drift_pct": 0.0},
         "vendor.model-c-20250101-v1:0": {"metered": 50, "billed": 0, "drift_pct": None},
+        "vendor.model-d": {"metered": 100, "billed": 100, "drift_pct": 0.0,
+                           "ledger_models": ["vendor.model-d-20250101-v1:0", "vendor.model-d-20250601-v2:0"]},
     }
     assert ("ReconciliationDriftPct", "vendor.model-a", 10.0) in mod.cw.metrics
-    assert report["total"] == {"metered": 1450, "billed": 10_500, "drift_pct": 86.19}
+    assert report["total"] == {"metered": 1550, "billed": 10_600, "drift_pct": 85.38}
 
 
 def test_a_version_number_in_the_name_is_not_peeled_to_meet_another_model(load):

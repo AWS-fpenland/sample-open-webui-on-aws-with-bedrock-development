@@ -22,16 +22,22 @@ Left out, and named in the report with their quantities (`left_out`), never
 dropped without a trace:
 
   cache           `…-mantle-cache-read-tokens-…` and `…-mantle-cache-write-tokens-…`.
-                  The ledger does not hold cache reads and writes as counts of
-                  their own, so there is nothing to compare them with; a
-                  deployment whose requests use a prompt cache shows drift
-                  from it (docs/METERING.md, "What the reconciliation compares").
+                  A ledger row holds one cached count (`tokens_cached`), not
+                  reads and writes apart, so there is nothing to compare each
+                  with; a deployment whose requests use a prompt cache shows
+                  drift from it (docs/METERING.md, "What the reconciliation
+                  compares").
   not_recognised  any other usage type that holds `-mantle-`.
 
 The ledger's model is the id the request named, without its routing scope; the
 bill's is the model without a version suffix. A ledger id that is not billed
 under its own name is compared under the first of its aliases
-(pricing.identity.id_aliases: `:N`, `-vN`, `-YYYYMMDD` peeled) that is.
+(pricing.identity.id_aliases: the version suffixes peeled one at a time) that
+is.
+
+Drift recorded while the tier was one word (`-standard` only) left global
+cross-Region usage out. Not measured: the usage type of a geographic profile
+(`us.`, `eu.`, …); a form this pattern does not take shows as not_recognised.
 
 Publishes Metering/ReconciliationDriftPct per model and an aggregate; the
 alarm thresholds live in the stack (page >5%, floor 100K tokens/day — below
@@ -138,7 +144,7 @@ def _billed_sums(day: str, account: str) -> dict:
                 m = USAGE_RE.match(usage_type)
                 if m:
                     agg = billed.setdefault(m["model"], {"input": 0, "output": 0})
-                    agg[m["direction"]] += int(amount * 1000)
+                    agg[m["direction"]] += round(amount * 1000)
                 elif ENDPOINT_MARK in usage_type:
                     # The endpoint's, and not compared: reported, as Cost
                     # Explorer counts it (thousands of tokens for a token type).

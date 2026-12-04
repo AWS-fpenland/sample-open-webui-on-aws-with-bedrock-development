@@ -820,7 +820,7 @@ gives (thousands of tokens for a token type):
 
 | `left_out` key | Usage types | Why not compared |
 |---|---|---|
-| `cache` | `…-mantle-cache-read-tokens-<tier>`, `…-mantle-cache-write-tokens-<tier>` (a write may name its lifetime, as in `-1h-global-standard`) | The ledger does not hold cache reads and writes as counts of their own, so there is nothing to compare them with |
+| `cache` | `…-mantle-cache-read-tokens-<tier>`, `…-mantle-cache-write-tokens-<tier>` (a write may name its lifetime, as in `-1h-global-standard`) | A ledger row holds one cached count (`tokens_cached`), not reads and writes apart, and the reconciler does not read it: there is nothing to compare each with |
 | `not_recognised` | Any other usage type that holds `-mantle-` | Its form is not one the reconciler knows; read the entry before trusting the drift of that model |
 
 Neither key has a metric or an alarm. To read the report, open the
@@ -837,8 +837,12 @@ The two sides are joined on the model's name. The ledger holds the id the
 request named, without its routing scope (`global.`, `us.`, …); the bill's
 usage type holds the model without a version suffix. A ledger id that is not
 billed under its own name is compared under the first of its shorter forms
-that is (`:N`, `-vN` and `-YYYYMMDD` removed, in that order), and the report
-lists the ledger ids under that model as `ledger_models`. An id with no billed
+that is. The shorter forms are those the pricing catalog uses
+(`id_aliases` in `metering/pricing/identity.py`): a trailing `:N` or `:N:tag`,
+then `-vN`, then `-YYYYMMDD`, then a release counter after a size (`…120b-1`),
+one removed at a time. A number that is part of the model's name (`…-4-7`) is
+never removed. Two ledger ids that shorten to one billed name are added under
+it. The report lists the ledger ids under that model as `ledger_models`. An id with no billed
 form keeps its name and has no billed side: its drift is not published, and in
 `ALL` its ledger tokens count as metered with nothing billed against them.
 
