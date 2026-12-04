@@ -320,7 +320,7 @@ def test_redelivery_with_another_ts_is_one_debit(table):
     assert table.metrics.count("DuplicateSettles") == 1
 
 
-def test_idempotency_row_is_keyed_by_the_key_alone_and_is_in_no_index(table):
+def test_idempotency_row_of_a_response_id_is_the_key_alone_and_is_in_no_index(table):
     debit.handler(_usage(), None)
     row = table.rows[("IDEM#resp#resp-1", "IDEM")]
     (ledger_key,) = table.ledger()
@@ -328,6 +328,53 @@ def test_idempotency_row_is_keyed_by_the_key_alone_and_is_in_no_index(table):
     assert row["ttl"] == table.rows[ledger_key]["ttl"]
     # no index key attribute (estimates: state; by-window: w; by-sub: sub)
     assert set(row) == {"pk", "sk", "ledger_pk", "ledger_sk", "ttl"}
+
+
+@pytest.mark.parametrize("ids, idem_pk", [
+    ({"chat_id": "c1", "message_id": "m1"}, "IDEM#msg#c1#m1#1000#100"),
+    ({"estimate_key": "h1"}, "IDEM#est#h1#1000#100"),
+    ({}, f"IDEM#ts#alice#{TS}#1000#100"),
+])
+def test_idempotency_row_of_any_other_key_holds_the_token_counts(table, ids, idem_pk):
+    debit.handler(_usage(response_id="", **ids), None)
+    assert [k for k in table.rows if k[0].startswith("IDEM#")] == [(idem_pk, "IDEM")]
+    # the ledger row keeps the key it had
+    assert table.rows[table.ledger()[0]]["idem"]["S"] == idem_pk.removeprefix("IDEM#").removesuffix("#1000#100")
+
+
+def test_redelivery_of_a_message_keyed_event_with_another_ts_is_one_debit(table):
+    msg = {"chat_id": "c1", "message_id": "m1", "response_id": ""}
+    debit.handler(_usage(**msg), None)
+    before = copy.deepcopy(table.rows)
+
+    debit.handler(_usage(ts=TS + 90000, **msg), None)
+
+    assert table.rows == before and table.metrics.count("DuplicateSettles") == 1
+    assert "DuplicateSettleMismatch" not in table.metrics
+
+
+def test_continued_reply_on_the_same_message_is_a_debit_of_its_own(table):
+    """Same chat and message id, no response id, other counts: a second model
+    call. It is charged, and it consumes its own estimate."""
+    msg = {"chat_id": "c1", "message_id": "m1", "response_id": ""}
+    table.open_estimate("first", "alice", created_at=TS - 10, usd="0.02")
+    table.rows[COUNTER] = {"pk": {"S": COUNTER[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0.05"}}
+    debit.handler(_usage(**msg), None)
+    table.open_estimate("continuation", "alice", created_at=TS + 50, usd="0.03")
+
+    debit.handler(_usage(ts=TS + 60, input_tokens=1100, output_tokens=900, **msg), None)
+
+    assert len(table.ledger()) == 2
+    c = table.counter()
+    assert c["req_count"] == 2 and c["est_usd"] == pytest.approx(0.0)
+    assert c["used_usd"] == pytest.approx(USD + 1100 * 2.2e-06 + 900 * 1.1e-05)
+    assert table.rows[("EST#continuation", "EST")]["state"] == {"S": "SETTLED"}
+    assert "DuplicateSettles" not in table.metrics
+
+    before = copy.deepcopy(table.rows)  # and each of the two, delivered again, is still one debit
+    debit.handler(_usage(ts=TS + 300, **msg), None)
+    debit.handler(_usage(ts=TS + 301, input_tokens=1100, output_tokens=900, **msg), None)
+    assert table.rows == before and table.metrics.count("DuplicateSettles") == 2
 
 
 def test_ledger_row_written_before_the_idempotency_row_still_refuses_its_redelivery(table):
@@ -418,11 +465,11 @@ def test_transaction_cancelled_by_a_concurrent_write_raises_and_the_retry_settle
     assert table.rows[("EST#mine", "EST")]["state"] == {"S": "SETTLED"}
 
 
-def test_same_key_with_other_token_counts_keeps_the_first_debit_and_is_counted(table):
-    debit.handler(_usage(chat_id="c1", message_id="m1", response_id=""), None)
+def test_same_response_id_with_other_token_counts_keeps_the_first_debit_and_is_counted(table):
+    debit.handler(_usage(), None)
     before = copy.deepcopy(table.rows)
 
-    debit.handler(_usage(chat_id="c1", message_id="m1", response_id="", ts=TS + 60, output_tokens=900), None)
+    debit.handler(_usage(ts=TS + 60, output_tokens=900), None)
 
     assert table.rows == before
     assert table.metrics.count("DuplicateSettles") == 1 and table.metrics.count("DuplicateSettleMismatch") == 1

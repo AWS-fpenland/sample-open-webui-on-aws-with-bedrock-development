@@ -12,8 +12,9 @@ Settlement contract (design §4.2 E2):
     Put ledger row      IF attribute_not_exists(pk)
     Update user counter ADD used_usd/actual tokens, subtract the matching estimate
   }
-The idempotency row (IDEM#<key> / IDEM) is keyed by the idempotency key alone,
-so a redelivery of the same usage with another event time is still one debit.
+The idempotency row (IDEM#<key> / IDEM) does not hold the event time, so a
+redelivery of the same usage with another time is still one debit. For a key
+that is not a provider response id it also holds the token counts (_settle).
 The transaction makes the idempotency guard and the counter increment atomic:
 a crash between them cannot drop or double-apply a debit. Group rollups are
 NOT in the transaction (hot-partition risk) — the rollup Lambda builds them
@@ -298,11 +299,17 @@ def _settle(detail: dict):
         ":now": {"N": str(ts)},
         ":w": {"S": window},
     }
-    # Idempotency is a row of its own, keyed by the idempotency key alone: the
-    # ledger's sort key starts with the event time, so it cannot tell a
-    # redelivery that carries another time from a new debit. The row has no
-    # sub, state or w attribute, so no index and no ledger read ever sees it.
-    idem_key = {"pk": {"S": f"IDEM#{key}"}, "sk": {"S": "IDEM"}}
+    # Idempotency is a row of its own, without the event time: the ledger's
+    # sort key starts with that time, so it cannot tell a redelivery that
+    # carries another time from a new debit. A provider response id names one
+    # model call, so it is the whole key. Any other key (message ids, estimate
+    # key, sub + time) can be shared by two calls — a reply continued on the
+    # same message runs a new call under the same message id — so the row also
+    # carries the event's token counts: the same event again is one debit, an
+    # event with other counts is a debit of its own. The row has no sub, state
+    # or w attribute, so no index and no ledger read ever sees it.
+    idem_pk = f"IDEM#{key}" if key.startswith("resp#") else f"IDEM#{key}#{tin}#{tout}"
+    idem_key = {"pk": {"S": idem_pk}, "sk": {"S": "IDEM"}}
     idem_put = {
         "Put": {
             "TableName": TABLE,
@@ -384,8 +391,9 @@ def _settle(detail: dict):
             log.info(f"duplicate settle skipped for {key}")
             _metric("DuplicateSettles")
             if settled and any(settled.get(a) != ledger_item[a] for a in ("tokens_in", "tokens_out")):
-                # same key, other usage: not a redelivery of what was settled.
-                # Still one debit (the first), but visible to the operator.
+                # same response id (or same key in the same second), other
+                # usage: not a redelivery of what was settled. Still one debit
+                # (the first), but visible to the operator.
                 log.warning(f"duplicate settle for {key} carries different token counts; first debit kept")
                 _metric("DuplicateSettleMismatch")
             return

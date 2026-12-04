@@ -162,14 +162,17 @@ The debit Lambda prices the event and attempts one DynamoDB transaction that:
 - subtracts the matched reservation; and
 - changes the matched estimate from OPEN to SETTLED.
 
-Provider response ID is the preferred idempotency input. The idempotency row is
-keyed by that input alone, so a second delivery of the same usage is one debit
-even when it carries another event time; it expires with its ledger row.
-Duplicates are counted (`DuplicateSettles`) and write nothing; a duplicate whose
-token counts differ from the settled row is also counted in
-`DuplicateSettleMismatch`, and the first debit stands. An event with no
-response ID, message ID or estimate key is identified by subject and event time
-only. A debit settled before the idempotency row existed is recognised only
+Provider response ID is the preferred idempotency input. The idempotency row
+does not hold the event time, so a second delivery of the same usage is one
+debit even when it carries another time; it expires with its ledger row. A
+response ID is the whole key. Any other key (chat and message ID, estimate key,
+or subject and event time) is extended with the event's input and output token
+counts, because two model calls can share it: a reply continued on the same
+message is a second call under the same message ID, and it is a debit of its
+own that consumes its own estimate. Duplicates are counted (`DuplicateSettles`)
+and write nothing; a duplicate response ID whose token counts differ from the
+settled row is also counted in `DuplicateSettleMismatch`, and the first debit
+stands. A debit settled before the idempotency row existed is recognised only
 when its redelivery carries the same event time.
 
 Estimate matching uses the oldest OPEN estimate for the same subject and
@@ -370,8 +373,8 @@ Also inspect:
 
 ### Redrive debit failures
 
-Failed events land in the metering debit DLQ. Settlement is idempotent by
-idempotency key, but redrive only after fixing the failure and reviewing the
+Failed events land in the metering debit DLQ. Settlement is idempotent per
+usage event, but redrive only after fixing the failure and reviewing the
 event shape. Verify `DuplicateSettles` and user counters after replay.
 
 After a pricing outage (the catalog rows could not be read), the queue holds
@@ -474,9 +477,9 @@ stack does not delete the metering table (above).
 - Direct gateway traffic normally refunds after 15 minutes.
 - Estimate matching is oldest same-subject/same-model, within a bounded number
   of index pages.
-- Two usage events with one idempotency key are one debit, the first, even when
-  their token counts differ (`DuplicateSettleMismatch`). A reply continued on
-  the same message is such a second event when it carries no response ID.
+- Two usage events with one response ID are one debit, the first, even when
+  their token counts differ (`DuplicateSettleMismatch`). Without a response ID,
+  two events with the same key and the same token counts are one debit.
 - Missing rates settle at $0 and do not block.
 - Group rollup can double-add after partial stream redelivery.
 - Reconciliation is account-wide and D-2, not an invoice subsystem.
