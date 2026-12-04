@@ -57,6 +57,9 @@ contract. Not every CDK context key has a shell flag.
 | `meteringGsiPhase` | unset | One-time staged GSI rollout for older metering tables. Consumer flag: `--metering-gsi-phase 1`. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
+| `auroraBackupRetentionDays` | `7` | Days Aurora keeps its automated backups, `1` to `35` (`lib/data-settings.ts`). Context or `deploy.config.json` (`devAuroraBackupRetentionDays`/`prodAuroraBackupRetentionDays` for a named environment); no shell flag. |
+| `redisSnapshotRetentionDays` | `1` | Days ElastiCache keeps each daily snapshot of the Redis node, `0` (none) to `35`. Context or `deploy.config.json`, as above; no shell flag. |
+| `redisFailover` | `off` | `on` makes the Redis replication group two nodes in two Availability Zones with automatic failover; it doubles the cache's price. Any value but `on` or `off` is refused. Context or `deploy.config.json`, as above; no shell flag. |
 | `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. |
 | `fargateCpu` / `fargateMemory` | 1024 / 2048 | Task sizing; consumer flags: `--cpu`, `--memory`. |
 | `environment` | unset | Maintainer dev/prod presets with prefixed stack names. `deploy.sh` expects default unprefixed outputs and does not support this context end to end. |

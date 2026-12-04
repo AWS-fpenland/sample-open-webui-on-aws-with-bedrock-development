@@ -1,0 +1,79 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: MIT-0
+/**
+ * Synthesis for the tests that makes no AWS call: lookups are off and the
+ * CloudFront origin-facing prefix list id (us-east-1's) is given.
+ */
+import { spawnSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+
+export const INFRA_DIR = path.join(__dirname, '..');
+
+export const OFFLINE_ARGS = [
+  '--no-lookups',
+  '-c', 'cloudfrontPrefixListId=pl-3b927c52',
+];
+
+export type Resource = { Type: string; Properties: Record<string, any>; [key: string]: any };
+export type Template = {
+  Resources: Record<string, Resource>;
+  Outputs?: Record<string, { Value: any; Export?: { Name: any } }>;
+};
+
+export interface Synthesis {
+  /** Exit status of `cdk synth`. */
+  status: number | null;
+  /** What cdk printed, both streams. */
+  output: string;
+  /** Templates by stack name; empty when the synthesis failed. */
+  templates: Record<string, Template>;
+  /** Warning annotations, as `<construct path>: <text>`. */
+  warnings: string[];
+}
+
+/**
+ * `cdk synth` over the whole app with exactly these arguments, in `region`
+ * (bin/app.ts takes it from CDK_DEFAULT_REGION, which the CLI sets from the
+ * environment's region). Never throws.
+ */
+export function synthesize(args: string[], region = 'us-east-1'): Synthesis {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-synth-test-'));
+  try {
+    const r = spawnSync('npx', ['cdk', 'synth', '--quiet', '--output', outDir, ...args], {
+      cwd: INFRA_DIR,
+      encoding: 'utf-8',
+      timeout: 180_000,
+      env: { ...process.env, AWS_REGION: region, AWS_DEFAULT_REGION: region },
+    });
+    const templates: Record<string, Template> = {};
+    const warnings: string[] = [];
+    if (r.status === 0) {
+      for (const file of fs.readdirSync(outDir).filter((f) => f.endsWith('.template.json'))) {
+        templates[file.replace('.template.json', '')] = JSON.parse(fs.readFileSync(path.join(outDir, file), 'utf-8'));
+      }
+      const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf-8'));
+      for (const artifact of Object.values(manifest.artifacts as Record<string, any>)) {
+        // Annotations are in the manifest, or in the file the manifest names.
+        const metadata = artifact.additionalMetadataFile
+          ? JSON.parse(fs.readFileSync(path.join(outDir, artifact.additionalMetadataFile), 'utf-8'))
+          : {};
+        for (const [constructPath, entries] of Object.entries({ ...metadata, ...(artifact.metadata ?? {}) } as Record<string, any[]>)) {
+          for (const entry of entries) {
+            if (entry.type === 'aws:cdk:warning') warnings.push(`${constructPath}: ${entry.data}`);
+          }
+        }
+      }
+    }
+    return { status: r.status, output: `${r.stdout}\n${r.stderr}`, templates, warnings };
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+}
+
+export function resourcesOfType(template: Template, type: string): Array<{ id: string; resource: Resource }> {
+  return Object.entries(template.Resources)
+    .filter(([, r]) => r.Type === type)
+    .map(([id, resource]) => ({ id, resource }));
+}
