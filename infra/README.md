@@ -32,7 +32,8 @@ From the repository root:
 ```bash
 cp .env.example .env
 ./deploy.sh --profile YOUR_PROFILE --region us-east-1
-# add --metering only when the optional module is intended
+# add --metering only when the optional module is intended;
+# --waf only when the distribution should have a web ACL
 ```
 
 See the [deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md). Do not present
@@ -57,6 +58,8 @@ contract. Not every CDK context key has a shell flag.
 | `meteringGsiPhase` | unset | One-time staged GSI rollout for older metering tables. Consumer flag: `--metering-gsi-phase 1`. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
+| `waf` | `off` | `on` creates an AWS WAF web ACL in Compute and puts it on the application's distribution (`lib/app-edge.ts`); a monthly charge. Only where Compute is in `us-east-1`, where CloudFront web ACLs live; elsewhere synthesis refuses and names `webAclArn`. Any value but `on` or `off` is refused. Consumer flag: `--waf`. |
+| `webAclArn` | unset | An existing CloudFront web ACL (`arn:aws:wafv2:us-east-1:<account>:global/webacl/<name>/<id>`) for the application's distribution, instead of `waf=on`. Context or `deploy.config.json`; no shell flag. |
 | `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. |
 | `fargateCpu` / `fargateMemory` | 1024 / 2048 | Task sizing; consumer flags: `--cpu`, `--memory`. |
 | `environment` | unset | Maintainer dev/prod presets with prefixed stack names. `deploy.sh` expects default unprefixed outputs and does not support this context end to end. |
@@ -78,6 +81,16 @@ or bare CDK. See the [upgrade runbook](../docs/UPGRADE_RUNBOOK.md).
 
 - CloudFront redirects viewers to HTTPS but uses an HTTP-only VPC origin to the
   internal ALB; the ALB forwards HTTP to port 8080.
+- The ALB's security group is written by Network: port 80 from
+  CloudFront's origin-facing prefix list, its only inbound rule. Compute adds the listener with
+  `open: false`, so CDK writes no `0.0.0.0/0` rule beside it.
+- The application's distribution (`lib/app-edge.ts`) uses the AWS managed
+  `SecurityHeadersPolicy`, logs to a retained bucket in Compute (output
+  `EdgeAccessLogBucket`, prefix `cloudfront/`, 90 days) and, with a custom
+  domain, sets `TLSv1.2_2021`. Without one there is no `ViewerCertificate`:
+  CloudFront fixes the policy for its own name. CloudFront standard logging
+  cannot deliver to a bucket in every opt-in Region; check the CloudFront
+  documentation before deploying Compute in one.
 - CloudFront caching is disabled for the application behavior.
 - `VECTOR_DB=pgvector` keeps retrieval vectors in Aurora rather than ephemeral
   task storage.

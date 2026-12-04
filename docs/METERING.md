@@ -316,7 +316,8 @@ After deployment:
 8. test each enabled lane with non-sensitive prompts while inspecting ledger
    rows and reservations.
 
-Keep `--metering` on every full deploy that should retain the integration.
+Keep `--metering` on every full deploy that should retain the integration
+(and `--waf` where the deployment uses it).
 Omitting it removes metering wiring from newly synthesized Gateway/Compute
 resources but does not automatically delete an already-existing metering stack.
 

@@ -171,6 +171,10 @@ Run the supported path with every feature flag the deployment already uses:
 ./deploy.sh --metering --profile YOUR_PROFILE --region us-east-1
 ```
 
+A deployment with a web ACL passes `--waf` (or `WAF=on` in `.env`) on every
+deploy; without it the deploy takes the web ACL off the distribution and
+deletes it ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#web-acl-aws-waf)).
+
 If scheduled capability refresh is enabled, retain
 `ENABLE_MODEL_REFRESH=true` in `.env`. Omitting `--metering` de-wires capture
 and admission from newly synthesized Gateway/Compute resources even though an
@@ -209,7 +213,7 @@ digest in `.env` and run the same supported deployment command/feature flags.
 ```bash
 OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui@sha256:PREVIOUS_DIGEST
 ./deploy.sh --profile YOUR_PROFILE --region us-east-1
-# include --metering when applicable
+# include --metering and --waf when applicable
 ```
 
 Then repeat the validation checklist. If the prior application cannot use the

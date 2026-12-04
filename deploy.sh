@@ -44,6 +44,7 @@ FARGATE_MEMORY=2048
 METERING=off
 METERING_MODE=enforce
 METERING_GSI_PHASE=""
+WAF=off
 SKIP_CDK_BOOTSTRAP=false
 SKIP_CDK_DEPLOY=false
 ENV_ONLY=false
@@ -82,6 +83,8 @@ Options:
   --metering-mode MODE  Metering decision mode: enforce (default) or observe
   --metering-gsi-phase N
                         Metering upgrade phase: 1 adds only the first console GSI
+  --waf                Put an AWS WAF web ACL on the application's distribution
+                        (default: off; a monthly charge, see README.md)
   --yes                Skip confirmation prompts
   --help               Show this help
 
@@ -118,6 +121,7 @@ while [[ $# -gt 0 ]]; do
     --metering)      METERING=on; CLI_SET+=" METERING"; shift;;
     --metering-mode) METERING_MODE="$2"; CLI_SET+=" METERING_MODE"; shift 2;;
     --metering-gsi-phase) METERING_GSI_PHASE="$2"; CLI_SET+=" METERING_GSI_PHASE"; shift 2;;
+    --waf)           WAF=on; CLI_SET+=" WAF"; shift;;
     --yes)           SKIP_CONFIRM=true; shift;;
     --help)          usage 0;;
     *) err "Unknown option: $1"; usage 1;;
@@ -158,7 +162,12 @@ AWS_REGION="${AWS_REGION:-${BEDROCK_REGION:-us-east-1}}"
 METERING="${METERING:-off}"
 METERING_MODE="${METERING_MODE:-enforce}"
 METERING_GSI_PHASE="${METERING_GSI_PHASE:-}"
+WAF="${WAF:-off}"
 
+if [[ "$WAF" != "on" && "$WAF" != "off" ]]; then
+  err "WAF must be 'on' or 'off' (got '$WAF')."
+  exit 1
+fi
 if [[ "$METERING" != "on" && "$METERING" != "off" ]]; then
   err "METERING must be 'on' or 'off' (got '$METERING')."
   exit 1
@@ -426,6 +435,7 @@ echo -e "  Mode:           ${BOLD}Env update only (no CDK, no build)${NC}"
 else
 echo -e "  Fargate CPU:    ${BOLD}$FARGATE_CPU${NC}"
 echo -e "  Fargate Memory: ${BOLD}${FARGATE_MEMORY} MiB${NC}"
+echo -e "  Web ACL (WAF):  ${BOLD}$WAF${NC}"
 echo -e "  Skip Bootstrap: ${BOLD}$SKIP_CDK_BOOTSTRAP${NC}"
 echo -e "  Skip CDK:       ${BOLD}$SKIP_CDK_DEPLOY${NC}"
 fi
@@ -559,10 +569,14 @@ if [[ "$SKIP_CDK_DEPLOY" != "true" ]]; then
     [[ -n "$METERING_GSI_PHASE" ]] && info "Metering GSI upgrade phase: $METERING_GSI_PHASE"
   fi
 
+  # The web ACL is always passed explicitly, like metering: a deploy without
+  # --waf takes it off the distribution.
+  WAF_CTX=(-c "waf=${WAF}")
+
   # ${arr[@]+...} expansion: bash <4.4 treats an empty array as unset under
   # set -u, so a bare "${REFRESH_CTX[@]}" would abort default deploys on macOS.
   CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" CDK_DEFAULT_REGION="$AWS_REGION" \
-    $CDK deploy --all "${METERING_CTX[@]}" ${REFRESH_CTX[@]+"${REFRESH_CTX[@]}"} "${IMAGE_CTX[@]}" "${SIZE_CTX[@]}" ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"} --require-approval "$([ "$SKIP_CONFIRM" = "true" ] && echo never || echo broadening)"
+    $CDK deploy --all "${METERING_CTX[@]}" "${WAF_CTX[@]}" ${REFRESH_CTX[@]+"${REFRESH_CTX[@]}"} "${IMAGE_CTX[@]}" "${SIZE_CTX[@]}" ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"} --require-approval "$([ "$SKIP_CONFIRM" = "true" ] && echo never || echo broadening)"
   log "CDK deploy complete"
 fi
 
@@ -800,6 +814,9 @@ QUICK_COMMON=(--region "$AWS_REGION")
 QUICK_TOPOLOGY=(--cpu "$FARGATE_CPU" --memory "$FARGATE_MEMORY")
 if [[ "$METERING" == "on" ]]; then
   QUICK_TOPOLOGY+=(--metering --metering-mode "$METERING_MODE")
+fi
+if [[ "$WAF" == "on" ]]; then
+  QUICK_TOPOLOGY+=(--waf)
 fi
 QUICK_ENV=$(printf '%q ' ./deploy.sh --env-only "${QUICK_COMMON[@]}")
 QUICK_REDEPLOY=$(printf '%q ' ./deploy.sh --skip-bootstrap "${QUICK_COMMON[@]}" "${QUICK_TOPOLOGY[@]}")

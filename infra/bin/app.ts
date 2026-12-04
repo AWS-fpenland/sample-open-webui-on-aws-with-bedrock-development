@@ -147,6 +147,8 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
   domainName,
   certificateArn,
+  waf: getConfig('waf'),
+  webAclArn: getConfig('webAclArn'),
   openWebuiImage,
   cpu: fargateCpu ? Number(fargateCpu) : undefined,
   memoryLimitMiB: fargateMemory ? Number(fargateMemory) : undefined,
