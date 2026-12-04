@@ -275,6 +275,26 @@ application session ([Establish an administrator](#2-establish-an-administrator)
 Do not rely on upstream first-user promotion as the role-management plan, and
 with `--self-signup` do not expose the URL before that administrator exists.
 
+People sign in to the application through one app client of the pool,
+`open-webui-app`, and by default that client offers the pool's own directory
+alone: a user name and a password. Where the pool has an identity provider of
+your organization (OIDC, SAML or social), the setting
+`appClientIdentityProviders` names the providers that client offers: a JSON
+list of names, in which `COGNITO` is the pool's own directory and any other
+name is the provider's name in the pool, for example
+`["COGNITO","MyProvider"]`; leave `COGNITO` out and Managed Login offers the
+provider only. The sample creates no provider: make it in the pool first
+(Cognito console, or your own template), because a name that is not in the
+pool fails the Auth stack's update. Name every provider the client should
+keep: CloudFormation writes the whole list on each deploy, so one that was
+enabled on the client by hand and is not in the list is removed, and sign-in
+through it stops. The setting has no `deploy.sh` flag: give it as a key of
+`infra/deploy.config.json` (`devAppClientIdentityProviders`,
+`prodAppClientIdentityProviders` for a deployment made with `--environment`)
+or, with bare CDK, as context
+(`-c appClientIdentityProviders='["COGNITO","MyProvider"]'`). An empty list,
+a name that is not text or a name given twice stops the synthesis.
+
 A deployment made before this setting existed has registration open. Its next
 deploy closes it unless `--self-signup` is passed; the pool is updated in
 place and confirmed accounts keep working. With metering on, the same deploy
