@@ -410,15 +410,24 @@ billed side is every page of one Cost Explorer query, limited to:
   need the reconciler's `MANTLE_REGION` set to it). Cost Explorer reports a
   Region for these usage types, so the query filters on it. Usage of the
   same models in another Region is left out; and
-- the usage types of the gateway's endpoint (`…-mantle-input-tokens-…`,
-  `…-mantle-output-tokens-…`).
+- the on-demand input and output usage types of the gateway's endpoint that
+  end in `-standard` (`…-mantle-input-tokens-standard`,
+  `…-mantle-output-tokens-standard`). Left out of the billed side: usage
+  routed across Regions globally (`…-tokens-global-standard`) and every
+  other tier suffix with a hyphen, and the cache read and cache write usage
+  types. A model billed only under those has no billed side: its drift is not
+  published, and in the `ALL` figure its ledger tokens count as metered with
+  nothing billed against them.
 
 The comparison is not limited to this deployment. Anything else in the same
 account and Region that calls the same endpoint is billed under the same usage
 types and shows as drift, a second deployment of this sample included. A
 cost-allocation tag would separate them, but it has to be activated in the
-payer account, which a stack cannot do, so the reconciler uses none. Before a
-change of scope, the query had no account or Region limit and read one page:
+payer account, which a stack cannot do, so the reconciler uses none. Not
+measured: the linked-account filter in an account that belongs to no
+organization.
+
+Before this scope, the query had no account or Region limit and read one page:
 drift recorded then, in a payer account or with the models used in several
 Regions, was measured against more usage than this deployment's.
 
@@ -580,7 +589,9 @@ stack does not delete the metering table (above).
   batch whose write fails part-way is retried from its first failed record.
   A ledger row it cannot read is logged and left out of the group counter.
 - Reconciliation is D-2 and covers the stack's account and Region, not the
-  deployment: it is not an invoice subsystem.
+  deployment: it is not an invoice subsystem, and its billed side holds only the
+  `-standard` input and output usage types
+  ([what it compares](#what-the-reconciliation-compares)).
 - Policy expiry is manual.
 - No browser test in this repository proves all-lane quota-error presentation.
 - The base sample's metering-off isolation is implemented through conditional

@@ -203,3 +203,18 @@ def test_a_total_under_the_floor_publishes_no_drift(load):
     report = mod.handler({}, CONTEXT)
     assert report["total"]["billed"] == 999
     assert [m[0] for m in mod.cw.metrics] == ["UnsettledEstimateUSD"]
+
+
+def test_only_standard_input_and_output_usage_types_are_billed_usage(load):
+    # What docs/METERING.md, "What the reconciliation compares", says is left out.
+    mod = load()
+    mod.ce = FakeCE([_page([
+        _group("EUC1-model-a-mantle-input-tokens-standard", 1),
+        _group("EUC1-model-a-mantle-output-tokens-standard", 2),
+        _group("EUC1-model-b-mantle-input-tokens-global-standard", 5),
+        _group("EUC1-model-b-mantle-output-tokens-global-standard", 5),
+        _group("EUC1-model-a-mantle-cache-read-input-token-count", 5),
+        _group("EUC1-model-a-mantle-cache-write-input-token-count", 5),
+        _group("EUC1-model-a-input-tokens", 5),
+    ])])
+    assert mod._billed_sums("2026-01-10", ACCOUNT) == {"model-a": {"input": 1_000, "output": 2_000}}

@@ -13,6 +13,12 @@ false drift on slow days):
             "Amazon Bedrock" and any Anthropic legal-entity service names,
             because Claude-on-Bedrock can invoice under the marketplace entity.
 
+Only what USAGE_RE matches is billed usage here: `…-mantle-input-tokens-<tier>`
+and `…-mantle-output-tokens-<tier>` with a one-word tier, in practice
+`-standard`. A global cross-Region type (`…-tokens-global-standard`) and the
+cache read and write types do not match, so a model billed only under those
+has no billed side and publishes no drift.
+
 Publishes Metering/ReconciliationDriftPct per model and an aggregate; the
 alarm thresholds live in the stack (page >5%, floor 100K tokens/day — below
 the floor drift is statistically meaningless; a single aborted stream shows
