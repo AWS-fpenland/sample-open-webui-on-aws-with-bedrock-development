@@ -350,16 +350,57 @@ def test_create_adopts_when_the_name_is_taken_between_list_and_create(control, c
     assert control.targets[(GW, "T001")]["status"] == "READY"
 
 
-def test_create_conflict_with_a_foreign_target_is_raised(control, clock):
-    def taken(**kwargs):
-        control.put("bedrock", connector="some-other-connector")
+def _taken_by(control, **target):
+    """The create finds the name taken by a target the list did not show."""
+    def create(**kwargs):
+        control.calls.append(("create", kwargs["gatewayIdentifier"], kwargs["name"]))
+        if "bedrock" not in control.names():
+            control.put("bedrock", **target)
         raise Conflict("bedrock")
+    control.create_gateway_target = create
 
-    control.create_gateway_target = taken
-    with pytest.raises(Conflict):
+
+def test_create_conflict_with_a_foreign_target_names_it_and_leaves_it(control, clock):
+    _taken_by(control, connector="some-other-connector")
+
+    with pytest.raises(RuntimeError, match=r"\(T001\) with another configuration"):
         prov.handler(_event("Create"), Context())
+
     assert control.called("delete") == []
     assert control.targets[(GW, "T001")]["status"] == "READY"
+
+
+@pytest.mark.parametrize("status", ["UPDATE_UNSUCCESSFUL", "SYNCHRONIZE_UNSUCCESSFUL"])
+def test_create_conflict_adopts_by_the_same_rules_as_a_target_found_first(control, clock, status):
+    _taken_by(control, status=status)
+
+    result = prov.handler(_event("Create"), Context())
+
+    assert result["PhysicalResourceId"] == f"{GW}/T001"
+    assert control.called("delete") == []
+
+
+def test_create_conflict_with_nothing_under_the_name_is_raised(control, clock):
+    """A conflict that is not about the name (or a target already gone again)
+    is the service's answer, passed on."""
+    def create(**kwargs):
+        raise Conflict("bedrock")
+    control.create_gateway_target = create
+
+    with pytest.raises(Conflict):
+        prov.handler(_event("Create"), Context())
+
+
+def test_create_conflict_with_a_failed_target_removes_it_and_is_raised(control, clock):
+    """The failed target gives way as one found first does; this attempt does
+    not create a second time, the next one finds the name free."""
+    _taken_by(control, status="FAILED")
+
+    with pytest.raises(Conflict):
+        prov.handler(_event("Create"), Context())
+
+    assert control.targets == {}
+    assert len(control.called("create")) == 1
 
 
 def test_create_fails_with_the_reason_and_removes_the_target_it_made_when_it_fails(control, clock):

@@ -162,28 +162,9 @@ def _ensure(gateway_id, target_name, connector_id, deadline, replaces=None):
     `replaces` is the connector this resource's target of that name had before
     an Update: a target found with it is this resource's own and gives way.
     """
-    found = _find(gateway_id, target_name)
-    if found and not _is_asked(found, connector_id):
-        if not (replaces and _is_asked(found, replaces)):
-            raise _foreign(gateway_id, target_name, found)
-        print(f"replacing target {found['targetId']} named {target_name!r} "
-              f"(connector {replaces!r}): delete, then create")
-        _delete(gateway_id, found["targetId"], deadline)
-        found = None
-    if found:
-        target_id = found["targetId"]
-        print(f"found target {target_id} named {target_name!r} ({found['status']})")
-        # None: it was being deleted and is gone, so the name is free.
-        settled = _wait_settled(gateway_id, target_id, deadline)
-        if settled and settled["status"] in ADOPTED:
-            print(f"adopted target {target_id} ({settled['status']}: {_reasons(settled)})"
-                  if settled["status"] != "READY" else f"adopted target {target_id}")
-            return target_id
-        if settled:
-            # A create that failed serves nothing and holds the name.
-            print(f"target {target_id} is FAILED ({_reasons(settled)}); replacing it")
-            _delete(gateway_id, target_id, deadline)
-
+    target_id = _adopt(gateway_id, target_name, connector_id, deadline, replaces)
+    if target_id:
+        return target_id
     try:
         target_id = control.create_gateway_target(
             gatewayIdentifier=gateway_id,
@@ -192,12 +173,12 @@ def _ensure(gateway_id, target_name, connector_id, deadline, replaces=None):
             credentialProviderConfigurations=[{"credentialProviderType": "GATEWAY_IAM_ROLE"}],
         )["targetId"]
     except control.exceptions.ConflictException:
-        # The name was taken between the list and the create.
-        found = _find(gateway_id, target_name)
-        if not (found and _is_asked(found, connector_id)):
-            raise
-        target_id = found["targetId"]
-        print(f"adopting target {target_id} named {target_name!r} after a conflict")
+        # The name was taken between the list and the create: the target that
+        # has it now is read by the same rules as one found at first.
+        target_id = _adopt(gateway_id, target_name, connector_id, deadline, None)
+        if target_id:
+            return target_id
+        raise
 
     settled = _wait_settled(gateway_id, target_id, deadline)
     if settled and settled["status"] == "READY":
@@ -214,6 +195,35 @@ def _ensure(gateway_id, target_name, connector_id, deadline, replaces=None):
         except Exception as exc:  # the failure to report is the create's
             print(f"failed target {target_id} was not removed: {type(exc).__name__}")
     raise error
+
+
+def _adopt(gateway_id, target_name, connector_id, deadline, replaces):
+    """The id of the target of that name when it is the one asked for and
+    exists to stay; None when the name is free, or was made free here.
+    Raises for a target that is not this resource's."""
+    found = _find(gateway_id, target_name)
+    if not found:
+        return None
+    target_id = found["targetId"]
+    if not _is_asked(found, connector_id):
+        if not (replaces and _is_asked(found, replaces)):
+            raise _foreign(gateway_id, target_name, found)
+        print(f"replacing target {target_id} named {target_name!r} "
+              f"(connector {replaces!r}): delete, then create")
+        _delete(gateway_id, target_id, deadline)
+        return None
+    print(f"found target {target_id} named {target_name!r} ({found['status']})")
+    settled = _wait_settled(gateway_id, target_id, deadline)
+    if not settled:
+        return None  # it was being deleted and is gone
+    if settled["status"] in ADOPTED:
+        print(f"adopted target {target_id} ({settled['status']}: {_reasons(settled)})"
+              if settled["status"] != "READY" else f"adopted target {target_id}")
+        return target_id
+    # A create that failed serves nothing and holds the name.
+    print(f"target {target_id} is FAILED ({_reasons(settled)}); replacing it")
+    _delete(gateway_id, target_id, deadline)
+    return None
 
 
 def _result(gateway_id, target_id, target_name):
