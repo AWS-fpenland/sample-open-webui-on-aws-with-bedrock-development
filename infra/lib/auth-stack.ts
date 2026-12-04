@@ -4,7 +4,6 @@ import * as cdk from 'aws-cdk-lib';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
-import { COGNITO_PROVIDER } from './app-client-settings';
 
 export interface AuthStackProps extends cdk.StackProps {
   callbackUrls?: string[];
@@ -21,7 +20,8 @@ export interface AuthStackProps extends cdk.StackProps {
    * The identity providers of the application's app client, by name
    * (lib/app-client-settings.ts): `COGNITO` is the pool's own directory, any
    * other name a provider that already exists in the pool. Not given: the
-   * pool's own directory alone. Set from `-c appClientIdentityProviders=…`.
+   * pool's own directory alone. The setting `appClientIdentityProviders`
+   * (context or deploy.config.json, bin/app.ts).
    */
   appClientIdentityProviders?: string[];
   /** Environment name for resource name prefixing (e.g., "dev", "prod"). Undefined for backward compat. */
@@ -99,12 +99,11 @@ export class AuthStack extends cdk.Stack {
       },
       preventUserExistenceErrors: true,
       // Not given, CDK writes the pool's own directory alone: this stack
-      // makes no provider.
-      supportedIdentityProviders: props?.appClientIdentityProviders?.map((name) => (
-        name === COGNITO_PROVIDER
-          ? cognito.UserPoolClientIdentityProvider.COGNITO
-          : cognito.UserPoolClientIdentityProvider.custom(name)
-      )),
+      // makes no provider. Given, the names are written as they are
+      // (`COGNITO` is the pool's own directory).
+      supportedIdentityProviders: props?.appClientIdentityProviders?.map(
+        (name) => cognito.UserPoolClientIdentityProvider.custom(name),
+      ),
     });
 
     // The app client's secret, written to Secrets Manager by CloudFormation

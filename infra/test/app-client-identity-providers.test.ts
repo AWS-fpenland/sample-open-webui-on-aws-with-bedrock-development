@@ -11,9 +11,11 @@
 //     else changes in any stack: the other properties of the client, the
 //     canary's and the metering console's clients, and no provider resource.
 //  3. It is one deployment's own: context, or deploy.config.json, where a
-//     named environment reads its own key and not the plain one.
+//     named environment reads its own key and not the plain one. Context
+//     comes before the file, and a named environment's own context key
+//     before the plain one.
 //  4. A value that is not a list of distinct names stops the synthesis and
-//     names the setting.
+//     names the setting, from context and from the file alike.
 //
 // CloudFormation writes every property of an app client on each update, so
 // (1) is also what an update makes of a client that was changed by hand.
@@ -104,11 +106,11 @@ describe('with metering on, so that every app client of the deployment is there'
   });
 
   test('and nothing else changes in any stack', () => {
-    // The deployment has other app clients (the canary's, the metering
-    // console's): they are in this comparison, and it is not empty.
-    const others = Object.entries(without).flatMap(([stack, t]) => resourcesOfType(t, CLIENT)
-      .filter((c) => !(stack === 'OpenWebUI-Auth' && c.id === 'OpenWebUIClient5DCC942E')));
-    expect(others.length).toBeGreaterThanOrEqual(2);
+    // The deployment's other app clients, the canary's and the metering
+    // console's, are in this comparison.
+    const names = Object.values(without)
+      .flatMap((t) => resourcesOfType(t, CLIENT).map((c) => c.resource.Properties.ClientName));
+    expect(names.sort()).toEqual(['metering-canary', 'metering-console', 'open-webui-app']);
     expect(withoutProviderList(withSetting)).toEqual(withoutProviderList(without));
   });
 
@@ -148,16 +150,48 @@ describe('the setting is one deployment\'s own', () => {
     expect(appClient(templates, 'OpenWebUI-Dev-Auth').Properties)
       .toEqual(CLIENT_WITHOUT_THE_SETTING('dev-open-webui-app'));
   }, 240_000);
+
+  test('context comes before the file', () => {
+    const templates = succeeded(synthesizeWithConfig(
+      { [SETTING]: ['FileProvider'] },
+      ['-c', `${SETTING}=["ContextProvider"]`],
+    ));
+    expect(appClient(templates).Properties.SupportedIdentityProviders).toEqual(['ContextProvider']);
+  }, 240_000);
+
+  test('a named environment: its own context key, then the plain context key, then the file', () => {
+    const config = { devAppClientIdentityProviders: ['FileProvider'] };
+    const plain = succeeded(synthesizeWithConfig(
+      config, ['-c', 'environment=dev', '-c', `${SETTING}=["PlainContextProvider"]`],
+    ));
+    expect(appClient(plain, 'OpenWebUI-Dev-Auth').Properties.SupportedIdentityProviders)
+      .toEqual(['PlainContextProvider']);
+    const scoped = succeeded(synthesizeWithConfig(config, [
+      '-c', 'environment=dev', '-c', `${SETTING}=["PlainContextProvider"]`,
+      '-c', 'devAppClientIdentityProviders=["ScopedContextProvider"]',
+    ]));
+    expect(appClient(scoped, 'OpenWebUI-Dev-Auth').Properties.SupportedIdentityProviders)
+      .toEqual(['ScopedContextProvider']);
+  }, 480_000);
 });
 
-describe('a value that is not a list of distinct provider names', () => {
-  test('stops the synthesis and names the setting', () => {
+describe('a value that is not a list of distinct provider names stops the synthesis', () => {
+  test('from context, and the message names the setting', () => {
     const synthesis = synthesize([...OFFLINE_ARGS, '-c', 'metering=off', '-c', `${SETTING}=[]`]);
     expect(synthesis.status).not.toBe(0);
     expect(synthesis.output).toContain(`${SETTING} is an empty list`);
     expect(synthesis.templates).toEqual({});
   }, 240_000);
 
+  test('from deploy.config.json', () => {
+    const synthesis = synthesizeWithConfig({ [SETTING]: ['ExampleProvider', 'ExampleProvider'] }, []);
+    expect(synthesis.status).not.toBe(0);
+    expect(synthesis.output).toContain(`${SETTING} names "ExampleProvider" twice`);
+    expect(synthesis.templates).toEqual({});
+  }, 240_000);
+});
+
+describe('the check of the value (lib/app-client-settings.ts)', () => {
   test.each([
     ['an empty list', [], /is an empty list/],
     ['the text of an empty list', '[]', /is an empty list/],
@@ -167,7 +201,10 @@ describe('a value that is not a list of distinct provider names', () => {
     ['a duplicate', ['ExampleProvider', 'COGNITO', 'ExampleProvider'], /names "ExampleProvider" twice/],
     ['a duplicate, as text', '["COGNITO","COGNITO"]', /names "COGNITO" twice/],
     ['an empty name', [''], /1 to 32 characters/],
-    ['a name with a space around it', [' ExampleProvider'], /no space around it/],
+    ['a name with a space before it', [' ExampleProvider'], /no white space/],
+    ['a name with a space after it', ['ExampleProvider '], /no white space/],
+    ['a name with a space in it', ['Example Provider'], /no white space/],
+    ['a name with a tab in it', ['Example\tProvider'], /no white space/],
     ['a name longer than Cognito takes', ['P'.repeat(33)], /1 to 32 characters/],
     ['the pool\'s own directory in another case', ['Cognito'], /is written COGNITO/],
     ['a bare name', 'ExampleProvider', /must be a JSON list of provider names/],

@@ -12,11 +12,12 @@
  *    pool's own directory (user name and password); any other name is an
  *    identity provider that already exists in the pool under that name
  *    (OIDC, SAML or social). The sample creates no provider: one that is
- *    named here and is not in the pool fails the Auth stack's update.
+ *    named here and is not in the pool fails the Auth stack's update, and on
+ *    a first deploy, where the pool is new and has none, its creation.
  *
- * CloudFormation writes every property of an app client on each update, so a
- * provider enabled on the client by hand is removed by the next deploy
- * unless it is named here.
+ * CloudFormation writes every property of an app client on each update of
+ * it, so a provider enabled on the client by hand is removed by the next
+ * deploy that changes the client, unless it is named here.
  */
 import { absent } from './data-settings';
 
@@ -56,9 +57,9 @@ export function checkedAppClientIdentityProviders(raw: unknown): string[] | unde
     if (typeof name !== 'string') {
       throw new Error(`${SETTING}: each provider name is a string, got ${JSON.stringify(name)}.`);
     }
-    if (name.length === 0 || name.length > MAX_NAME_LENGTH || name !== name.trim()) {
+    if (name.length === 0 || name.length > MAX_NAME_LENGTH || /\s/.test(name)) {
       throw new Error(
-        `${SETTING}: a provider name has 1 to ${MAX_NAME_LENGTH} characters and no space around it, `
+        `${SETTING}: a provider name has 1 to ${MAX_NAME_LENGTH} characters and no white space, `
         + `got ${JSON.stringify(name)}.`,
       );
     }
