@@ -253,6 +253,8 @@ class _FakeTable:
             (kind, op), = t.items()
             src = op["Item"] if kind == "Put" else op["Key"]
             ops.append((kind, (src["pk"]["S"], src["sk"]["S"]), op))
+        # as DynamoDB: "Transaction request cannot include multiple operations on one item"
+        assert len({key for _, key, _ in ops}) == len(ops), [key for _, key, _ in ops]
         if not all(self._check(key, op) for _, key, op in ops):
             self._cancel(["None" if self._check(key, op) else "ConditionalCheckFailed" for _, key, op in ops])
         if self.conflicts:
@@ -664,6 +666,30 @@ def test_estimates_window_is_read_before_its_time(table):
     assert _numbers(table, JUNE)["est_usd"] == pytest.approx(0.0) and "est_usd" not in table.rows[JULY]
 
 
+def test_estimates_counter_that_held_only_estimates_is_stamped_with_its_own_month(table):
+    """The admission writes no w: the settlement's stamp is the estimate's
+    month, not the event's, so the row is listed under June."""
+    _june_holds(table, window="2026-06")
+    del table.rows[JUNE]["w"]
+
+    debit.handler(_usage(ts=ENDED), None)
+
+    assert table.rows[JUNE]["w"] == {"S": "2026-06"} and table.rows[JUNE]["updated_at"] == {"N": str(ENDED)}
+
+
+def test_estimate_of_a_later_month_than_its_event_comes_off_its_own_counter(table):
+    """An event sent again late (a redrive) with its first time, matched to an
+    estimate admitted since."""
+    table.open_estimate("next", "alice", created_at=TS, usd="0.02", window="2026-07")
+    table.rows[JULY] = {"pk": {"S": JULY[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0.02"}}
+
+    debit.handler(_usage(ts=ADMITTED), None)
+
+    assert _numbers(table, JULY) == pytest.approx({"est_usd": 0.0, "updated_at": ADMITTED})
+    assert "est_usd" not in table.rows[JUNE] and _numbers(table, JUNE)["used_usd"] == pytest.approx(USD)
+    assert [k[0] for k in table.ledger()] == ["LEDGER#2026-06-30"]
+
+
 def test_estimate_with_neither_window_nor_time_comes_off_the_events_month():
     assert debit._estimate_window({"pk": {"S": "EST#x"}}, "2026-07") == "2026-07"
     assert debit._estimate_window({"created_at": {"N": str(ADMITTED)}}, "2026-07") == "2026-06"
@@ -999,7 +1025,24 @@ def test_message_sum_with_a_hold_on_the_estimates_counter_raises(table):
     before = copy.deepcopy(table.rows)
     table.conflict_at.append(JUNE)
 
-    with pytest.raises(ClientError):
+    with pytest.raises(ClientError) as cancelled:
         debit.handler(_usage(ts=ENDED, **SUM, **FIRST), None)
 
+    reasons = [r["Code"] for r in cancelled.value.response["CancellationReasons"]]
+    assert reasons == ["None", "None", "None", "TransactionConflict", "None"]
     assert table.rows == before and len(table.transactions) == 1
+
+    debit.handler(_usage(ts=ENDED, **SUM, **FIRST), None)
+    assert _numbers(table, JUNE)["est_usd"] == pytest.approx(0.0) and "est_usd" not in table.rows[JULY]
+    assert _charged(table) == [(1000, 400)] and table.rows[("EST#late", "EST")]["state"] == {"S": "SETTLED"}
+
+
+def test_message_sums_estimate_of_the_events_month_is_one_counter_update(table):
+    table.open_estimate("mine", "alice", created_at=TS - 10, usd="0.02", window="2026-07")
+    table.rows[COUNTER] = {"pk": {"S": COUNTER[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0.02"}}
+
+    debit.handler(_usage(**SUM, **FIRST), None)
+
+    (tx,) = table.transactions
+    (update,) = _counter_updates(tx)
+    assert "est_usd" in update["UpdateExpression"] and table.counter()["est_usd"] == pytest.approx(0.0)

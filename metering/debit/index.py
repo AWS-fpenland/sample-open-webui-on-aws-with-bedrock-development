@@ -411,7 +411,7 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
     # are one counter except for a reply that ends in the month after its
     # request, or an event of a month's first minutes matched to an estimate
     # of the month before: then the estimate's counter has an update of its
-    # own (est_counter_update), and the event's counter's est_usd, which never
+    # own in the transaction, and the event's counter's est_usd, which never
     # held this estimate, is not written.
     est_elsewhere = est_used and est_window != window
     values = {
