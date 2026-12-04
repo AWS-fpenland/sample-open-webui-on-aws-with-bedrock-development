@@ -8,6 +8,14 @@ export interface AuthStackProps extends cdk.StackProps {
   callbackUrls?: string[];
   logoutUrls?: string[];
   cognitoDomainPrefix?: string;
+  /**
+   * The identity providers of the application's app client, by name
+   * (lib/app-client-settings.ts): `COGNITO` is the pool's own directory, any
+   * other name a provider that already exists in the pool. Not given: the
+   * pool's own directory alone. The setting `appClientIdentityProviders`
+   * (context or deploy.config.json, bin/app.ts).
+   */
+  appClientIdentityProviders?: string[];
 }
 
 export class AuthStack extends cdk.Stack {
@@ -75,6 +83,12 @@ export class AuthStack extends cdk.Stack {
         logoutUrls: props?.logoutUrls || ['https://localhost/auth'],
       },
       preventUserExistenceErrors: true,
+      // Not given, CDK writes the pool's own directory alone: this stack
+      // makes no provider. Given, the names are written as they are
+      // (`COGNITO` is the pool's own directory).
+      supportedIdentityProviders: props?.appClientIdentityProviders?.map(
+        (name) => cognito.UserPoolClientIdentityProvider.custom(name),
+      ),
     });
 
     // Cognito Domain for Managed Login

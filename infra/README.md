@@ -55,6 +55,7 @@ contract. Not every CDK context key has a shell flag.
 | `metering` | `off` | `on` creates Metering and switches Gateway/Compute integration. Consumer flag: `--metering`. |
 | `meteringMode` | `enforce` | `observe` logs healthy deny decisions but still writes admission state. Consumer flag: `--metering-mode`. |
 | `meteringGsiPhase` | unset | One-time staged GSI rollout for older metering tables. Consumer flag: `--metering-gsi-phase 1`. |
+| `appClientIdentityProviders` | unset | A JSON list of the identity providers of the application's app client (`lib/app-client-settings.ts`), such as `["COGNITO","MyProvider"]`: `COGNITO` is the pool's own directory, any other name a provider that already exists in the pool. The client names exactly the list. Unset, it names `COGNITO` alone. The sample creates no provider; one that is not in the pool fails the Auth stack's update, so on a new deployment the setting comes after the first deploy. Anything but a list of distinct names without white space is refused (an empty list too). Context or `deploy.config.json` (`devAppClientIdentityProviders`/`prodAppClientIdentityProviders` first with the `environment` context); no shell flag. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
 | `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. |

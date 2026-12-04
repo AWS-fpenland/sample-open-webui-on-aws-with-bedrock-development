@@ -11,6 +11,7 @@ import { AuthStack } from '../lib/auth-stack';
 import { GatewayStack } from '../lib/gateway-stack';
 import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
+import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
 const app = new cdk.App();
@@ -70,6 +71,17 @@ const cognitoDomainPrefix = envConfig
   ? `open-webui-${envConfig.environment}-${process.env.CDK_DEFAULT_ACCOUNT}`
   : `open-webui-${process.env.CDK_DEFAULT_ACCOUNT}`;
 
+// The identity providers of the application's app client
+// (lib/app-client-settings.ts): a JSON list of names. Not given, the client
+// names the pool's own directory alone. Context or deploy.config.json; a
+// deployment made with `environment` reads its own key first
+// (`devAppClientIdentityProviders`, `prodAppClientIdentityProviders`), as
+// for the domain.
+const appClientIdentityProviders = checkedAppClientIdentityProviders(
+  (envKey ? getConfig(`${envKey}AppClientIdentityProviders`) : undefined)
+    ?? getConfig('appClientIdentityProviders'),
+);
+
 // Network Stack
 const networkStack = new NetworkStack(app, `${prefix}Network`, { env });
 
@@ -94,6 +106,7 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
     ? [`${effectiveAppUrl}/auth`]
     : ['https://localhost/auth'],
   cognitoDomainPrefix,
+  appClientIdentityProviders,
 });
 
 // Gateway Stack — AgentCore inference gateway fronting bedrock-mantle, trusting

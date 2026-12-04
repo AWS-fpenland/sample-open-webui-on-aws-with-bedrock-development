@@ -151,6 +151,42 @@ For reliable initial administration, register/create the operator and add that
 identity to `admin` before its first application session. Do not rely on
 upstream first-user promotion as the role-management plan.
 
+People sign in to the application through one app client of the pool,
+`open-webui-app`, and by default that client offers the pool's own directory
+alone: an e-mail address and a password. Where the pool has an identity
+provider of your organization (OIDC, SAML or social), the setting
+`appClientIdentityProviders` names the providers that client offers: a JSON
+list of names, in which `COGNITO` is the pool's own directory and any other
+name is the provider's name in the pool, for example
+`["COGNITO","MyProvider"]`. The sample creates no provider: make it in the
+pool first (Cognito console, or your own template), because a name that is
+not in the pool fails the Auth stack's update. A new deployment has no pool
+yet, so its first deploy goes without the setting. Name every provider the
+client should keep: CloudFormation writes the whole list whenever a deploy
+changes the client, so one that was enabled on the client by hand and is not
+in the list is removed, and sign-in through it stops. The setting has no
+`deploy.sh` flag: give it as a key of `infra/deploy.config.json` or, with
+bare CDK, as context
+(`-c appClientIdentityProviders='["COGNITO","MyProvider"]'`); a deployment
+made with the `environment` context reads `devAppClientIdentityProviders` or
+`prodAppClientIdentityProviders` first. A value that is not a list of
+distinct names stops the synthesis. Know these before you set it:
+
+- **Accounts.** Whoever the provider authenticates gets an account in the
+  pool at their first sign-in, whether the pool lets people register or not.
+  Such an account is in none of the role groups, so it has no access to the
+  application until an administrator adds it to one.
+- **E-mail.** The pool requires an e-mail address and the application names
+  people by it, so the provider must map one (the provider's attribute
+  mapping, in the pool). The application joins accounts that have the same
+  address: use a provider whose addresses you trust.
+- **Without `COGNITO` in the list**, Managed Login for the application offers
+  the provider only, and an account of the pool's own directory, the first
+  administrator's included, no longer signs in to the application: put an
+  account that comes through the provider into `admin` first. The metering
+  console has an app client of its own, which this setting does not change
+  and which offers the pool's own directory alone.
+
 ## Deploy
 
 ### Interactive
