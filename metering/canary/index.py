@@ -178,11 +178,10 @@ def _chat(token: str, url: str) -> tuple[int, dict]:
 # Tries of the block canary's write to its own counter: the first, and one
 # more each time DynamoDB refuses it because a transaction (the admission or
 # the settlement of an earlier run's request) holds the row. Before each
-# further try it waits a random time up to PIN_BACKOFF_S, doubled each time,
-# never more than PIN_BACKOFF_MAX_S, as the interceptor does for its own.
+# further try it waits a random time up to PIN_BACKOFF_S, doubled each time
+# (0.16 s before the last), as the interceptor does for its own.
 PIN_ATTEMPTS = 5
 PIN_BACKOFF_S = 0.02
-PIN_BACKOFF_MAX_S = 0.25
 
 
 def _pin_counter(sub: str, window: str):
@@ -201,8 +200,7 @@ def _pin_counter(sub: str, window: str):
         except ClientError as e:
             if e.response.get("Error", {}).get("Code") != "TransactionConflictException" or attempt + 1 == PIN_ATTEMPTS:
                 raise
-        ceiling = min(PIN_BACKOFF_MAX_S, PIN_BACKOFF_S * 2 ** attempt)
-        time.sleep(random.uniform(0, ceiling))  # nosec B311 — jitter, not a secret
+        time.sleep(random.uniform(0, PIN_BACKOFF_S * 2 ** attempt))  # nosec B311 — jitter, not a secret
 
 
 def _counter(sub: str, window: str) -> dict:

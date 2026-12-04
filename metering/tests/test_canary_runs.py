@@ -437,6 +437,7 @@ def test_a_counter_pin_refused_for_a_transactions_hold_is_tried_again(monkeypatc
     monkeypatch.setattr(canary, "_chat", chat)
     waits = []
     monkeypatch.setattr(canary.time, "sleep", waits.append)
+    monkeypatch.setattr(canary.random, "uniform", lambda low, high: (low, high))
     tries = _held(table, 2)
 
     canary.handler({}, None)
@@ -444,8 +445,8 @@ def test_a_counter_pin_refused_for_a_transactions_hold_is_tried_again(monkeypatc
     assert len(tries) == 3 and metrics == ["BlockCanaryOK"] and calls == [True]
     window = time.strftime("%Y-%m", time.gmtime())
     assert table.items[(f"{COUNTER_PK}{window}", "COUNTER")]["used_usd"] == {"N": "1"}
-    # a wait before each further try, each under its doubled ceiling
-    assert len(waits) == 2 and 0 <= waits[0] <= 0.02 and 0 <= waits[1] <= 0.04
+    # a random wait before each further try, its ceiling doubled each time
+    assert waits == [(0, 0.02), (0, 0.04)]
 
 
 def test_a_counter_held_through_every_try_is_a_failed_run_as_before(monkeypatch):
@@ -453,6 +454,7 @@ def test_a_counter_held_through_every_try_is_a_failed_run_as_before(monkeypatch)
     monkeypatch.setattr(canary, "_chat", lambda token, url: pytest.fail("no call without the pin"))
     waits = []
     monkeypatch.setattr(canary.time, "sleep", waits.append)
+    monkeypatch.setattr(canary.random, "uniform", lambda low, high: (low, high))
     tries = _held(table, 99)
 
     with pytest.raises(botocore.exceptions.ClientError) as refused:
@@ -460,7 +462,7 @@ def test_a_counter_held_through_every_try_is_a_failed_run_as_before(monkeypatch)
 
     assert refused.value.response["Error"]["Code"] == "TransactionConflictException"
     assert len(tries) == canary.PIN_ATTEMPTS == 5
-    assert len(waits) == 4 and max(waits) <= canary.PIN_BACKOFF_MAX_S  # none after the last try
+    assert waits == [(0, 0.02), (0, 0.04), (0, 0.08), (0, 0.16)]  # none after the last try
     assert metrics == ["BlockCanaryFailure"]
 
 

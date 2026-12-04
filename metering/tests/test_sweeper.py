@@ -21,6 +21,7 @@ class FakeDDB:
         self.pages = list(pages)
         self.errors = dict(errors or {})  # EST pk -> exception
         self.queries = []
+        self.attempts = []  # the estimate of every transaction sent, refused or not
         self.txs = []
 
     def query(self, **kwargs):
@@ -29,6 +30,7 @@ class FakeDDB:
 
     def transact_write_items(self, TransactItems):
         est = TransactItems[0]["Update"]["Key"]["pk"]["S"]
+        self.attempts.append(est)
         if est in self.errors:
             raise self.errors[est]
         self.txs.append(TransactItems)
@@ -142,6 +144,7 @@ def test_settle_moves_the_estimate_into_used_and_writes_one_ledger_row(monkeypat
     item = ledger["Item"]
     assert item["pk"] == {"S": "LEDGER#2026-01-09"}  # no created_at: the day of the sweep
     assert item["sk"] == {"S": f"{NOW}#EST#a"}
+    assert item["ttl"] == {"N": str(NOW + 15 * 30 * 24 * 3600)}  # about 15 months from the sweep
     assert item["idem"] == {"S": "a"}
     assert item["state"] == {"S": "SETTLED_AT_ESTIMATE"} and item["source"] == {"S": "SWEEPER"}
     assert item["billing_group"] == {"S": "team-a"} and item["model"] == {"S": "model-a"}
@@ -162,11 +165,12 @@ MONTH_END = 1_769_903_700  # 2026-01-31T23:55:00Z
 AFTER_MIDNIGHT = MONTH_END + 16 * 60  # 2026-02-01T00:11:00Z
 
 
-def test_settle_dates_the_ledger_row_by_the_estimate_not_by_the_sweep(monkeypatch):
+@pytest.mark.parametrize("created_at", [str(MONTH_END), f"{MONTH_END}.0", "1.7699037E9"])  # a number, however written
+def test_settle_dates_the_ledger_row_by_the_estimate_not_by_the_sweep(monkeypatch, created_at):
     """Made in a month's last minutes, swept in the next month: the ledger
     row's day (the rollup takes the group counter's month from it), the time
     in its sort key and the user counter are all the estimate's."""
-    ddb = FakeDDB([{"Items": [_est("a", window="2026-01", created_at={"N": str(MONTH_END)})]}])
+    ddb = FakeDDB([{"Items": [_est("a", window="2026-01", created_at={"N": created_at})]}])
     mod = _load(monkeypatch, ddb, mode="settle")
     monkeypatch.setattr(mod.time, "time", lambda: AFTER_MIDNIGHT)
     mod.handler({}, None)
@@ -196,12 +200,15 @@ def test_an_estimate_with_no_window_goes_to_the_month_it_was_made_in(monkeypatch
     # the estimate's own reason decides, whatever held the counter
     (None, ("ConditionalCheckFailed", "TransactionConflict")),
 ])
-def test_an_estimate_settled_meanwhile_is_skipped_and_the_rest_still_swept(monkeypatch, mode, codes):
+def test_an_estimate_settled_meanwhile_is_skipped_and_the_rest_still_swept(monkeypatch, caplog, mode, codes):
     ddb = FakeDDB([{"Items": [_est("raced", usd="9"), _est("b", usd="0.5")]}],
                   errors={"EST#raced": _canceled(*codes)})
     cw = FakeCW()
     mod = _load(monkeypatch, ddb, mode=mode, cw=cw)
-    mod.handler({}, None)
+    with caplog.at_level("INFO"):
+        mod.handler({}, None)
+    assert "EST#raced settled concurrently" in caplog.text and "conflict with" not in caplog.text
+    assert '"settled_concurrently": 1, "conflicts": 0' in caplog.text
     assert [tx[0]["Update"]["Key"]["pk"]["S"] for tx in ddb.txs] == ["EST#b"]
     # the count and the amount reported are only what the sweeper closed
     assert cw.metrics == {"SweptEstimates": 1, "SweptEstimateUSD": 0.5}
@@ -221,6 +228,7 @@ def test_a_conflict_is_not_a_settlement_the_estimate_waits_for_the_next_run(monk
     with caplog.at_level("INFO"):
         mod.handler({}, None)
     # nothing written for it, tried once, the rest of the page still swept
+    assert ddb.attempts == ["EST#held", "EST#b"]
     assert [tx[0]["Update"]["Key"]["pk"]["S"] for tx in ddb.txs] == ["EST#b"]
     assert cw.metrics == {"SweptEstimates": 1, "SweptEstimateUSD": 0.5}
     assert "EST#held not swept: conflict" in caplog.text

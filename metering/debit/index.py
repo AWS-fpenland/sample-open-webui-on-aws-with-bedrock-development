@@ -572,11 +572,10 @@ def _resolve_limits(sub: str) -> tuple[float, float]:
 # Tries of the threshold stamp: the first, and one more each time DynamoDB
 # refuses it because a transaction (an admission, another settlement, the
 # sweeper, a reset) holds the counter. Before each further try it waits a
-# random time up to STAMP_BACKOFF_S, doubled each time, never more than
-# STAMP_BACKOFF_MAX_S, as the interceptor does for its own writes.
+# random time up to STAMP_BACKOFF_S, doubled each time (0.16 s before the
+# last), as the interceptor does for its own writes.
 STAMP_ATTEMPTS = 5
 STAMP_BACKOFF_S = 0.02
-STAMP_BACKOFF_MAX_S = 0.25
 
 
 def _stamp_counter(**update):
@@ -590,8 +589,7 @@ def _stamp_counter(**update):
         except ClientError as e:
             if e.response.get("Error", {}).get("Code") != "TransactionConflictException" or attempt + 1 == STAMP_ATTEMPTS:
                 raise
-        ceiling = min(STAMP_BACKOFF_MAX_S, STAMP_BACKOFF_S * 2 ** attempt)
-        time.sleep(random.uniform(0, ceiling))  # nosec B311 — jitter, not a secret
+        time.sleep(random.uniform(0, STAMP_BACKOFF_S * 2 ** attempt))  # nosec B311 — jitter, not a secret
 
 
 def _threshold_check(sub: str, window: str):

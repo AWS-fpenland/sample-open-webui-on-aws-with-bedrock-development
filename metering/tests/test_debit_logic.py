@@ -490,6 +490,7 @@ def _hold_stamp(table, monkeypatch, times, code="TransactionConflictException"):
 
     monkeypatch.setattr(table, "update_item", update_item)
     monkeypatch.setattr(debit.time, "sleep", waits.append)
+    monkeypatch.setattr(debit.random, "uniform", lambda low, high: (low, high))
     return tries, waits
 
 
@@ -503,7 +504,8 @@ def test_threshold_stamp_refused_for_a_transactions_hold_is_tried_again(table, m
     c = table.counter()
     assert c["hard_limit_usd"] == 5.0 and c["soft_limit_usd"] == 4.0  # stamped by the third try
     assert c["used_usd"] == pytest.approx(USD)
-    assert len(waits) == 2 and 0 <= waits[0] <= 0.02 and 0 <= waits[1] <= 0.04
+    # a random wait before each further try, its ceiling doubled each time
+    assert waits == [(0, 0.02), (0, 0.04)]
 
 
 def test_threshold_stamp_held_through_every_try_is_left_to_the_next_settlement(table, monkeypatch, caplog):
@@ -513,7 +515,7 @@ def test_threshold_stamp_held_through_every_try_is_left_to_the_next_settlement(t
         debit.handler(_usage(), None)  # the settlement stands and the invocation does not fail
 
     assert len(tries) == debit.STAMP_ATTEMPTS == 5
-    assert len(waits) == 4 and max(waits) <= debit.STAMP_BACKOFF_MAX_S  # none after the last try
+    assert waits == [(0, 0.02), (0, 0.04), (0, 0.08), (0, 0.16)]  # none after the last try
     c = table.counter()
     assert c["used_usd"] == pytest.approx(USD) and "hard_limit_usd" not in c
     assert "threshold check found the counter busy for alice" in caplog.text

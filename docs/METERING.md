@@ -731,8 +731,12 @@ afterwards. A reset does not clear it. Until that month ends, admission's
 condition on open estimates (`est_usd` below the room that recorded spend
 leaves under the hard limit) leaves that much of the user's open estimates
 uncounted. The check on recorded spend is not affected (it counts a negative
-`est_usd` as 0), and the next month's counter is new. No writer of this
-version makes `est_usd` negative.
+`est_usd` as 0), and the next month's counter is new. In this version one
+write can still make `est_usd` negative: a settlement takes the estimate it
+matched off the counter of the month of its usage event, so an estimate made
+in a month's last moments whose reply ends in the next month is subtracted
+from the new month's counter, which never held it (the old month's counter
+keeps it).
 
 The reset reads the OPEN estimates of every user (they share one index
 partition) to the end before it writes anything, with no page bound: a read
