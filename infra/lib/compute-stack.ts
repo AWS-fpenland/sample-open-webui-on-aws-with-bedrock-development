@@ -340,9 +340,9 @@ export class ComputeStack extends cdk.Stack {
         OAUTH_AUTO_REDIRECT: 'true',
         ENABLE_LOGIN_FORM: 'false',
         // Sign-in stays on. With WEBUI_AUTH off the application signs every
-        // visitor in as an administrator, and refuses to start that way on a
-        // database that already has users. Fixed here so no operator setting
-        // can change it.
+        // visitor in as an administrator, and on a database that already has
+        // users it refuses sign-in. Fixed here so no operator setting can
+        // change it.
         WEBUI_AUTH: 'true',
         // Encrypt tool/function valve values at rest (Fernet keyed off
         // WEBUI_SECRET_KEY). Existing plaintext valve rows stay readable
