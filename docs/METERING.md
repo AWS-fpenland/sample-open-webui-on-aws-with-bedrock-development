@@ -56,6 +56,9 @@ Do **not** treat it as:
 ![Optional metering lifecycle showing real-time admission, asynchronous settlement, pricing coverage, estimate recovery, operator controls, and assurance signals.](images/metering-flow-dark.svg#gh-dark-mode-only)
 
 The editable source is [`diagrams/metering-flow.mmd`](diagrams/metering-flow.mmd).
+The picture draws the estimate and the RPM tick as a step after the decision.
+They are the decision: one conditional write, described under
+[What happens before a request](#what-happens-before-a-request).
 This is a mechanism sequence; the canonical system topology remains in the
 [gateway guide](GATEWAY_INTEGRATION_GUIDE.md#canonical-architecture).
 
@@ -80,8 +83,8 @@ Default interceptor values are:
 | Hard limit | USD 5 per user/month | A request is denied when previously recorded `used_usd + max(est_usd, 0)` is already at or above the limit. The check and the request's own estimate are one write, so of requests that arrive together only those that find room are admitted. The counter can pass the limit by at most one request's estimate. |
 | Soft limit | USD 4 | The seeded Open WebUI filter can show a throttled warning toast from the user's counter snapshot. |
 | Request rate | 30 requests/minute | Per-user UTC-minute bucket. The bucket is counted only while it is under the rate, in the same write as the estimate: requests that arrive together cannot pass it. |
-| Output clamp | 8,192 tokens | Applied to the lane's output-token field (`max_tokens`; `max_output_tokens` on Responses) before forwarding. An absent field is set to the clamp and a larger value is lowered to it. A value that is not a positive integer is refused (`output_tokens` below). The estimate is priced at the value that is forwarded. |
-| Store-degradation grace | 10 requests per user, per container, per 5-minute window | While the quota store fails (the read, or the admission write for a cause that is not one of its own conditions), each Lambda container forwards this many requests per user and window. In ENFORCE mode it then answers 503 until its window resets. The count is per container: every concurrent container has its own, so scale-out multiplies it. `GRACE_REQUESTS=0` means no grace. |
+| Output clamp | 8,192 tokens | Applied to the lane's output-token field (`max_tokens`; `max_output_tokens` on Responses) before forwarding. An absent or `null` field is set to the clamp and a larger value is lowered to it. A whole number written as `256.0` is forwarded as `256`. A value that is not a positive integer is refused (`output_tokens` below). The estimate is priced at the value that is forwarded. |
+| Store-degradation grace | 10 requests per user, per container, per 5-minute window | While the quota store fails (the read, or the admission write for a cause that is not one of its own conditions or a conflict with another write), each Lambda container forwards this many requests per user and window, without an estimate (after a failed write, with the clamp, the usage option and the attribution header of an admitted request). In ENFORCE mode it then answers 503 until its window resets. The count is per container: every concurrent container has its own, so scale-out multiplies it. `GRACE_REQUESTS=0` means no grace. |
 
 A hard or RPM value at or below zero disables that check.
 
@@ -112,8 +115,7 @@ The decision uses what is **already recorded**: a request that crosses the
 limit is admitted, and the next request sees the updated counter and is
 denied. Requests that arrive together are decided one after another by the
 store, so those that find no room, or no place in the minute's bucket, get the
-429 where they would otherwise have passed on a stale read. The overshoot is
-at most one request's estimate. The estimate is conservative bookkeeping, not
+429. The overshoot is at most one request's estimate. The estimate is conservative bookkeeping, not
 provider tokenization.
 
 When another write to the same counter (another admission, a settlement, the
@@ -123,14 +125,18 @@ conflict. A request still contended after the last try is refused with 429
 (`contention` below) and nothing is written: it is the user's own traffic that
 kept the counter busy, so it gets no store-degradation grace.
 
-A gateway retry of an admitted request (same subject, same body, same UTC
-minute) names the same estimate: nothing is added to the counter, the bucket is
-counted in a step of its own, and the request is forwarded, unless the counter
-is by then at the limit or the bucket full.
+The estimate is keyed by subject, body and UTC minute. A request with the same
+three is taken for a gateway retry of the one already admitted and names the
+same estimate: nothing is added to the counter, the bucket is counted in a
+step of its own, and the request is forwarded, unless the counter is by then
+at the limit or the bucket full. A user who sends the same body again within
+the minute is counted the same way: one estimate, one more in the bucket, and
+each call's actual usage settled when it is reported.
 
 The admission path makes two DynamoDB calls for an admitted request (the read
 and the transaction), three for a gateway retry, and one more for each further
-try. The price rows are a third read once per model and container every five
+try. In OBSERVE mode a request that ENFORCE would refuse at the write is
+written with a second transaction. The price rows are a third read once per model and container every five
 minutes. A transactional write costs twice the write units of a plain one, and
 a strongly consistent read twice the read units.
 
@@ -143,8 +149,10 @@ for every Open WebUI release and all three lanes.
 
 On the three inference paths (`/chat/completions`, `/responses`, `/messages`),
 ENFORCE mode forwards a request only after the steps above, with its estimate
-written. One that cannot be metered is refused with an OpenAI-shaped JSON error. Apart from `contention`, none of these answers is a 429, and none says what
-failed; the cause is the `Reason`
+written; the one exception is the store-degradation grace in the limits table.
+One that cannot be metered is refused with an OpenAI-shaped JSON error. Only
+`quota`, `rate` and `contention` are answered 429; the other answers do not
+say what failed. The cause is the `Reason`
 dimension of the `Metering/DenyDecisions` metric (with `Mode`) and the `reason`
 field of the interceptor's decision log line.
 
@@ -159,7 +167,7 @@ field of the interceptor's decision log line.
 | `no_key_url` | The interceptor has no `JWKS_URL` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `key_fetch` | The signing keys were needed and could not be read from `JWKS_URL` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `no_table` | The interceptor has no `TABLE` | 503 `metering_unavailable`, `Retry-After: 60` |
-| `store` | The read of the quota state, or the admission write, fails for a cause that is not a limit, and the container's grace for that user is spent | 503 `metering_unavailable`, `Retry-After: 60` |
+| `store` | The read of the quota state, or the admission write, fails for a cause that is not one of its own conditions or a conflict with another write, and the container's grace for that user is spent | 503 `metering_unavailable`, `Retry-After: 60` |
 | `body` | The body is absent or is not a JSON object | 400 `invalid_request_body` |
 | `output_tokens` | The lane's output-token field is present and is not a positive integer (negative, zero, a fraction, text, a boolean, a list) | 400 `invalid_output_tokens` |
 | `internal` | Any other error in the interceptor (a stored policy value or a request field it cannot use, for example), or an event it cannot read | 500 `internal_error`, one fixed body with no error text |
@@ -394,7 +402,7 @@ until its manifest is cleaned up.
 | No locally verified subject (no token, no key URL, keys unreadable, token does not verify, no `sub`) | ENFORCE refuses (401 or 503 by cause); OBSERVE forwards and logs the decision; both emit `DenyDecisions` with the cause as `Reason`. AgentCore remains the upstream JWT authorizer | That the interceptor is the authorizer, or that a key-read outage leaves chat available in ENFORCE |
 | No metering table configured | ENFORCE refuses with 503; OBSERVE forwards and logs the decision | Availability of chat in ENFORCE without the table |
 | Body absent or not a JSON object, or the lane's output-token field not a positive integer | ENFORCE refuses with 400; OBSERVE forwards and logs the decision | Validation of the other fields inside a JSON object |
-| DynamoDB failure on the admission path (the read, or the write for a cause that is not a limit) | Requests pass within the grace budget (per user and per container), as they came and without an estimate; ENFORCE returns 503 after that container's budget is exhausted; OBSERVE keeps forwarding | Permanent fail-open or one account-wide grace count |
+| DynamoDB failure on the admission path (the read, or the write for a cause that is not one of its own conditions or a conflict with another write) | Requests pass within the grace budget (per user and per container) without an estimate: as they came after a failed read, as an admitted request is forwarded after a failed write; ENFORCE returns 503 after that container's budget is exhausted; OBSERVE keeps forwarding | Permanent fail-open or one account-wide grace count |
 | Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text; OBSERVE forwards and logs the decision | That the cause is visible to the caller; it is in the function's log |
 | Pricing read, metric, or filter failure | Logs/signals and preserves chat, in both modes: a failed price read estimates the request at $0 | Complete accounting for the affected request |
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |

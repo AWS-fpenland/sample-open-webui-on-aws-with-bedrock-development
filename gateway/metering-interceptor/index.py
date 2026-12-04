@@ -578,6 +578,19 @@ def _rate_error(rpm_limit: int) -> dict:
     }
 
 
+def _error_code(e: Exception) -> str:
+    resp = getattr(e, "response", None)
+    err = resp.get("Error") if isinstance(resp, dict) else None
+    return str(err.get("Code", "")) if isinstance(err, dict) else ""
+
+
+def _backoff(attempt: int) -> None:
+    """The wait after a conflict; none after the last try."""
+    if attempt + 1 < ADMIT_ATTEMPTS:
+        ceiling = min(ADMIT_BACKOFF_MAX_S, ADMIT_BACKOFF_S * 2 ** attempt)
+        time.sleep(random.uniform(0, ceiling))  # nosec B311 — jitter, not a secret
+
+
 def _reserve(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: int,
              now: int, limits: bool = True) -> dict | None:
     """Admit the request and record its estimate, as one write. Returns None
@@ -612,9 +625,7 @@ def _reserve(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: in
             raise StoreError("TransactionCanceled:" + ",".join(sorted(set(codes))))
         if "TransactionConflict" in codes:
             # another transaction holds one of the three items: wait, try again
-            if attempt + 1 < ADMIT_ATTEMPTS:
-                ceiling = min(ADMIT_BACKOFF_MAX_S, ADMIT_BACKOFF_S * 2 ** attempt)
-                time.sleep(random.uniform(0, ceiling))  # nosec B311 — jitter, not a secret
+            _backoff(attempt)
             continue
         if codes[1] == "ConditionalCheckFailed":
             # the counter moved, or has no room: decide again on what it holds now
@@ -628,6 +639,10 @@ def _reserve(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: in
         except ddb.exceptions.ConditionalCheckFailedException:
             return _rate_error(rpm_limit)
         except Exception as e:  # noqa: BLE001
+            if _error_code(e) == "TransactionConflictException":
+                # another request's admission holds the bucket: wait, try again
+                _backoff(attempt)
+                continue
             raise StoreError(e.__class__.__name__) from None
         return None
     raise Contended()
@@ -699,7 +714,7 @@ def _handle(event):
     headers = {k.lower(): v for k, v in (req.get("headers") or {}).items()}
 
     # 1. the lane is decided once, here; a path that names one is never
-    # answered as anything else, whatever its query string ends with
+    # answered as anything else
     lane = _lane(path)
 
     # 2. models listing: capability filter (NEVER quota-blocked — discovery stays up)
@@ -756,6 +771,7 @@ def _handle(event):
     now = int(time.time())
     window = time.strftime("%Y-%m", time.gmtime(now))
 
+    forward = None  # the rewritten request, once it is built
     try:
         try:
             items = _read_state(sub, window)
@@ -770,10 +786,14 @@ def _handle(event):
         # estimate behind.
         parsed = _mutate_request(parsed, lane, out_tokens)
         out_headers = _project_header(lane, claims)
+        forward = {"body": _encode_body(parsed, was_b64)}
+        if out_headers:
+            forward["headers"] = out_headers
 
         deny_body = _reserve(est_item, counter, hard, rpm_limit, now)
         if deny_body and ENFORCE_MODE != "ENFORCE":
-            # OBSERVE refuses nothing and still records what it forwards
+            # OBSERVE refuses nothing: the estimate of a request over a limit
+            # is recorded too
             _reserve(est_item, counter, hard, rpm_limit, now, limits=False)
     except Contended:
         # the caller's own requests (or their settlements) kept the counter
@@ -790,7 +810,11 @@ def _handle(event):
         log.warning(f"quota check degraded for {sub} ({e}); grace {n}/{GRACE_REQUESTS}")
         if n > GRACE_REQUESTS:
             return _refuse("store", req, path, sub)
-        return _passthrough(req)
+        if forward is None:  # the read failed: forwarded as it came
+            return _passthrough(req)
+        # the write failed: forwarded as an admitted request is (clamp, usage
+        # option, attribution header), without its estimate
+        return {"interceptorOutputVersion": "1.0", "http": {"transformedGatewayRequest": forward}}
 
     allowed = deny_body is None
     rate = not allowed and deny_body["error"]["code"] == "rate_limit_exceeded"
@@ -809,10 +833,7 @@ def _handle(event):
             return _short_circuit(429, deny_body, hdrs)
         # OBSERVE mode: log-only, forward
 
-    out = {"body": _encode_body(parsed, was_b64)}
-    if out_headers:
-        out["headers"] = out_headers
-    return {"interceptorOutputVersion": "1.0", "http": {"transformedGatewayRequest": out}}
+    return {"interceptorOutputVersion": "1.0", "http": {"transformedGatewayRequest": forward}}
 
 
 def _unhandled(event):

@@ -74,6 +74,7 @@ class FakeDdb:
         self.fail = False
         self.calls: list = []          # operation names, in order
         self.before_transact = None    # called with the items of each transact_write_items
+        self.consistent_reads = []     # ConsistentRead of each batch_get_item
 
     def _k(self, key):
         return (key["pk"]["S"], key["sk"]["S"])
@@ -83,6 +84,7 @@ class FakeDdb:
         if self.fail:
             raise RuntimeError("store down")
         (table, spec), = RequestItems.items()
+        self.consistent_reads.append(spec.get("ConsistentRead"))
         found = [dict(self.items[self._k(k)]) for k in spec["Keys"] if self._k(k) in self.items]
         return {"Responses": {table: found}}
 
@@ -282,7 +284,7 @@ def test_under_quota_forwards_with_mutations_and_floor_debit():
     assert body["max_tokens"] == 8192
     # project header injected per group map
     assert r["http"]["transformedGatewayRequest"]["headers"]["OpenAI-Project"] == "proj_eng"
-    # floor debit estimate written OPEN, priced from the CATALOG row and keyed
+    # estimate written OPEN, priced from the CATALOG row and keyed
     # by the parsed model id (same key the debit Lambda settles under)
     ests = [v for (pk, sk), v in ddb.items.items() if pk.startswith("EST#")]
     assert len(ests) == 1 and ests[0]["state"]["S"] == "OPEN"
@@ -818,6 +820,7 @@ def test_admission_is_one_read_and_one_write():
     r = mod.lambda_handler(gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt()), None)
     assert "transformedGatewayRequest" in r["http"]
     assert ddb.calls == ["batch_get_item", "transact_write_items"]
+    assert ddb.consistent_reads[-1] is True  # the counter as it is, not as a replica had it
     est, = _rows(ddb, "EST#")
     assert _counter(ddb)["est_usd"]["N"] == repr(float(est["usd"]["N"]))
     assert _rows(ddb, "RPM#")[0]["n"]["N"] == "1"
@@ -903,10 +906,11 @@ def test_open_estimates_below_zero_count_as_zero_in_the_write_too():
     assert _status(r) == 429
 
 
-def test_a_hard_limit_of_zero_or_less_is_no_limit():
+@pytest.mark.parametrize("hard", ["0", "-1"])
+def test_a_hard_limit_of_zero_or_less_is_no_limit(hard):
     ddb = FakeDdb()
     _seed_counter(ddb, used="100")
-    mod = load_interceptor(ddb, HARD_DEFAULT_USD="0")
+    mod = load_interceptor(ddb, HARD_DEFAULT_USD=hard)
     seen = []
     ddb.before_transact = seen.append
     r = mod.lambda_handler(gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt()), None)
@@ -1050,14 +1054,146 @@ def test_requests_racing_at_the_rate_limit_only_the_one_that_fits_is_admitted():
     assert _rows(ddb, "RPM#")[0]["n"]["N"] == "1"
 
 
-def test_a_rate_limit_of_zero_or_less_is_no_limit():
+@pytest.mark.parametrize("rpm", ["0", "-1"])
+def test_a_rate_limit_of_zero_or_less_is_no_limit(rpm):
     ddb = FakeDdb()
     minute = time.strftime("%Y%m%d%H%M", time.gmtime())
     ddb.items[(f"RPM#user-1#{minute}", "RPM")] = {
         "pk": {"S": f"RPM#user-1#{minute}"}, "sk": {"S": "RPM"}, "n": {"N": "500"}}
-    mod = load_interceptor(ddb, RPM_LIMIT_DEFAULT="0")
+    mod = load_interceptor(ddb, RPM_LIMIT_DEFAULT=rpm)
     r = mod.lambda_handler(gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt()), None)
     assert "transformedGatewayRequest" in r["http"] and _rows(ddb, "RPM#")[0]["n"]["N"] == "501"
+
+
+def test_the_users_own_policy_sets_both_limits_of_the_write():
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    ddb.items[("POLICY#DEFAULT", "POLICY")] = {
+        "pk": {"S": "POLICY#DEFAULT"}, "sk": {"S": "POLICY"},
+        "hard_limit_usd": {"N": "50"}, "rpm_limit": {"N": "50"}}
+    ddb.items[("POLICY#USER#user-1", "POLICY")] = {
+        "pk": {"S": "POLICY#USER#user-1"}, "sk": {"S": "POLICY"},
+        "hard_limit_usd": {"N": "2"}, "rpm_limit": {"N": "7"}}
+    _seed_counter(ddb, used="0.5")
+    mod = load_interceptor(ddb)
+    seen = []
+    ddb.before_transact = seen.append
+    r = mod.lambda_handler(gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt()), None)
+    assert "transformedGatewayRequest" in r["http"]
+    _put, counter, bucket = seen[0]
+    assert counter["Update"]["ExpressionAttributeValues"][":room"] == {"N": "1.5"}
+    assert bucket["Update"]["ExpressionAttributeValues"][":lim"] == {"N": "7"}
+    # another user is on the default policy
+    seen.clear()
+    mod.lambda_handler(gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt(sub="user-2")), None)
+    assert seen[0][1]["Update"]["ExpressionAttributeValues"][":room"] == {"N": "50"}
+    assert seen[0][2]["Update"]["ExpressionAttributeValues"][":lim"] == {"N": "50"}
+
+
+def test_the_same_body_from_two_users_is_two_estimates():
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    mod = load_interceptor(ddb)
+    for sub in ("user-1", "user-2"):
+        r = mod.lambda_handler(gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt(sub=sub)), None)
+        assert "transformedGatewayRequest" in r["http"]
+    assert sorted(e["sub"]["S"] for e in _rows(ddb, "EST#")) == ["user-1", "user-2"]
+    assert float(_counter(ddb, "user-1")["est_usd"]["N"]) > 0 and float(_counter(ddb, "user-2")["est_usd"]["N"]) > 0
+    assert "update_item" not in ddb.calls  # neither was taken for a retry of the other
+
+
+def test_the_same_request_in_another_minute_is_another_estimate():
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    mod = load_interceptor(ddb)
+    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
+    start = time.time()
+    start -= start % 60
+    with mock.patch.object(mod.time, "time", return_value=start + 5):
+        mod.lambda_handler(ev, None)
+        mod.lambda_handler(ev, None)   # the same minute: the same estimate
+    assert len(_rows(ddb, "EST#")) == 1
+    with mock.patch.object(mod.time, "time", return_value=start + 65):
+        r = mod.lambda_handler(ev, None)
+    assert "transformedGatewayRequest" in r["http"] and len(_rows(ddb, "EST#")) == 2
+
+
+def test_a_request_with_no_room_and_no_place_in_the_bucket_gets_the_quota_answer():
+    """Both of the write's conditions fail at once: the counter is decided first."""
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    _seed_counter(ddb, used="4.9999")
+    mod = load_interceptor(ddb, RPM_LIMIT_DEFAULT="1")
+    inner = _arrives_with(ddb, mod, [gw_event("/v1/chat/completions", _other_body(), mint_jwt())])
+    outer = mod.lambda_handler(gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt()), None)
+    assert "transformedGatewayRequest" in inner[0]["http"]
+    assert _status(outer) == 429 and _resp_body(outer)["error"]["code"] == "quota_exceeded"
+    assert len(_rows(ddb, "EST#")) == 1 and _rows(ddb, "RPM#")[0]["n"]["N"] == "1"
+
+
+def test_a_counter_removed_between_the_read_and_the_write_is_decided_as_empty():
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    _seed_counter(ddb, used="1")
+    mod = load_interceptor(ddb)
+    window = time.strftime("%Y-%m", time.gmtime())
+    once = [True]
+
+    def removed(_tx):
+        if once.pop() if once else False:
+            del ddb.items[(f"USE#user-1#{window}", "COUNTER")]
+    ddb.before_transact = removed
+    r = mod.lambda_handler(gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt()), None)
+    assert "transformedGatewayRequest" in r["http"]
+    assert ddb.calls.count("transact_write_items") == 2 and ddb.calls.count("batch_get_item") == 2  # price, state
+    assert "used_usd" not in _counter(ddb) and float(_counter(ddb)["est_usd"]["N"]) > 0
+
+
+def test_a_gateway_retry_that_finds_the_bucket_full_at_its_own_step_is_refused():
+    """The bucket fills between the cancelled write and the retry's own tick."""
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb, RPM_LIMIT_DEFAULT="2")
+    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
+    assert "transformedGatewayRequest" in mod.lambda_handler(ev, None)["http"]
+    tick = ddb.update_item
+
+    def fills_first(**kw):
+        ddb.items[ddb._k(kw["Key"])]["n"] = {"N": "2"}
+        return tick(**kw)
+    with mock.patch.object(ddb, "update_item", side_effect=fills_first):
+        r = mod.lambda_handler(ev, None)
+    assert _status(r) == 429 and _resp_body(r)["error"]["code"] == "rate_limit_exceeded"
+    assert _rows(ddb, "RPM#")[0]["n"]["N"] == "2" and len(_rows(ddb, "EST#")) == 1
+
+
+class _TickConflict(Exception):
+    response = {"Error": {"Code": "TransactionConflictException"}}
+
+
+def test_a_gateway_retry_whose_tick_meets_another_admission_is_tried_again():
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb)
+    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
+    mod.lambda_handler(ev, None)
+    with mock.patch.object(ddb, "update_item", side_effect=[_TickConflict(), mock.DEFAULT]) as upd, \
+            mock.patch.object(mod.time, "sleep") as sleep:
+        upd.return_value = {}
+        r = mod.lambda_handler(ev, None)
+    assert "transformedGatewayRequest" in r["http"] and sleep.call_count == 1
+    assert upd.call_count == 2 and _degraded_reasons(mod) == []
+    assert len(_rows(ddb, "EST#")) == 1
+
+
+def test_a_gateway_retry_whose_tick_always_meets_another_admission_is_contended():
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb)
+    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
+    mod.lambda_handler(ev, None)
+    with mock.patch.object(ddb, "update_item", side_effect=_TickConflict()) as upd, \
+            mock.patch.object(mod.time, "sleep"):
+        r = mod.lambda_handler(ev, None)
+    assert _status(r) == 429 and _resp_body(r)["error"]["code"] == "too_many_concurrent_requests"
+    assert upd.call_count == mod.ADMIT_ATTEMPTS and _degraded_reasons(mod) == []
 
 
 def test_observe_still_records_a_request_it_would_have_refused():
@@ -1097,7 +1233,10 @@ def test_enforce_forwards_a_failed_admission_write_within_the_grace_then_refuses
     ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
     with _write_fails(ddb, how):
         results = [mod.lambda_handler(ev, None) for _ in range(3)]
-    assert _forwarded_untouched(results[0], ev) and _forwarded_untouched(results[1], ev)
+    # within the grace: forwarded as an admitted request is, without its estimate
+    admitted = load_interceptor(FakeDdb()).lambda_handler(ev, None)
+    assert results[0] == admitted and results[1] == admitted
+    assert _req_body(results[0])["max_tokens"] == 8192
     assert _status(results[2]) == 503
     assert _resp_body(results[2])["error"]["code"] == "metering_unavailable"
     assert _degraded_reasons(mod) == ["store"] * 3 and _deny_reasons(mod) == [("ENFORCE", "store")]
@@ -1110,8 +1249,10 @@ def test_observe_forwards_a_failed_admission_write_past_the_grace():
     ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
     with _write_fails(ddb, "the call raises"):
         results = [mod.lambda_handler(ev, None) for _ in range(3)]
-    assert all(_forwarded_untouched(r, ev) for r in results)
+    assert all("transformedGatewayRequest" in r["http"] for r in results)
+    assert _forwarded_untouched(results[2], ev)  # past the grace: as it came
     assert _degraded_reasons(mod) == ["store"] * 3 and _deny_reasons(mod) == [("OBSERVE", "store")]
+    assert _no_state_written(ddb)
 
 
 def test_a_failed_rate_tick_on_a_gateway_retry_is_a_store_failure():
