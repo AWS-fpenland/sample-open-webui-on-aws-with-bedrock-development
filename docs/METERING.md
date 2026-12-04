@@ -240,6 +240,13 @@ adds:
 - `OpenAI-Project` for Chat Completions/Responses; or
 - `anthropic-workspace-id` for Messages.
 
+Projects can be archived but not deleted, and an archived project refuses
+inference. Deleting the Gateway stack archives only the projects it names
+exactly (the environment prefix plus each configured group, and the catch-all);
+any other project is left as it is, whatever its name starts with. Removing a
+group from the configuration leaves that group's project active and names it in
+the provisioner's log; archive it yourself once nothing sends its id.
+
 This creates an attribution path, not an automatic finance guarantee. Activate
 the project cost-allocation tags in Billing, account for propagation delay and
 non-retroactivity, and validate the resulting CUR/Cost Explorer dimensions.
