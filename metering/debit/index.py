@@ -16,6 +16,13 @@ a crash between them cannot drop or double-apply a debit. Group rollups are
 NOT in the transaction (hot-partition risk) — the rollup Lambda builds them
 from this table's DynamoDB Stream.
 
+An event's `input_tokens` is its whole input. `cached_tokens` of it were read
+from a prompt cache and `cache_write_tokens` written to one, and each of the
+three parts has its rate: `input`, `cache_read`, and the write rate of the
+lifetime the lane writes with. The ledger row keeps the whole input in
+`tokens_in`, the parts in `tokens_cached` and `tokens_cache_write`, and the
+rate each was charged at.
+
 Idempotency key preference (design §4.1): provider response id →
 (chat_id, message_id) → caller-supplied estimate key.
 
@@ -130,6 +137,51 @@ def _metric(name: str, value: float = 1, unit: str = "Count", dims: dict | None 
         log.warning(f"metric {name} failed: {e}")
 
 
+def _event_count(detail: dict, name: str) -> int:
+    return max(0, int(detail.get(name) or 0))
+
+
+def _input_classes(detail: dict) -> tuple[int, int, int]:
+    """(whole input, read from a cache, written to a cache) of an event. The
+    two cache counts are parts of the whole. An event whose cache counts
+    exceed its input cannot be split: its whole input is charged at the input
+    rate, and one line says so."""
+    whole = _event_count(detail, "input_tokens")
+    read = _event_count(detail, "cached_tokens")
+    written = _event_count(detail, "cache_write_tokens")
+    if read + written > whole:
+        log.warning(
+            f"cache counts exceed the input ({read} read + {written} written > {whole}) for model "
+            f"{str(detail.get('model', 'unknown'))[:128]}; the whole input is charged at the input rate"
+        )
+        return whole, 0, 0
+    return whole, read, written
+
+
+def _cache_rate(entry: dict, direction: str, res_in, **where):
+    """(rate result, priced from the input rate) of a cache direction.
+
+    The resolver's chain: the direction, for a write lifetime the undated
+    write rate, then `input`. An operator's override is flat per direction and
+    the resolver reads it for the asked direction alone, so a lifetime would
+    not take the operator's undated write rate, and a model whose input is
+    overridden and whose cache direction is not would take the published
+    cache rate, or none at all. The chain is therefore followed in the
+    override first: a cache count the override does not name is charged at
+    the override's undated write rate where it is a write and there is one,
+    otherwise at the override's input rate where there is one.
+    """
+    res = resolve_rate(entry, direction, **where)
+    if res.source != "override":
+        if direction.startswith("cache_write_"):
+            undated = resolve_rate(entry, "cache_write", **where)
+            if undated.source == "override":
+                return undated, False
+        if res_in.source == "override":
+            return res_in, True
+    return res, res.matched_direction == "input"
+
+
 def _settle(detail: dict):
     sub = detail.get("sub", "unknown")
     ts = int(detail.get("ts", time.time()))
@@ -142,29 +194,50 @@ def _settle(detail: dict):
     model, routing = ref.key, ref.routing
     tier = detail.get("tier", "standard")
     context = detail.get("context", "default")
-    tin = int(detail.get("input_tokens", 0))
-    tout = int(detail.get("output_tokens", 0))
-    tcached = int(detail.get("cached_tokens", 0))
+    # tin is the whole input; tcached of it was read from a cache and
+    # twritten written to one
+    tin, tcached, twritten = _input_classes(detail)
+    tout = _event_count(detail, "output_tokens")
 
     entry = _catalog_entry(model)
     res_in = resolve_rate(entry, "input", tier=tier, routing=routing, context=context)
     res_out = resolve_rate(entry, "output", tier=tier, routing=routing, context=context)
     rin, rout = res_in.per_token(), res_out.per_token()
-    unpriced = rin is None or rout is None
-    usd = 0.0 if unpriced else round(tin * rin + tout * rout, 8)
+    # A cache direction is resolved only for a count that is charged. A write
+    # is priced at the lifetime the lane writes with: 5 minutes for a Claude
+    # model (the Messages API's default), 30 minutes for any other. A lifetime
+    # the catalog does not hold takes the undated write rate, which is that
+    # rate and no substitution; a cache count priced at the input rate is one.
+    where = {"tier": tier, "routing": routing, "context": context}
+    used = [res_in, res_out]
+    from_input = False
+    rread = rwrite = None
+    if tcached:
+        res_read, at_input = _cache_rate(entry, "cache_read", res_in, **where)
+        rread, from_input = res_read.per_token(), from_input or at_input
+        used.append(res_read)
+    if twritten:
+        write_direction = "cache_write_5m" if model.startswith("anthropic.") else "cache_write_30m"
+        res_write, at_input = _cache_rate(entry, write_direction, res_in, **where)
+        rwrite, from_input = res_write.per_token(), from_input or at_input
+        used.append(res_write)
+    unpriced = any(res.per_token() is None for res in used)
+    tplain = tin - tcached - twritten
+    usd = 0.0 if unpriced else round(
+        tplain * rin + tcached * (rread or 0) + twritten * (rwrite or 0) + tout * rout, 8)
     # pricing source drives the ledger's price_source (override|aws-published|unpriced)
     price_source = "unpriced" if unpriced else (
         res_in.source if res_in.source == res_out.source else res_in.source or res_out.source)
     # the version stamp is the offer version of the row that supplied the rate
     # (or the override stamp) — truthful provenance per row (Requirement 8.3)
     price_version = (res_in.version or res_out.version or "none") if not unpriced else "none"
-    rate_fallback = bool(res_in.fallback or res_out.fallback)
+    rate_fallback = bool(from_input or any(res.routing_fallback or res.tier_fallback for res in used))
     if unpriced:
         _metric("UnpricedModel", dims={"Model": model[:64]})
     else:
-        if res_in.routing_fallback or res_out.routing_fallback:
+        if any(res.routing_fallback for res in used):
             _metric("PricingRoutingFallback", dims={"Model": model[:64]})
-        if res_in.tier_fallback or res_out.tier_fallback:
+        if any(res.tier_fallback for res in used):
             _metric("PricingTierFallback", dims={"Model": model[:64]})
 
     key = _idempotency_key(detail)
@@ -235,6 +308,7 @@ def _settle(detail: dict):
         "tokens_in": {"N": str(tin)},
         "tokens_out": {"N": str(tout)},
         "tokens_cached": {"N": str(tcached)},
+        "tokens_cache_write": {"N": str(twritten)},
         "rate_in": {"N": str(rin or 0)},
         "rate_out": {"N": str(rout or 0)},
         "price_map_version": {"S": price_version},
@@ -246,6 +320,11 @@ def _settle(detail: dict):
         "source": {"S": detail.get("source", "FILTER")},
         "ttl": {"N": str(ts + 15 * 30 * 24 * 3600)},  # ~15 months
     }
+    # the rate of a cache count the row charged
+    if tcached:
+        ledger_item["rate_cache_read"] = {"N": str(rread or 0)}
+    if twritten:
+        ledger_item["rate_cache_write"] = {"N": str(rwrite or 0)}
     if rate_fallback:
         # tier/routing/context substitution occurred — auditable (Req 7.9)
         ledger_item["rate_fallback"] = {"BOOL": True}

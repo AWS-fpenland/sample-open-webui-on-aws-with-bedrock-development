@@ -12,6 +12,14 @@ false drift on slow days):
             "Amazon Bedrock" and any Anthropic legal-entity service names,
             because Claude-on-Bedrock can invoice under the marketplace entity.
 
+Four directions are compared: input, output, cache reads and cache writes. The
+bill has a usage type for each (a write may name its lifetime, and every
+lifetime is added). A ledger row's `tokens_in` is its whole input, and
+`tokens_cached` (reads) and `tokens_cache_write` are parts of it, so the
+metered input is `tokens_in` less the two. A model's drift is over the four
+together; the report also holds, under `directions`, both sides of each
+direction that has tokens on either side.
+
 Publishes Metering/ReconciliationDriftPct per model and an aggregate; the
 alarm thresholds live in the stack (page >5%, floor 100K tokens/day — below
 the floor drift is statistically meaningless; a single aborted stream shows
@@ -38,7 +46,17 @@ ddb = boto3.client("dynamodb")
 ce = boto3.client("ce", region_name="us-east-1")
 cw = boto3.client("cloudwatch")
 
-USAGE_RE = re.compile(r"^[A-Z0-9]+-(?P<model>.+)-mantle-(?P<direction>input|output)-tokens-(?P<tier>[a-z]+)$")
+DIRECTIONS = ("input", "output", "cache_read", "cache_write")
+# A cache write may name its lifetime before the tier.
+USAGE_RE = re.compile(
+    r"^[A-Z0-9]+-(?P<model>.+)-mantle-"
+    r"(?:(?P<direction>input|output|cache-read)-tokens|(?P<write>cache-write)-tokens(?:-(?:1h|30m|5m))?)"
+    r"-(?P<tier>[a-z]+)$"
+)
+
+
+def _no_tokens() -> dict:
+    return {d: 0 for d in DIRECTIONS}
 
 
 def _ledger_sums(day: str) -> dict:
@@ -55,8 +73,15 @@ def _ledger_sums(day: str) -> dict:
             state = it.get("state", {}).get("S", "")
             model = it.get("model", {}).get("S", "unknown")
             if state in ("SETTLED", "SETTLED_AT_ESTIMATE"):
-                agg = sums.setdefault(model, {"input": 0, "output": 0})
-                agg["input"] += int(it.get("tokens_in", {}).get("N", "0"))
+                agg = sums.setdefault(model, _no_tokens())
+                # tokens_in is the whole input; the two cache counts are parts
+                # of it (never more than it, whatever a row says)
+                whole = int(it.get("tokens_in", {}).get("N", "0"))
+                read = min(whole, max(0, int(it.get("tokens_cached", {}).get("N", "0"))))
+                written = min(whole - read, max(0, int(it.get("tokens_cache_write", {}).get("N", "0"))))
+                agg["input"] += whole - read - written
+                agg["cache_read"] += read
+                agg["cache_write"] += written
                 agg["output"] += int(it.get("tokens_out", {}).get("N", "0"))
             else:
                 unsettled_usd += float(it.get("usd", {}).get("N", "0"))
@@ -85,8 +110,8 @@ def _billed_sums(day: str) -> dict:
             if not m:
                 continue
             tokens = int(float(g["Metrics"]["UsageQuantity"]["Amount"]) * 1000)
-            agg = billed.setdefault(m["model"], {"input": 0, "output": 0})
-            agg[m["direction"]] += tokens
+            agg = billed.setdefault(m["model"], _no_tokens())
+            agg[(m["direction"] or m["write"]).replace("-", "_")] += tokens
     return billed
 
 
@@ -108,13 +133,16 @@ def handler(event, context):
     report = {"day": day, "models": {}, "unsettled_usd": round(ledger["unsettled_usd"], 6)}
     total_metered, total_billed = 0, 0
     for model in sorted(set(ledger["models"]) | set(billed)):
-        m = ledger["models"].get(model, {"input": 0, "output": 0})
-        b = billed.get(model, {"input": 0, "output": 0})
-        mt, bt = m["input"] + m["output"], b["input"] + b["output"]
+        m = ledger["models"].get(model, _no_tokens())
+        b = billed.get(model, _no_tokens())
+        mt, bt = sum(m.values()), sum(b.values())
         total_metered += mt
         total_billed += bt
         drift = None if bt == 0 else round(100.0 * (bt - mt) / bt, 2)
-        report["models"][model] = {"metered": mt, "billed": bt, "drift_pct": drift}
+        report["models"][model] = {
+            "metered": mt, "billed": bt, "drift_pct": drift,
+            "directions": {d: {"metered": m[d], "billed": b[d]} for d in DIRECTIONS if m[d] or b[d]},
+        }
         if bt >= FLOOR_TOKENS and drift is not None:
             _metric("ReconciliationDriftPct", abs(drift), {"Model": model[:64]}, "Percent")
 

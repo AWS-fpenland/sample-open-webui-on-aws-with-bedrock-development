@@ -4,7 +4,7 @@
 title: Usage Metering
 id: metering
 description: Captures per-message token usage to the metering EventBridge bus and shows soft-quota warnings. Part of the opt-in metering module (docs/METERING.md); enforcement lives at the gateway, not here.
-version: 1.0.0
+version: 1.1.0
 license: MIT-0
 """
 
@@ -25,10 +25,14 @@ license: MIT-0
 #     the sole enforcement wall (a raise here from a stale snapshot would
 #     outlive operator resets; see 02-DESIGN §4.2 E3).
 #
+# The event's `input_tokens` is the whole input. `cached_tokens` (read from a
+# prompt cache) and `cache_write_tokens` (written to one) are parts of it, and
+# the debit Lambda prices each at its own rate.
+#
 # Failure contract: metering must never break chat. Every code path swallows
 # its own exceptions, logs one line, and increments Metering/CaptureFailures.
 
-__filter_version__ = "1.0.0"
+__filter_version__ = "1.1.0"
 
 import json
 import logging
@@ -46,6 +50,38 @@ except Exception:  # pragma: no cover - boto3 ships in the official image
 
 EVENT_SOURCE = "openwebui.metering"
 EVENT_DETAIL_TYPE = "usage"
+
+
+# Where a usage names the tokens read from a cache and written to one, inside
+# its input: Chat Completions in the first map, Responses in the second (which
+# Open WebUI also copies to the first).
+_DETAIL_MAPS = ("prompt_tokens_details", "input_tokens_details")
+
+
+def _detail_count(usage: dict, name: str) -> int:
+    """The larger of the two maps' counts, never their sum: where both hold a
+    count it is one count, copied."""
+    found = 0
+    for key in _DETAIL_MAPS:
+        held = usage.get(key)
+        if isinstance(held, dict):
+            found = max(found, int(held.get(name) or 0))
+    return found
+
+
+def _input_counts(usage: dict) -> tuple[int, int, int]:
+    """(whole input, read from a cache, written to a cache). The two cache
+    counts are parts of the whole. The Messages names report them beside the
+    input, so they are read only where neither map holds a cache count, and
+    are then added to the input."""
+    whole = max(0, int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0))
+    read = max(0, _detail_count(usage, "cached_tokens"))
+    written = max(0, _detail_count(usage, "cache_write_tokens"))
+    if not read and not written:
+        read = max(0, int(usage.get("cache_read_input_tokens") or 0))
+        written = max(0, int(usage.get("cache_creation_input_tokens") or 0))
+        whole += read + written
+    return whole, read, written
 
 
 class Filter:
@@ -191,6 +227,7 @@ class Filter:
                 usage = msg.get("usage") or {}
                 if not usage:
                     continue
+                whole, read, written = _input_counts(usage)
                 detail = {
                     "sub": self._oauth_sub(user),
                     "user_id": user.get("id") or "unknown",
@@ -207,13 +244,10 @@ class Filter:
                     "message_id": msg.get("id") or "",
                     # provider response id when the app surfaced one (idempotency key #1)
                     "response_id": (usage.get("id") or msg.get("info", {}).get("id") or "") if isinstance(msg.get("info"), dict) else usage.get("id") or "",
-                    "input_tokens": int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0),
+                    "input_tokens": whole,
                     "output_tokens": int(usage.get("completion_tokens") or usage.get("output_tokens") or 0),
-                    "cached_tokens": int(
-                        (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-                        or usage.get("cache_read_input_tokens")
-                        or 0
-                    ),
+                    "cached_tokens": read,
+                    "cache_write_tokens": written,
                     "source": "FILTER",
                     "ts": int(time.time()),
                 }

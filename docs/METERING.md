@@ -167,6 +167,74 @@ same subject and canonical model from a bounded query; concurrent requests can
 associate an event with the wrong same-model estimate even though the actual
 usage still lands once.
 
+### How each token count is priced
+
+A usage event holds four counts. `input_tokens` is the whole input. Two parts
+of it have rates of their own: `cached_tokens`, the tokens read from a prompt
+cache, and `cache_write_tokens`, the tokens written to one. `output_tokens` is
+the output.
+
+| Count | Catalog rate | Where a row has no such rate |
+|---|---|---|
+| Input less the reads and the writes | `input` | The model is unpriced |
+| Cache reads (`cached_tokens`) | `cache_read` | `input` |
+| Cache writes (`cache_write_tokens`) | `cache_write_5m` for a Claude model (a catalog id that starts with `anthropic.`), `cache_write_30m` for any other | `cache_write`, the write rate without a lifetime, then `input` |
+| Output | `output` | The model is unpriced |
+
+A cache rate is looked up only for an event that holds that count. A cache
+count charged at the `input` rate sets `rate_fallback` on the ledger row; a
+write charged at the rate without a lifetime does not. An operator override is
+followed before the published rates: a cache count the override does not name
+is charged at the override's `cache_write` where it is a write and the
+override sets one, otherwise at the override's `input` where it sets one
+(flagged `rate_fallback`). The row's `price_source` is that of its input and
+output rates.
+
+The ledger row keeps the whole input in `tokens_in`, the reads in
+`tokens_cached` and the writes in `tokens_cache_write`, with `rate_in`,
+`rate_out` and, for a count the row charged, `rate_cache_read` and
+`rate_cache_write`. The monthly counter's input count stays the whole input.
+An event whose reads and writes together exceed its input cannot be split: its
+whole input is charged at the `input` rate, its row holds no cache count, and
+the debit function logs one line that starts `cache counts exceed the input`.
+
+Where the filter (1.1.0 and later) takes the counts from:
+
+- Chat Completions and Responses report the cache counts inside the input, in
+  `prompt_tokens_details` or `input_tokens_details`. The filter takes the
+  larger of the two for each count, never their sum.
+- The Messages API reports them beside the input (`cache_read_input_tokens`,
+  `cache_creation_input_tokens`). The Claude pipe (1.1.0 and later) hands Open
+  WebUI the whole input with both counts in `prompt_tokens_details`, taken
+  from the stream's `message_delta` where it holds them and from
+  `message_start` otherwise. For a usage that still carries the Messages names
+  and no cache count in either map, the filter adds them to the input.
+
+Before this, the whole input was charged at the `input` rate and the Claude
+pipe reported no cache count. Nothing is recomputed: a ledger row of before
+has no `tokens_cache_write` and no cache rate. Cache reads are priced from the
+debit function released with filter 1.1.0, whatever filter sent the event;
+cache writes need filter 1.1.0 as well. One exception: filter 1.0.0 sent the
+reads of a usage in the Messages names beside the input, not inside it, so
+such an event or ledger row is read as holding less plain input than it had,
+and one whose reads are above the input it sent is charged whole at the
+`input` rate with the warning line; the Claude pipe before 1.1.0 reported no cache count, so no reply through
+this sample's lanes is such an event. The pipe does not ask for caching: it
+sends no `cache_control`.
+
+Not measured on a deployment: where `cache_write_tokens` sits in the usage of
+Chat Completions on the endpoint; whether the models of the Chat Completions
+and Responses lanes report `cached_tokens` above zero through the gateway. A
+model that reports no cache count is charged as before.
+
+The nightly reconciliation compares four directions with the bill's usage
+types: input (`tokens_in` less the two cache counts), output, cache reads
+(`…-mantle-cache-read-tokens-<tier>`) and cache writes
+(`…-mantle-cache-write-tokens-<tier>`, and the same with a lifetime `-1h-`,
+`-30m-` or `-5m-` before the tier, all added). A model's drift is over the four
+together, and the report holds both sides of each direction that has tokens
+on either side under the model's `directions`.
+
 Ledger rows expire after roughly 15 months. User counters and policies do not
 use the same TTL. Resetting a counter does not delete ledger history or close
 OPEN estimates; it is an enforcement reset, not an accounting correction.
