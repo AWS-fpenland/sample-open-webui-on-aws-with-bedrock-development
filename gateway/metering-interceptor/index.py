@@ -5,7 +5,7 @@ AgentCore Gateway REQUEST interceptor v2 — capability filter + quota enforceme
 
 Superset of gateway/interceptor/index.py (the base sample's models filter),
 installed on the gateway ONLY when the metering module is enabled. Behavior
-per request (design: docs/plans/metering-enforcement/02-DESIGN.md §4.2):
+per request (docs/METERING.md, "Enforcement contract"):
 
   GET …/models            → capability-filtered synthetic list (unchanged)
   POST inference paths    → 1. verify the caller's JWT (JWKS, refresh-on-kid)
@@ -330,7 +330,7 @@ def _decode_body(raw):
     if isinstance(raw, str):
         try:
             return json.loads(raw), False
-        except (ValueError, TypeError):
+        except Exception:  # noqa: BLE001 — not JSON as it stands (nesting too deep included)
             pass
         try:
             return json.loads(base64.b64decode(raw)), True
@@ -389,7 +389,7 @@ def _est_rates(model_raw: str) -> tuple[str, float, float]:
     rin = resolve_rate(entry, "input", routing=ref.routing).per_token() or 0.0
     rout = resolve_rate(entry, "output", routing=ref.routing).per_token() or 0.0
     # §3: an admission estimate that resolves NO rate is visible (metric only —
-    # unpriced admission is still allowed, availability-first posture unchanged).
+    # unpriced admission is still allowed).
     # Bounded to once per model per pricing-cache window so a busy unpriced
     # model cannot turn the admission hot path into a per-request CloudWatch
     # call (adversarial review MINOR-4); the alarmed coverage gauge is the
@@ -415,12 +415,22 @@ def _read_state(sub: str, window: str, minute: str):
     return items
 
 
+class StoreReadError(Exception):
+    """The quota state could not be read."""
+
+
 def _admit(sub: str, groups: list, body_bytes: int, parsed: dict, path: str) -> tuple[bool, dict | None, float]:
-    """Returns (allowed, deny_body_or_None, est_usd)."""
+    """Returns (allowed, deny_body_or_None, est_usd).
+
+    StoreReadError is the one failure the grace budget answers: the read of
+    the quota state. Anything else raised here is not a store failure."""
     now = int(time.time())
     window = time.strftime("%Y-%m", time.gmtime(now))
     minute = time.strftime("%Y%m%d%H%M", time.gmtime(now))
-    items = _read_state(sub, window, minute)
+    try:
+        items = _read_state(sub, window, minute)
+    except Exception as e:  # noqa: BLE001
+        raise StoreReadError(e.__class__.__name__) from None
 
     counter = items.get(f"USE#{sub}#{window}", {})
     used = float(counter.get("used_usd", {}).get("N", "0")) + max(
@@ -463,7 +473,7 @@ def _billing_group(groups: list) -> str:
     return "unassigned"
 
 
-def _floor_debit(sub: str, groups: list, est_usd: float, parsed: dict, path: str, body_hash: str):
+def _floor_debit(sub: str, groups: list, est_usd: float, model_raw: str, path: str, body_hash: str):
     """Idempotent admission estimate + RPM tick. Hash key survives gateway retries."""
     now = int(time.time())
     window = time.strftime("%Y-%m", time.gmtime(now))
@@ -471,7 +481,7 @@ def _floor_debit(sub: str, groups: list, est_usd: float, parsed: dict, path: str
     est_key = hashlib.sha256(f"{sub}#{body_hash}#{minute}".encode()).hexdigest()[:32]
     # EST rows carry the PARSED catalog key so the debit Lambda's estimate
     # match (same sub + model) finds them regardless of gateway/profile prefixes
-    model = parse_model_ref(str(parsed.get("model", ""))).key
+    model = parse_model_ref(model_raw).key
     lane = next((s.strip("/") for s in INFERENCE_SUFFIXES if path.endswith(s)), "unknown")
     billing_group = _billing_group(groups)
     # RPM tick FIRST — every admitted request counts against the rate bucket,
@@ -563,7 +573,9 @@ def _handle(event):
     # 3. inference: identity → table → body → quota → mutate-and-forward.
     # Each step that cannot be taken is a refusal of its own (_refuse).
     sub, groups, claims = "unknown", [], {}
-    token = headers.get("authorization", "").removeprefix("Bearer ").strip()
+    auth = headers.get("authorization")
+    auth = auth.strip() if isinstance(auth, str) else ""
+    token = auth[7:].strip() if auth[:7].lower() == "bearer " else auth
     if not token:
         reason = "no_token"
     elif not JWKS_URL:
@@ -599,7 +611,7 @@ def _handle(event):
 
     try:
         allowed, deny_body, est_usd = _admit(sub, groups, body_bytes, parsed, path)
-    except Exception as e:  # noqa: BLE001 — quota-store degradation: bounded fail-open
+    except StoreReadError as e:  # quota-store degradation: forwarded within the grace budget
         win = int(time.time() // 300)
         if _grace_window[0] != win:
             _grace_window[0] = win
@@ -607,7 +619,7 @@ def _handle(event):
         n = _grace.get(sub, 0) + 1
         _grace[sub] = n
         _metric("DegradedChecks", dims={"Reason": "store"})
-        log.warning(f"quota check degraded for {sub} ({e.__class__.__name__}); grace {n}/{GRACE_REQUESTS}")
+        log.warning(f"quota check degraded for {sub} ({e}); grace {n}/{GRACE_REQUESTS}")
         if n > GRACE_REQUESTS:
             return _refuse("store", req, path, sub)
         return _passthrough(req)
@@ -629,14 +641,18 @@ def _handle(event):
             return _short_circuit(429, deny_body, hdrs)
         # OBSERVE mode: log-only, forward
 
+    # Build what is forwarded before anything is written: a request that cannot
+    # be rewritten is refused (outermost handler) and leaves no estimate behind.
+    model_raw = str(parsed.get("model", ""))
+    parsed = _mutate_request(parsed, path, claims)
+    out_headers = _project_header(path, claims)
+
     try:
-        _floor_debit(sub, groups, est_usd, parsed, path, body_hash)
+        _floor_debit(sub, groups, est_usd, model_raw, path, body_hash)
     except Exception as e:  # noqa: BLE001 — estimate write failure never blocks
         _metric("DegradedChecks", dims={"Reason": "estimate"})
         log.warning(f"floor debit failed for {sub}: {e.__class__.__name__}")
 
-    parsed = _mutate_request(parsed, path, claims)
-    out_headers = _project_header(path, claims)
     out = {"body": _encode_body(parsed, was_b64)}
     if out_headers:
         out["headers"] = out_headers

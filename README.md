@@ -139,7 +139,7 @@ Enable the module explicitly:
 It is designed to answer three operator questions:
 
 1. **What did each Cognito user consume?** Persisted provider usage settles into an append-only ledger and monthly counters.
-2. **Should the next request be admitted?** The gateway interceptor checks per-user recorded USD and RPM policy before inference and can return an OpenAI-shaped 429.
+2. **Should the next request be admitted?** The gateway interceptor checks per-user recorded USD and RPM policy before inference and can return an OpenAI-shaped 429; in ENFORCE mode a request it cannot meter is refused rather than forwarded.
 3. **How is consumption priced and monitored?** A regional AWS Price List catalog, operator overrides, coverage status, alarms, and reconciliation signals support operational review.
 
 The console provides admin governance views and an ordinary user's self-service usage view. Team attribution uses Bedrock Project/workspace headers when billing tags are activated.

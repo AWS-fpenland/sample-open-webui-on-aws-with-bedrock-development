@@ -18,7 +18,7 @@ Enable it with `./deploy.sh --metering`. It is off by default.
 
 > [!IMPORTANT]
 > This module is a **governance sample**, not an exact billing system or an
-> unconditional cost ceiling. In ENFORCE mode (the default) an inference
+> unconditional cost ceiling. In ENFORCE mode (the deploy default) an inference
 > request that cannot be metered is refused, so the metering table and the
 > user pool's signing-key URL must be reachable before traffic arrives.
 > OBSERVE mode is the availability-first setting: it never refuses. Read the
@@ -104,8 +104,8 @@ counter and can be denied. Concurrent admissions and eventually consistent RPM
 reads can increase that overshoot. The estimate is conservative bookkeeping,
 not provider tokenization.
 
-In ENFORCE mode, a deny returns HTTP 429 with an OpenAI-shaped JSON error. The
-live block canary verifies the transport-level Chat Completions response. This
+In ENFORCE mode, a quota or rate deny returns HTTP 429 with an OpenAI-shaped
+JSON error. The live block canary verifies the transport-level Chat Completions response. This
 repository does not contain browser automation proving the exact presentation
 for every Open WebUI release and all three lanes.
 
@@ -128,9 +128,9 @@ field of the interceptor's decision log line.
 | `no_key_url` | The interceptor has no `JWKS_URL` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `key_fetch` | The signing keys were needed and could not be read from `JWKS_URL` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `no_table` | The interceptor has no `TABLE` | 503 `metering_unavailable`, `Retry-After: 60` |
-| `store` | Quota reads fail and the container's grace for that user is spent | 503 `metering_unavailable`, `Retry-After: 60` |
+| `store` | The read of the quota state fails and the container's grace for that user is spent | 503 `metering_unavailable`, `Retry-After: 60` |
 | `body` | The body is absent or is not a JSON object | 400 `invalid_request_body` |
-| `internal` | Any other error in the interceptor, or an event it cannot read | 500 `internal_error`, one fixed body with no error text |
+| `internal` | Any other error in the interceptor (a stored policy value or a request field it cannot use, for example), or an event it cannot read | 500 `internal_error`, one fixed body with no error text |
 
 The model list and every other path are served as before in both modes: they
 need none of the above and are never refused.
@@ -139,8 +139,8 @@ Before ENFORCE takes traffic, the metering table must exist and the interceptor
 must be able to read the user pool's signing keys over HTTPS. The stacks this
 sample deploys set both names; a deployment that changes them, removes the
 table, or blocks the function's outbound access gets `no_table`, `store`, or
-`key_fetch` refusals instead of unmetered traffic. There is no setting that
-keeps ENFORCE forwarding in those states: use OBSERVE for that.
+`key_fetch` refusals. There is no setting that keeps ENFORCE forwarding in
+those states: use OBSERVE for that.
 
 ### OBSERVE mode
 
@@ -158,6 +158,10 @@ for requests it can meter. Every decision ENFORCE would refuse on (each
 `Reason` above) is logged, counted on `DenyDecisions` with `Mode=OBSERVE`, and
 the request is forwarded; a request that could not be metered is forwarded
 exactly as it arrived. The accepted values are `enforce` and `observe`.
+
+`deploy.sh` and the Gateway stack always set the function's `ENFORCE_MODE`.
+The function refuses only when that variable is exactly `ENFORCE`; unset or
+any other value behaves as OBSERVE.
 
 ### Legacy console-GSI upgrade
 
@@ -400,7 +404,8 @@ shape. Verify `DuplicateSettles` and user counters after replay.
 ### Roll back enforcement
 
 Redeploy with `--metering --metering-mode observe`. This preserves resources
-and accounting while changing healthy over-limit decisions to log-and-forward.
+and accounting. Every decision ENFORCE refuses on is then logged, counted with
+`Mode=OBSERVE`, and forwarded.
 
 ### Disable capture only
 
