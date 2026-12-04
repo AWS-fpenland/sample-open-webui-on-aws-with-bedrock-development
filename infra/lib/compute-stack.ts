@@ -47,8 +47,9 @@ export interface ComputeStackProps extends cdk.StackProps {
   /**
    * Context `edgeViewerRequestArn`: a Lambda@Edge function version of the
    * operator's own for the distribution's viewer requests. Unset: none.
+   * Validated in lib/app-edge.ts, whatever JSON the config file holds.
    */
-  edgeViewerRequestArn?: string;
+  edgeViewerRequestArn?: unknown;
   /**
    * Open WebUI container image, pinned by digest (`name@sha256:…`). Required:
    * there is no default, and a tag is refused. From `-c openWebuiImage=…` or

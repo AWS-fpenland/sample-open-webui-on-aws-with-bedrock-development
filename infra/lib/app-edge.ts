@@ -33,7 +33,7 @@ export interface AppEdgeOptions {
    * operator's own, run on every viewer request of the default behavior.
    * Nothing is created for it here: no function, no role, no statement.
    */
-  edgeViewerRequestArn?: string;
+  edgeViewerRequestArn?: unknown;
 }
 
 export interface AppEdge {
@@ -105,13 +105,14 @@ export function appEdge(stack: cdk.Stack, options: AppEdgeOptions): AppEdge {
   };
 }
 
-function edgeViewerRequest(stack: cdk.Stack, arn: string | undefined): cloudfront.EdgeLambda[] | undefined {
+function edgeViewerRequest(stack: cdk.Stack, arn: unknown): cloudfront.EdgeLambda[] | undefined {
   if (arn === undefined) return undefined;
-  if (!EDGE_FUNCTION_VERSION_ARN.test(arn)) {
+  // From deploy.config.json the value can be any JSON: only a string is read.
+  if (typeof arn !== 'string' || !EDGE_FUNCTION_VERSION_ARN.test(arn)) {
     throw new Error(
       'edgeViewerRequestArn must be a numbered version of a Lambda function in us-east-1 '
       + '(arn:aws:lambda:us-east-1:<account>:function:<name>:<version number>): CloudFront runs no other region\'s '
-      + `function, no $LATEST and no alias. Got "${arn}".`,
+      + `function, no $LATEST and no alias. Got ${JSON.stringify(arn)}.`,
     );
   }
   // The request body is not handed to the function (CloudFront's default):

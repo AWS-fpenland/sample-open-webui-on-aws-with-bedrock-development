@@ -291,11 +291,41 @@ describe('the web ACL option', () => {
     ['a function with no version', EDGE_FUNCTION],
     ['a version of another region', EDGE_FUNCTION_VERSION.replace('us-east-1', 'eu-west-1')],
     ['a version number with something after it', `${EDGE_FUNCTION_VERSION}:live`],
+    ['version 0', `${EDGE_FUNCTION}:0`],
     ['something that is not a function', WEB_ACL],
   ])('edgeViewerRequestArn: %s is refused, and the message says what CloudFront takes', (_what, arn) => {
     const output = refused([...ARGS, '-c', `edgeViewerRequestArn=${arn}`]);
     expect(output).toContain('edgeViewerRequestArn must be a numbered version of a Lambda function in us-east-1');
-    expect(output).toContain(`Got "${arn}".`);
+    expect(output).toContain(`Got ${JSON.stringify(arn)}.`);
+  }, TIMEOUT);
+
+  test('edgeViewerRequestArn given empty is refused: an empty value must not take the function off', () => {
+    expect(refused([...ARGS, '-c', 'edgeViewerRequestArn='])).toContain('edgeViewerRequestArn is empty');
+  }, TIMEOUT);
+
+  test('edgeViewerRequestArn in the config file: a named environment reads its own key, and only a string is taken', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-edge-test-'));
+    try {
+      const file = path.join(dir, 'deploy.config.json');
+      const args = [...CREDENTIAL_FREE_ARGS, ...IMAGE_ARGS, ...ADDRESS_ARGS,
+        '-c', `deployConfig=${file}`, '-c', 'metering=off', '-c', 'environment=dev'];
+      // The plain key is the default deployment's: the dev deployment does not take it.
+      fs.writeFileSync(file, JSON.stringify({
+        edgeViewerRequestArn: `${EDGE_FUNCTION}:1`, devEdgeViewerRequestArn: EDGE_FUNCTION_VERSION,
+      }));
+      const s = synthesize(args);
+      if (s.status !== 0) throw new Error(s.output);
+      expect(distribution(s.templates['OpenWebUI-Dev-Compute']).DefaultCacheBehavior.LambdaFunctionAssociations).toEqual([
+        { EventType: 'viewer-request', LambdaFunctionARN: EDGE_FUNCTION_VERSION },
+      ]);
+
+      fs.writeFileSync(file, JSON.stringify({ devEdgeViewerRequestArn: [EDGE_FUNCTION_VERSION] }));
+      expect(refused(args)).toContain('edgeViewerRequestArn must be a numbered version');
+      fs.writeFileSync(file, JSON.stringify({ devEdgeViewerRequestArn: '' }));
+      expect(refused(args)).toContain('devEdgeViewerRequestArn is empty');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }, TIMEOUT);
 
   test('waf=on outside us-east-1 is refused and says what to do instead', () => {
