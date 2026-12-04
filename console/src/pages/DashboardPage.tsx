@@ -48,7 +48,16 @@ export default function DashboardPage() {
   const firing = (alarms.data?.alarms ?? []).filter((a) => a.state === 'ALARM');
 
   const spendSeries = useMemo(() => toSeries(metrics.data, 'spend_usd'), [metrics.data]);
-  const denySeries = useMemo(() => toSeries(metrics.data, 'denies'), [metrics.data]);
+  const denySeries = useMemo(
+    () =>
+      (metrics.data?.breakdowns?.denies ?? []).map((d) => ({
+        title: denyTitle(d.mode),
+        type: 'line' as const,
+        data: d.points.map(([t, v]) => ({ x: new Date(t * 1000), y: v })),
+        valueFormatter: (v: number) => `${v}`,
+      })),
+    [metrics.data],
+  );
 
   return (
     <ContentLayout
@@ -148,19 +157,24 @@ export default function DashboardPage() {
               i18nStrings={chartI18n}
             />
           </Container>
-          <Container header={<Header>Quota denies (429s)</Header>}>
+          <Container
+            header={
+              <Header description="Requests over a quota or a rate limit. ENFORCE refused them with a 429; OBSERVE forwarded them.">
+                Requests over a limit
+              </Header>
+            }
+          >
             <LineChart
-              series={denySeries.length ? [{ title: 'Denies', type: 'line', data: denySeries, valueFormatter: (v) => `${v}` }] : []}
+              series={denySeries}
               xScaleType="time"
               height={220}
               hideFilter
-              hideLegend
               xTitle=""
               yTitle="count"
               loadingText="Loading denies"
               statusType={metrics.loading ? 'loading' : metrics.error ? 'error' : 'finished'}
               errorText={metrics.error?.message}
-              empty={<ChartEmpty text="No denies in this range — nobody hit a limit" />}
+              empty={<ChartEmpty text="None in this range: no request was over a limit" />}
               i18nStrings={chartI18n}
             />
           </Container>
@@ -255,6 +269,10 @@ function ChartEmpty(props: { text: string }) {
       {props.text}
     </Box>
   );
+}
+
+function denyTitle(mode: string): string {
+  return mode === 'ENFORCE' ? 'Refused (ENFORCE)' : mode === 'OBSERVE' ? 'Would have been refused (OBSERVE)' : mode;
 }
 
 function toSeries(m: MetricsResponse | null, key: string): { x: Date; y: number }[] {

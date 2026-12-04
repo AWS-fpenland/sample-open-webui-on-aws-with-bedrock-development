@@ -169,3 +169,126 @@ def test_counter_row_derives_pct_and_total():
     assert row["total_usd"] == 5.0  # used + max(0, est)
     assert row["pct_of_limit"] == 100.0
     assert "pk" not in row and "sk" not in row  # internal keys stripped from API output
+
+
+# ── GET /metrics: the two metrics published only with dimensions ────────────
+
+class FakeCloudWatch:
+    """Answers get_metric_data from a list of pages and keeps each call."""
+
+    def __init__(self, pages):
+        self.pages = list(pages)
+        self.calls = []
+
+    def get_metric_data(self, **kw):
+        self.calls.append(kw)
+        return self.pages[len(self.calls) - 1]
+
+
+def _result(qid, label, points):
+    import datetime
+    return {
+        "Id": qid, "Label": label, "StatusCode": "Complete",
+        "Timestamps": [datetime.datetime.fromtimestamp(t, datetime.timezone.utc) for t, _ in points],
+        "Values": [v for _, v in points],
+    }
+
+
+def _metrics_with(monkeypatch, pages, range_key="24h"):
+    cw = FakeCloudWatch(pages)
+    monkeypatch.setattr(admin, "_client", lambda name: cw)
+    return admin._metrics(range_key), cw
+
+
+def test_denies_and_degraded_checks_are_asked_by_dimension_not_by_value(monkeypatch):
+    _out, cw = _metrics_with(monkeypatch, [{"MetricDataResults": []}])
+    queries = cw.calls[0]["MetricDataQueries"]
+    by_dimension = {q["Expression"]: q for q in queries if "Expression" in q}
+    assert set(by_dimension) == {
+        "SEARCH('{Metering,Mode} MetricName=\"DenyDecisions\"', 'Sum', 900)",
+        "SEARCH('{Metering,Reason} MetricName=\"DegradedChecks\"', 'Sum', 900)",
+    }
+    # each series found is labelled with its own dimension value
+    labels = {q["Expression"].split('"')[1]: q["Label"] for q in by_dimension.values()}
+    assert labels == {
+        "DenyDecisions": "${PROP('Dim.Mode')}",
+        "DegradedChecks": "${PROP('Dim.Reason')}",
+    }
+    # the answers are told apart by the query's id, which no other query has
+    assert {q["Id"]: q["Expression"].split('"')[1] for q in by_dimension.values()} == {
+        "b0": "DenyDecisions", "b1": "DegradedChecks",
+    }
+    assert len({q["Id"] for q in queries}) == len(queries)
+    # neither is also asked without dimensions (CloudWatch answers that with
+    # nothing), and no query names a value: a reason added later is found too
+    plain = [q["MetricStat"]["Metric"] for q in queries if "MetricStat" in q]
+    assert not [m for m in plain if m["MetricName"] in ("DenyDecisions", "DegradedChecks")]
+    for q in by_dimension.values():
+        for value in ("ENFORCE", "OBSERVE", "jwt", "store", "estimate", "outer"):
+            assert value not in q["Expression"] and value not in q["Label"]
+
+
+def test_the_period_of_the_search_follows_the_range(monkeypatch):
+    _out, cw = _metrics_with(monkeypatch, [{"MetricDataResults": []}], "7d")
+    searches = [q for q in cw.calls[0]["MetricDataQueries"] if "Expression" in q]
+    assert [q["Expression"].rsplit(", ", 1)[1] for q in searches] == ["3600)", "3600)"]
+    assert [q["Period"] for q in searches] == [3600, 3600]
+
+
+def test_denies_come_back_per_mode_and_degraded_checks_per_reason(monkeypatch):
+    out, _cw = _metrics_with(monkeypatch, [{"MetricDataResults": [
+        _result("m0", "spend_usd", [(1000, 0.5)]),
+        _result("b0", "ENFORCE", [(1000, 2.0), (1900, 1.0)]),
+        _result("b0", "OBSERVE", [(1000, 7.0)]),
+        _result("b1", "store", [(1000, 3.0)]),
+        _result("b1", "jwt", [(1900, 1.0)]),
+        # a reason the interceptor gains later needs no change here
+        _result("b1", "some_later_reason", [(1000, 1.0)]),
+        # found by the search, with no datapoint in this range: left out
+        _result("b1", "outer", []),
+    ]}])
+    assert out["breakdowns"]["denies"] == [
+        {"mode": "ENFORCE", "points": [[1000, 2.0], [1900, 1.0]]},
+        {"mode": "OBSERVE", "points": [[1000, 7.0]]},
+    ]
+    assert out["breakdowns"]["degraded_checks"] == [
+        {"reason": "jwt", "points": [[1900, 1.0]]},
+        {"reason": "some_later_reason", "points": [[1000, 1.0]]},
+        {"reason": "store", "points": [[1000, 3.0]]},
+    ]
+    # the undimensioned series are as before, and the two are not among them
+    assert out["series"] == {"spend_usd": [[1000, 0.5]]}
+
+
+def test_a_metrics_answer_in_pages_is_read_to_the_end(monkeypatch):
+    out, cw = _metrics_with(monkeypatch, [
+        {"MetricDataResults": [
+            _result("m0", "spend_usd", [(1000, 0.5)]),
+            _result("b0", "ENFORCE", [(1000, 1.0)]),
+        ], "NextToken": "page-2"},
+        {"MetricDataResults": [
+            _result("m0", "spend_usd", [(1900, 0.25)]),
+            _result("b0", "ENFORCE", [(1900, 2.0)]),
+            _result("b1", "store", [(1900, 5.0)]),
+        ]},
+    ])
+    assert [c.get("NextToken") for c in cw.calls] == [None, "page-2"]
+    assert cw.calls[0]["MetricDataQueries"] == cw.calls[1]["MetricDataQueries"]
+    assert out["series"]["spend_usd"] == [[1000, 0.5], [1900, 0.25]]
+    assert out["breakdowns"]["denies"] == [
+        {"mode": "ENFORCE", "points": [[1000, 1.0], [1900, 2.0]]},
+    ]
+    assert out["breakdowns"]["degraded_checks"] == [{"reason": "store", "points": [[1900, 5.0]]}]
+
+
+def test_a_series_whose_label_is_not_its_dimension_values_is_left_out(monkeypatch):
+    # a label CloudWatch did not fill from the dimension names no mode or reason
+    out, _cw = _metrics_with(monkeypatch, [{"MetricDataResults": [
+        _result("b0", "ENFORCE|extra", [(1000, 9.0)]),
+        _result("b0", "ENFORCE", [(1000, 1.0)]),
+        _result("b1", "store|extra", [(1000, 9.0)]),
+    ]}])
+    assert out["breakdowns"] == {
+        "denies": [{"mode": "ENFORCE", "points": [[1000, 1.0]]}],
+        "degraded_checks": [],
+    }

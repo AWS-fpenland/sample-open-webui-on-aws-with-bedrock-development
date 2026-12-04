@@ -627,15 +627,36 @@ export class MeteringStack extends cdk.Stack {
     // ── Ops dashboard ───────────────────────────────────────────────────────
     const m = (name: string, stat = 'Sum', dims?: Record<string, string>) =>
       new cloudwatch.Metric({ namespace: 'Metering', metricName: name, statistic: stat, period: cdk.Duration.minutes(15), dimensionsMap: dims });
+    // DenyDecisions and DegradedChecks are published only with dimensions,
+    // and CloudWatch gives such a metric to no query without them. A search
+    // over the dimension names draws one line per value that has reported,
+    // so a `Reason` the interceptor gains later appears by itself. Each line
+    // is labelled with its value: "ENFORCE", "store".
+    const byDimension = (name: string, dims: string[]) => new cloudwatch.MathExpression({
+      expression: `SEARCH('{Metering,${dims.join(',')}} MetricName="${name}"', 'Sum', 900)`,
+      label: dims.map((d) => `\${PROP('Dim.${d}')}`).join(' '),
+      period: cdk.Duration.minutes(15),
+      usingMetrics: {},
+    });
     new cloudwatch.Dashboard(this, 'Dashboard', {
       dashboardName: `${envPrefix}open-webui-metering`,
       widgets: [[
         new cloudwatch.GraphWidget({ title: 'Spend (settled USD / 15 min)', left: [m('SettledUSD')], width: 8 }),
-        new cloudwatch.GraphWidget({ title: 'Calls settled / denies', left: [m('SettledCalls'), m('DenyDecisions')], width: 8 }),
-        new cloudwatch.GraphWidget({ title: 'Degraded checks (fail-open)', left: [m('DegradedChecks')], width: 8 }),
+        new cloudwatch.GraphWidget({ title: 'Calls settled', left: [m('SettledCalls')], width: 8 }),
+        new cloudwatch.GraphWidget({
+          title: 'Over a limit: refused (ENFORCE) or would have been (OBSERVE)',
+          left: [byDimension('DenyDecisions', ['Mode'])],
+          width: 8,
+        }),
       ], [
+        new cloudwatch.GraphWidget({
+          title: 'Degraded checks, by reason',
+          left: [byDimension('DegradedChecks', ['Reason'])],
+          width: 8,
+        }),
         new cloudwatch.GraphWidget({ title: 'Sweeper (orphaned estimates)', left: [m('SweptEstimates'), m('SweptEstimateUSD')], width: 8 }),
         new cloudwatch.GraphWidget({ title: 'Canaries (failures)', left: [m('BlockCanaryFailure'), m('CaptureCanaryFailure')], width: 8 }),
+      ], [
         new cloudwatch.GraphWidget({ title: 'Reconciliation drift % (ALL)', left: [m('ReconciliationDriftPct', 'Maximum', { Model: 'ALL' })], width: 8 }),
       ]],
     });

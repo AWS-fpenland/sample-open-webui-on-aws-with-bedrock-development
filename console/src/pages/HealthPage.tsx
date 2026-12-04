@@ -35,7 +35,16 @@ export default function HealthPage() {
   const [flash, setFlash] = useState<{ type: 'success' | 'error'; content: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const degraded = useMemo(() => toSeries(metrics.data, 'degraded_checks'), [metrics.data]);
+  const degraded = useMemo(
+    () =>
+      (metrics.data?.breakdowns?.degraded_checks ?? []).map((d) => ({
+        title: d.reason,
+        type: 'line' as const,
+        data: d.points.map(([t, v]) => ({ x: new Date(t * 1000), y: v })),
+        valueFormatter: (v: number) => `${v}`,
+      })),
+    [metrics.data],
+  );
   const swept = useMemo(() => toSeries(metrics.data, 'swept_usd'), [metrics.data]);
 
   const subscribe = async () => {
@@ -118,13 +127,12 @@ export default function HealthPage() {
         </Container>
 
         <ColumnLayout columns={2}>
-          <Container header={<Header variant="h2" description="Fail-open grace being spent — sustained values mean the quota store is unreachable">Degraded checks (24h)</Header>}>
+          <Container header={<Header variant="h2" description="Fail-open grace being spent, by reason. store: the quota store failed (sustained values mean it is unreachable). jwt: a request carried a token and no verified subject came from it. estimate: an estimate could not be written. outer: an error the interceptor did not expect.">Degraded checks (24h)</Header>}>
             <LineChart
-              series={degraded.length ? [{ title: 'Degraded checks', type: 'line', data: degraded, valueFormatter: (v) => `${v}` }] : []}
+              series={degraded}
               xScaleType="time"
               height={180}
               hideFilter
-              hideLegend
               xTitle=""
               yTitle="count"
               statusType={metrics.loading ? 'loading' : 'finished'}

@@ -293,9 +293,23 @@ until its manifest is cleaned up.
 | Nightly reconciliation | Compares D-2 ledger token totals with matching account Cost Explorer usage types above a volume floor | Deployment/project-isolated invoice accuracy |
 | Group stream rollup | Provides a low-cost advisory aggregate | Exactly-once team accounting under stream redelivery |
 
-The CloudWatch dashboard includes degraded checks, but the stack does not create
-a dedicated `DegradedChecks` alarm. Canary alarms treat missing data as
-not-breaching, so schedule/function health also deserves operator review.
+The stack does not create a dedicated `DegradedChecks` alarm. Canary alarms
+treat missing data as not-breaching, so schedule/function health also deserves
+operator review.
+
+`DenyDecisions` (dimension `Mode`: a request over its quota or rate limit, refused in
+`ENFORCE` and forwarded in `OBSERVE`) and `DegradedChecks` (dimension `Reason`:
+`store`, a quota read or admission write that failed; `jwt`, a request that
+carried a token from which no verified subject came; `estimate`, an estimate
+row that could not be written; `outer`, an error the interceptor did not
+expect) are published only with their dimensions, so CloudWatch returns them
+only to a query that names those dimensions. The CloudWatch dashboard and the
+console read both with a search over the dimension names, one line per value
+that has reported: a reason the interceptor gains later appears without a
+change. The console's dashboard shows the requests over a limit, refused
+(ENFORCE) or that would have been (OBSERVE); **Module health** shows degraded
+checks by reason. A search finds a series only if it reported in the last two
+weeks.
 
 ## Enable and validate
 
