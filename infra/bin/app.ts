@@ -126,6 +126,18 @@ if (meteringEnabled) {
   meteringStack.addDependency(gatewayStack);
 }
 
+// A function of the operator's on the distribution's viewer requests
+// (lib/edge-function.ts): the environment's own key first, as for the domain.
+// Everywhere else an empty value is a setting left out; here that would take
+// the function off a distribution that has one, so an empty value is refused.
+const edgeViewerRequestKeys = [...(envKey ? [`${envKey}EdgeViewerRequestArn`] : []), 'edgeViewerRequestArn'];
+for (const key of edgeViewerRequestKeys) {
+  if (app.node.tryGetContext(key) === '' || fileConfig[key] === '') {
+    throw new Error(`${key} is empty: give a function version ARN, or leave the setting out for no function.`);
+  }
+}
+const edgeViewerRequestArn = edgeViewerRequestKeys.map(getConfig).find((value) => value !== undefined);
+
 // Open WebUI container image — configurable via -c openWebuiImage=…
 const openWebuiImage = getConfig('openWebuiImage');
 
@@ -147,6 +159,7 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
   domainName,
   certificateArn,
+  edgeViewerRequestArn,
   openWebuiImage,
   cpu: fargateCpu ? Number(fargateCpu) : undefined,
   memoryLimitMiB: fargateMemory ? Number(fargateMemory) : undefined,

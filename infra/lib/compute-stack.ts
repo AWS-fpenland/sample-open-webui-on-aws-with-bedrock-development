@@ -17,6 +17,7 @@ import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { Asset } from 'aws-cdk-lib/aws-s3-assets';
+import { edgeViewerRequest } from './edge-function';
 
 /**
  * Fallback Open WebUI image, used only when no override reaches the stack via
@@ -48,6 +49,12 @@ export interface ComputeStackProps extends cdk.StackProps {
   domainName?: string;
   /** ARN of an ACM certificate in us-east-1 for the custom domain. Required if domainName is set. */
   certificateArn?: string;
+  /**
+   * Context `edgeViewerRequestArn`: a Lambda@Edge function version of the
+   * operator's own for the distribution's viewer requests (lib/edge-function.ts,
+   * which validates it, whatever JSON the config file holds). Unset: none.
+   */
+  edgeViewerRequestArn?: unknown;
   /**
    * Open WebUI container image reference (tag or digest). Passed from .env via
    * CDK context (-c openWebuiImage=…). Falls back to DEFAULT_IMAGE when unset.
@@ -468,6 +475,9 @@ export class ComputeStack extends cdk.Stack {
 
     const vpcOrigin = origins.VpcOrigin.withVpcOrigin(vpcOriginResource);
 
+    // The operator's own viewer-request function, when one is named.
+    const edgeLambdas = edgeViewerRequest(this, props.edgeViewerRequestArn);
+
     const distributionProps: cloudfront.DistributionProps = {
       defaultBehavior: {
         origin: vpcOrigin,
@@ -475,6 +485,7 @@ export class ComputeStack extends cdk.Stack {
         allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
         cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
         originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER,
+        ...(edgeLambdas ? { edgeLambdas } : {}),
       },
     };
 

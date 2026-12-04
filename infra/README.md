@@ -57,6 +57,7 @@ contract. Not every CDK context key has a shell flag.
 | `meteringGsiPhase` | unset | One-time staged GSI rollout for older metering tables. Consumer flag: `--metering-gsi-phase 1`. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
+| `edgeViewerRequestArn` | unset | A Lambda@Edge function version of your own (`arn:aws:lambda:us-east-1:<account>:function:<name>:<version number>`) that the application's distribution runs on every viewer request of its default behavior (`lib/edge-function.ts`). The sample creates no function, role or permission for it. `$LATEST`, an alias, another Region, an empty value or anything else is refused: CloudFront takes a numbered version in `us-east-1` only, and an empty value must not take a function off. Context or `deploy.config.json` (`devEdgeViewerRequestArn`/`prodEdgeViewerRequestArn` are read first with the `environment` context); no shell flag. |
 | `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. |
 | `fargateCpu` / `fargateMemory` | 1024 / 2048 | Task sizing; consumer flags: `--cpu`, `--memory`. |
 | `environment` | unset | Maintainer dev/prod presets with prefixed stack names. `deploy.sh` expects default unprefixed outputs and does not support this context end to end. |

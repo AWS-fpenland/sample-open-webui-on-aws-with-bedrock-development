@@ -140,6 +140,31 @@ installations that need the first staged GSI pass use
 `--metering-gsi-phase 1`; follow the metering guide and remove that flag on the
 second pass.
 
+### A function of your own in front of the application (Lambda@Edge)
+
+The application's distribution runs no function by default. If you already
+have a Lambda@Edge function that must see every request before the
+application does (an organization's own sign-in or address check, for
+example), give the ARN of one of its numbered versions as
+`edgeViewerRequestArn` (CDK context, or `infra/deploy.config.json`; with the
+`environment` context, `devEdgeViewerRequestArn` or `prodEdgeViewerRequestArn`
+is read first). The distribution then runs that version on every viewer
+request of its default behavior, without the request body. The function, its
+execution role and its published version are yours: create them in
+`us-east-1` before the deploy, with a role that `edgelambda.amazonaws.com` and
+`lambda.amazonaws.com` can assume. The sample creates no function, role or
+permission for it, and synthesis refuses `$LATEST`, an alias, another Region
+or an empty value, because CloudFront takes a numbered version in `us-east-1`
+only. The identity that deploys needs, on that function, what CloudFront asks
+for when it attaches one (`lambda:GetFunction` and `lambda:EnableReplication*`,
+and `iam:CreateServiceLinkedRole` the first time an account uses Lambda@Edge).
+With the setting, every request from outside goes to your function first,
+and what it answers is what the caller gets: a health or smoke check from
+outside (`/health` included) sees the function's answer unless the function
+lets the request through. To run a new version of the function, change the
+ARN and deploy again; removing the setting removes the function from the
+distribution.
+
 ### 4. Review self-registration and groups
 
 The Cognito pool enables email self-sign-up by default and creates `admin`,
