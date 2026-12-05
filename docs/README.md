@@ -86,3 +86,5 @@ favor of current source code and the current guides above.
 - [Code of Conduct](../CODE_OF_CONDUCT.md)
 - [MIT-0 license](../LICENSE)
 - [Third-party notices](../THIRD-PARTY-LICENSES.md)
+
+The gate posts one status on every pull request into `main`.
