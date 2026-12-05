@@ -12,6 +12,8 @@ import json
 import logging
 import pathlib
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 
@@ -630,12 +632,15 @@ def test_delete_with_time_to_spare_archives_all_with_the_usual_timeout(api, capl
     assert _warnings(caplog) == []
 
 
-def test_delete_ends_when_the_context_cannot_say_what_is_left(api, caplog):
+@pytest.mark.parametrize("answer", [RuntimeError("no clock"), None, "soon"])
+def test_delete_ends_when_the_context_cannot_say_what_is_left(api, caplog, answer):
     mapping = _deleting(api, 120)
 
     class Broken:
         def get_remaining_time_in_millis(self):
-            raise RuntimeError("no clock")
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
 
     result = prov.handler(_event("Delete", GROUPS), Broken())
 
@@ -644,6 +649,59 @@ def test_delete_ends_when_the_context_cannot_say_what_is_left(api, caplog):
     assert [api.status_of(pid) for pid in mapping.values()] == ["active"] * 4
     warnings = _warnings(caplog)
     assert len(warnings) == 1 and all(name in warnings[0] for name in OWN)
+
+
+class RealContext:
+    """A context on the real clock, for the calls that outlast their timeout."""
+
+    def __init__(self, seconds: float):
+        self.end = time.monotonic() + seconds
+
+    def get_remaining_time_in_millis(self) -> int:
+        return int((self.end - time.monotonic()) * 1000)
+
+
+@pytest.mark.parametrize("stuck", ["the list", "the archives"])
+def test_delete_ends_inside_the_functions_time_when_a_call_outlasts_its_timeout(api, caplog, monkeypatch, stuck):
+    # A socket timeout does not bound a call (it restarts per address tried and
+    # per read), so these calls ignore theirs and block until the test ends.
+    mapping = _deleting(api, 0)
+    monkeypatch.setattr(prov, "CALL_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(prov, "DELETE_MARGIN_SECONDS", 1.0)
+    monkeypatch.setattr(prov, "DELETE_MIN_CALL_SECONDS", 0.2)
+    release = threading.Event()
+    started: list[tuple[str, float]] = []
+    answering = api.urlopen
+    context = RealContext(2.0)
+
+    def urlopen(req, timeout):
+        if stuck == "the list" or req.get_method() == "POST":
+            started.append((req.get_method(), context.get_remaining_time_in_millis() / 1000))
+            release.wait(20)
+            raise TimeoutError("released by the test")
+        return answering(req, timeout)
+
+    monkeypatch.setattr(prov, "_urlopen_https", urlopen)
+    try:
+        result = prov.handler(_event("Delete", GROUPS), context)
+        left = context.get_remaining_time_in_millis() / 1000
+    finally:
+        release.set()
+
+    assert result == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
+    assert left > 0
+    assert [api.status_of(pid) for pid in mapping.values()] == ["active"] * 4
+    assert all(at >= 1.0 for _, at in started)  # nothing was started inside the margin
+    warnings = _warnings(caplog)
+    if stuck == "the list":
+        assert len(started) == 1
+        assert len(warnings) == 1 and "could not list" in warnings[0] and "no answer in" in warnings[0]
+        assert all(name in warnings[0] for name in OWN)
+    else:
+        assert 1 <= len(started) < 4
+        said = " ".join(warnings)
+        assert "no answer in" in warnings[0] and "out of time" in warnings[-1]
+        assert all(f"{name} ({pid})" in said for name, pid in zip(OWN, mapping.values()))
 
 
 @pytest.mark.parametrize("request_type", ["Create", "Update"])
