@@ -177,18 +177,34 @@ For the opt-in module:
   --yes
 ```
 
-Use `--skip-bootstrap` only after the account/region is bootstrapped. Use
-`--env-only` only after a full deployment exists; it updates task environment
-state and restarts the ECS service without synthesizing/deploying CDK.
+The script runs `cdk bootstrap` only when the account and region need it. It
+reads one value, the SSM parameter `/cdk-bootstrap/hnb659fds/version` (the
+bootstrap version every stack checks at deploy; `hnb659fds` is CDK's default
+qualifier), and compares it with the version in the bootstrap template of the
+CDK CLI pinned in `infra/package-lock.json`. At that version or above nothing
+is run. The script bootstraps when the value is below it, absent or cannot be
+read (`ssm:GetParameter`), and when the CLI names no version. `--bootstrap`
+runs `cdk bootstrap` whatever the read says, for instance to restore the
+default bootstrap resources. `--skip-bootstrap` neither reads nor runs it: use
+it when the bootstrap is managed elsewhere (a customised template, another
+team's pipeline). With a qualifier of your own, set
+`@aws-cdk/core:bootstrapQualifier` in the `context` of `infra/cdk.json`: the
+stacks, `cdk bootstrap` and the script's read then all use that qualifier.
+Use `--env-only` only after a full deployment exists; it updates task
+environment state and restarts the ECS service without synthesizing/deploying
+CDK, and installs and bootstraps nothing.
 
 ### What the script does
 
 The supported script:
 
 1. validates local tools, AWS credentials, account, and configuration;
-2. installs CDK dependencies and optionally builds the metering console;
+2. installs the CDK dependencies as `infra/package-lock.json` names them
+   (`npm ci`) and optionally builds the metering console;
 3. vendors current SDK dependencies required by provisioner/refresher assets;
-4. bootstraps the target account/region unless skipped;
+4. bootstraps the target account/region when its bootstrap version is
+   absent, unreadable or below the pinned CDK CLI's, or always with
+   `--bootstrap`, or never with `--skip-bootstrap`;
 5. resolves the selected Open WebUI image reference;
 6. runs `cdk deploy --all` with the selected feature/sizing contexts;
 7. reads stack outputs and writes non-secret local `.env` state;
@@ -411,7 +427,7 @@ image, gateway, stack, or metering-topology change.
 ### Full update
 
 ```bash
-./deploy.sh --skip-bootstrap --profile YOUR_PROFILE --region us-east-1
+./deploy.sh --profile YOUR_PROFILE --region us-east-1
 # retain --metering when the deployment uses it
 ```
 

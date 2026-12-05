@@ -45,6 +45,7 @@ METERING=off
 METERING_MODE=enforce
 METERING_GSI_PHASE=""
 SKIP_CDK_BOOTSTRAP=false
+FORCE_CDK_BOOTSTRAP=false
 SKIP_CDK_DEPLOY=false
 ENV_ONLY=false
 
@@ -76,7 +77,10 @@ Options:
   --memory MEM         Fargate memory MiB (default: 2048)
   --env-file FILE      Path to .env file (default: .env)
   --env-only           Update ECS env vars from .env and restart (no CDK deploy)
-  --skip-bootstrap     Skip CDK bootstrap step
+  --bootstrap          Run "cdk bootstrap" even when the account and region are
+                        already at the version the pinned CDK CLI brings
+  --skip-bootstrap     Never run "cdk bootstrap", and do not read the version
+                        (default: one read, and bootstrap only when it is needed)
   --skip-cdk           Skip CDK deploy (alias for --env-only)
   --metering           Enable the opt-in metering/quota module (docs/METERING.md)
   --metering-mode MODE  Metering decision mode: enforce (default) or observe
@@ -113,6 +117,7 @@ while [[ $# -gt 0 ]]; do
     --memory)        FARGATE_MEMORY="$2"; CLI_SET+=" FARGATE_MEMORY"; shift 2;;
     --env-file)      ENV_FILE="$2"; shift 2;;
     --env-only)      ENV_ONLY=true; SKIP_CDK_DEPLOY=true; SKIP_CDK_BOOTSTRAP=true; shift;;
+    --bootstrap)     FORCE_CDK_BOOTSTRAP=true; shift;;
     --skip-bootstrap) SKIP_CDK_BOOTSTRAP=true; shift;;
     --skip-cdk)      ENV_ONLY=true; SKIP_CDK_DEPLOY=true; SKIP_CDK_BOOTSTRAP=true; shift;;
     --metering)      METERING=on; CLI_SET+=" METERING"; shift;;
@@ -159,6 +164,10 @@ METERING="${METERING:-off}"
 METERING_MODE="${METERING_MODE:-enforce}"
 METERING_GSI_PHASE="${METERING_GSI_PHASE:-}"
 
+if [[ "$FORCE_CDK_BOOTSTRAP" == "true" && "$SKIP_CDK_BOOTSTRAP" == "true" ]]; then
+  err "--bootstrap excludes --skip-bootstrap, --env-only and --skip-cdk (they never bootstrap)."
+  exit 1
+fi
 if [[ "$METERING" != "on" && "$METERING" != "off" ]]; then
   err "METERING must be 'on' or 'off' (got '$METERING')."
   exit 1
@@ -197,25 +206,50 @@ export_aws_credentials() {
       err "Could not export credentials for profile '$AWS_PROFILE'; refusing to let CDK use a different chain."
       exit 1
     fi
-    eval "$creds"
+    # $creds is the AWS CLI's text, not this script's: lines of the form
+    # `export AWS_ACCESS_KEY_ID=value`. A profile can take its values from
+    # another program (credential_process), so the text is read, never run:
+    # the names below are exported with the value as it is written.
+    unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CREDENTIAL_EXPIRATION
+    local line name value
+    while IFS= read -r line; do
+      line="${line%$'\r'}"
+      [[ "$line" == "export "*=* ]] || continue
+      line="${line#export }"
+      name="${line%%=*}"
+      value="${line#*=}"
+      case "$name" in
+        AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|AWS_CREDENTIAL_EXPIRATION)
+          export "$name=$value";;
+      esac
+    done <<< "$creds"
+    if [[ -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+      err "The credentials exported for profile '$AWS_PROFILE' hold no access key; refusing to let CDK use a different chain."
+      exit 1
+    fi
     export AWS_PROFILE
   fi
 }
 
+# The prompt helpers store what was typed as it was typed. `printf -v` assigns
+# without evaluating the value (bash 3.1 and later; macOS ships 3.2), so a
+# `$(...)`, a backtick or a quote in an answer, or in a value .env gave, is
+# text and runs nothing. $1 is always a name this script wrote.
 prompt() {
   local var_name="$1" prompt_text="$2" default="$3"
   local current_val="${!var_name:-$default}"
+  local input=""
   # Non-interactive (--yes): keep the current/default value without reading stdin.
   if [[ "$SKIP_CONFIRM" == "true" ]]; then
-    eval "$var_name=\"$current_val\""
+    printf -v "$var_name" '%s' "$current_val"
     return 0
   fi
   if [[ -n "$current_val" ]]; then
     read -rp "$(echo -e "${CYAN}?${NC}") $prompt_text [${current_val}]: " input
-    eval "$var_name=\"${input:-$current_val}\""
+    printf -v "$var_name" '%s' "${input:-$current_val}"
   else
     read -rp "$(echo -e "${CYAN}?${NC}") $prompt_text: " input
-    eval "$var_name=\"$input\""
+    printf -v "$var_name" '%s' "$input"
   fi
 }
 
@@ -226,7 +260,7 @@ prompt_select() {
   # Non-interactive (--yes): keep the current value (or first option) without stdin.
   if [[ "$SKIP_CONFIRM" == "true" ]]; then
     local current_val="${!var_name:-${options[0]}}"
-    eval "$var_name=\"$current_val\""
+    printf -v "$var_name" '%s' "$current_val"
     return 0
   fi
   echo -e "${CYAN}?${NC} $prompt_text"
@@ -236,7 +270,13 @@ prompt_select() {
   local choice
   read -rp "  Select [1]: " choice
   choice="${choice:-1}"
-  eval "$var_name=\"${options[$((choice-1))]}\""
+  # The answer is used as a number, and bash evaluates what stands in an
+  # arithmetic expression: only digits naming one of the options get there.
+  if [[ ! "$choice" =~ ^[0-9]{1,4}$ ]] || (( 10#$choice < 1 || 10#$choice > ${#options[@]} )); then
+    err "Not one of the choices 1 to ${#options[@]}."
+    exit 1
+  fi
+  printf -v "$var_name" '%s' "${options[$((10#$choice-1))]}"
 }
 
 confirm() {
@@ -327,9 +367,9 @@ log "python3 pip found"
 # Prefer the CDK CLI pinned in infra/devDependencies over any global install.
 # aws-cdk-lib emits a cloud-assembly schema version that only a recent-enough
 # CLI can read, so a stale global `cdk` aborts the deploy with a schema-version
-# mismatch ("Maximum schema version supported is …"). Both CDK call sites below
-# cd into $INFRA_DIR and run `npm install` first, so the pinned CLI is present
-# by the time it is actually invoked.
+# mismatch ("Maximum schema version supported is …"). `npm ci` runs in
+# $INFRA_DIR before the first CDK call below, so the pinned CLI is present by
+# the time it is actually invoked.
 CDK="npx cdk"
 PINNED_CDK_VERSION="$( (cd "$INFRA_DIR" && npx --no-install cdk --version) 2>/dev/null || true )"
 if [[ -n "$PINNED_CDK_VERSION" ]]; then
@@ -426,7 +466,10 @@ echo -e "  Mode:           ${BOLD}Env update only (no CDK, no build)${NC}"
 else
 echo -e "  Fargate CPU:    ${BOLD}$FARGATE_CPU${NC}"
 echo -e "  Fargate Memory: ${BOLD}${FARGATE_MEMORY} MiB${NC}"
-echo -e "  Skip Bootstrap: ${BOLD}$SKIP_CDK_BOOTSTRAP${NC}"
+if [[ "$SKIP_CDK_BOOTSTRAP" == "true" ]]; then BOOTSTRAP_PLAN="never (--skip-bootstrap)"
+elif [[ "$FORCE_CDK_BOOTSTRAP" == "true" ]]; then BOOTSTRAP_PLAN="always (--bootstrap)"
+else BOOTSTRAP_PLAN="when the account needs it"; fi
+echo -e "  CDK bootstrap:  ${BOLD}$BOOTSTRAP_PLAN${NC}"
 echo -e "  Skip CDK:       ${BOLD}$SKIP_CDK_DEPLOY${NC}"
 fi
 echo ""
@@ -455,15 +498,105 @@ with open('$DEPLOY_CONFIG', 'w') as f:
 "
 log "Deployment config saved"
 
+# ── CDK dependencies ────────────────────────────────────────
+# `npm ci` installs exactly what infra/package-lock.json names (`npm install`
+# may move a version inside its range and rewrite the lock file). It replaces
+# node_modules, so it runs once, here, before the first call of the pinned CLI,
+# and not at all on a run that calls no CDK (--env-only).
+# npm says why when it fails (a lock file that package.json has left behind).
+if [[ "$SKIP_CDK_BOOTSTRAP" != "true" || "$SKIP_CDK_DEPLOY" != "true" ]]; then
+  info "Installing the CDK dependencies (npm ci in infra)..."
+  (cd "$INFRA_DIR" && npm ci --loglevel=error) || {
+    err "npm ci failed in $INFRA_DIR (it installs infra/package-lock.json as it is)."
+    exit 1
+  }
+fi
+
 # ── CDK Bootstrap ───────────────────────────────────────────
+# `cdk bootstrap` is needed once per account and region, and again when the
+# pinned CLI's bootstrap template is newer than the one deployed there. Both
+# sides are a number: the template the CLI would deploy carries its version
+# (`cdk bootstrap --show-template`, no AWS call), and the account holds the
+# deployed one in the parameter every CDK stack checks at deploy,
+# /cdk-bootstrap/<qualifier>/version. One read of that parameter decides. With
+# the account at that version or above, `cdk bootstrap` has nothing to bring
+# (the CLI does not go down a version) and is not run. Whenever either number
+# cannot be read as a number (no parameter, no permission to read it), it runs
+# as before. --bootstrap runs it whatever the read says; --skip-bootstrap
+# neither reads nor runs.
+# The qualifier is the one `cdk bootstrap` and the stacks use: CDK's default,
+# or the context value @aws-cdk/core:bootstrapQualifier when infra/cdk.json,
+# infra/cdk.context.json or ~/.cdk.json sets one. Files that disagree, or one
+# that cannot be read, give no qualifier, and then the read decides nothing.
+bootstrap_qualifier() {
+  python3 - "$INFRA_DIR/cdk.json" "$INFRA_DIR/cdk.context.json" "$HOME/.cdk.json" <<'PY'
+import json, os, re, sys
+KEY = "@aws-cdk/core:bootstrapQualifier"
+found = set()
+for path in sys.argv[1:]:
+    if not os.path.exists(path):
+        continue
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        sys.exit(0)
+    if not isinstance(data, dict):
+        sys.exit(0)
+    for holder in (data, data.get("context")):
+        if isinstance(holder, dict) and KEY in holder:
+            found.add(str(holder[KEY]))
+if not found:
+    print("hnb659fds")
+elif len(found) == 1 and re.fullmatch(r"[a-z0-9]{1,10}", next(iter(found))):
+    print(found.pop())
+PY
+}
+cli_bootstrap_version() {
+  (cd "$INFRA_DIR" && $CDK bootstrap --show-template 2>/dev/null) \
+    | awk '/^  CdkBootstrapVersion:/ { found = 1; next }
+           found && /^  [^ ]/ { exit }
+           found && /^      Value:/ { gsub(/[^0-9]/, "", $2); print $2; exit }'
+}
+account_bootstrap_version() {
+  aws_cmd ssm get-parameter --name "/cdk-bootstrap/$1/version" \
+    --query Parameter.Value --output text 2>/dev/null
+}
+bootstrap_needed() {
+  [[ "$FORCE_CDK_BOOTSTRAP" == "true" ]] && { info "--bootstrap: running cdk bootstrap without reading the account's version."; return 0; }
+  local wanted have qualifier
+  qualifier="$(bootstrap_qualifier || true)"
+  if [[ -z "$qualifier" ]]; then
+    info "The CDK context files do not agree on one bootstrap qualifier; bootstrapping."
+    return 0
+  fi
+  wanted="$(cli_bootstrap_version || true)"
+  if [[ ! "$wanted" =~ ^[0-9]{1,9}$ ]]; then
+    info "The pinned CDK CLI did not say which bootstrap version it brings; bootstrapping."
+    return 0
+  fi
+  have="$(account_bootstrap_version "$qualifier" || true)"
+  have="${have%$'\r'}"
+  if [[ ! "$have" =~ ^[0-9]{1,9}$ ]]; then
+    info "No readable CDK bootstrap version in $ACCOUNT_ID/$AWS_REGION (/cdk-bootstrap/$qualifier/version); bootstrapping (version $wanted)."
+    return 0
+  fi
+  if (( 10#$have < 10#$wanted )); then
+    info "CDK bootstrap in $ACCOUNT_ID/$AWS_REGION is at version $have; the pinned CLI brings $wanted."
+    return 0
+  fi
+  log "CDK bootstrap in $ACCOUNT_ID/$AWS_REGION is at version $have (the pinned CLI brings $wanted): not run. --bootstrap runs it anyway."
+  return 1
+}
 if [[ "$SKIP_CDK_BOOTSTRAP" != "true" ]]; then
   header "CDK Bootstrap"
-  info "Bootstrapping CDK in $ACCOUNT_ID/$AWS_REGION..."
-  cd "$INFRA_DIR"
-  npm install --silent
-  CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" CDK_DEFAULT_REGION="$AWS_REGION" \
-    $CDK bootstrap "aws://$ACCOUNT_ID/$AWS_REGION" ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"}
-  log "CDK bootstrap complete"
+  if bootstrap_needed; then
+    info "Bootstrapping CDK in $ACCOUNT_ID/$AWS_REGION..."
+    cd "$INFRA_DIR"
+    CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" CDK_DEFAULT_REGION="$AWS_REGION" \
+      $CDK bootstrap "aws://$ACCOUNT_ID/$AWS_REGION" ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"}
+    log "CDK bootstrap complete"
+  fi
 fi
 
 # ── Build the metering admin console SPA (metering only) ────
@@ -512,7 +645,6 @@ fi
 if [[ "$SKIP_CDK_DEPLOY" != "true" ]]; then
   header "CDK Deploy"
   cd "$INFRA_DIR"
-  npm install --silent
 
   if [[ "$METERING" == "on" ]]; then
     info "Deploying the five base stacks plus opt-in Metering (CDK resolves dependencies)."
@@ -802,11 +934,13 @@ if [[ "$METERING" == "on" ]]; then
   QUICK_TOPOLOGY+=(--metering --metering-mode "$METERING_MODE")
 fi
 QUICK_ENV=$(printf '%q ' ./deploy.sh --env-only "${QUICK_COMMON[@]}")
-QUICK_REDEPLOY=$(printf '%q ' ./deploy.sh --skip-bootstrap "${QUICK_COMMON[@]}" "${QUICK_TOPOLOGY[@]}")
-QUICK_FULL=$(printf '%q ' ./deploy.sh "${QUICK_COMMON[@]}" "${QUICK_TOPOLOGY[@]}")
+# A later run reads the account's bootstrap version by itself; only a run
+# that was told never to bootstrap says so again.
+QUICK_BOOTSTRAP=()
+[[ "$SKIP_CDK_BOOTSTRAP" == "true" && "$ENV_ONLY" != "true" ]] && QUICK_BOOTSTRAP=(--skip-bootstrap)
+QUICK_REDEPLOY=$(printf '%q ' ./deploy.sh ${QUICK_BOOTSTRAP[@]+"${QUICK_BOOTSTRAP[@]}"} "${QUICK_COMMON[@]}" "${QUICK_TOPOLOGY[@]}")
 echo -e "    Update env vars only:    ${BOLD}${QUICK_ENV% }${NC}"
 echo -e "    Redeploy (infra+image):  ${BOLD}${QUICK_REDEPLOY% }${NC}"
-echo -e "    Full redeploy:           ${BOLD}${QUICK_FULL% }${NC}"
 if [[ -n "$APP_DOMAIN" ]]; then
   echo -e "    DNS CNAME:        ${BOLD}$APP_DOMAIN → $CF_DOMAIN${NC}"
 fi

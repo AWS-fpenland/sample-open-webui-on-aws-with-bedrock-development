@@ -10,7 +10,7 @@ SPDX-License-Identifier: MIT-0
 - **Infrastructure:** AWS CDK v2 in TypeScript (`infra/`), using Node.js 20+ and npm.
 - **Runtime integration:** Python for AgentCore gateway Lambdas, metering functions, the Claude pipe/seeder, and capability probing.
 - **Console:** React, TypeScript, Vite, and Cloudscape for the optional metering administration and self-service UI.
-- **Deployment:** Bash `deploy.sh` orchestrates AWS account/region selection, CDK bootstrap/deploy, dependency vendoring, stack-output collection, and ECS environment updates.
+- **Deployment:** Bash `deploy.sh` orchestrates AWS account/region selection, CDK bootstrap (only when the account's bootstrap version is absent, unreadable or below the pinned CLI's) and deploy, dependency vendoring, stack-output collection, and ECS environment updates.
 - **AWS services:** ECS Fargate, CloudFront, internal ALB, VPC, Aurora PostgreSQL with pgvector, ElastiCache Redis, S3, DynamoDB, EventBridge, SQS, Secrets Manager, Cognito, Lambda, Bedrock, and Bedrock AgentCore.
 - **Application:** Official Open WebUI container, operator-selectable via `OPEN_WEBUI_IMAGE` in `.env` (default: latest official release) and resolved to an immutable digest at deploy time by `scripts/resolve-owui-image.py`; there is no Docker build in this repository.
 
@@ -39,7 +39,6 @@ Run deployment commands from the repository root in a Bash-compatible shell:
 cp .env.example .env
 ./deploy.sh
 ./deploy.sh --env-only
-./deploy.sh --skip-bootstrap
 ```
 
 Run metering tests from the repository root:
