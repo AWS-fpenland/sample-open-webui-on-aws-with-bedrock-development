@@ -14,7 +14,10 @@ Projects cannot be deleted, only archived, and an archived project rejects
 inference for good. So on Delete this resource archives only the projects it
 names: the prefix plus each configured group, and the catch-all, as exact
 names. A project of another deployment or one made by hand is left as it is,
-whatever its name starts with. On Update the project of a group that left the
+whatever its name starts with. A Delete ends inside the function's time: each
+call gets the smaller of 30 seconds and what is left before the function's
+deadline, and with too little left no further call is made; what was not
+archived by then is named in the log and stays active. On Update the project of a group that left the
 configuration stays active and is named in the log: the previous interceptor
 version may still send its id, and a rollback would need it.
 CDK custom-resources Provider framework contract: return a dict.
@@ -50,7 +53,46 @@ def _urlopen_https(target, timeout: float):
     return urllib.request.urlopen(target, timeout=timeout)  # nosec B310 — scheme allowlisted above
 
 
-def _call(method: str, path: str, region: str, payload: dict | None = None) -> tuple[int, dict]:
+CALL_TIMEOUT_SECONDS = 30
+# A Delete stops calling this long before the function's own timeout, so that
+# what it left is logged and the answer reaches the provider framework.
+DELETE_MARGIN_SECONDS = 10
+# With less than this left a Delete makes no further call.
+DELETE_MIN_CALL_SECONDS = 2
+
+
+class _OutOfTime(Exception):
+    """A Delete has too little of the function's time left for another call."""
+
+
+def _fixed_timeout() -> float:
+    return CALL_TIMEOUT_SECONDS
+
+
+def _delete_timeout(context):
+    """Returns a function giving the timeout of a Delete's next call.
+
+    It is the smaller of the usual timeout and what the function has left less
+    the margin, read from `context` before each call; it raises _OutOfTime
+    with less than the floor left. Without a readable `context` each call gets
+    the usual timeout.
+    """
+    remaining_ms = getattr(context, "get_remaining_time_in_millis", None)
+    if not callable(remaining_ms):
+        return _fixed_timeout
+
+    def timeout() -> float:
+        left = remaining_ms() / 1000 - DELETE_MARGIN_SECONDS
+        if left < DELETE_MIN_CALL_SECONDS:
+            raise _OutOfTime(f"out of time ({max(left, 0):.0f} s left before the function's deadline)")
+        return min(CALL_TIMEOUT_SECONDS, left)
+
+    return timeout
+
+
+def _call(
+    method: str, path: str, region: str, payload: dict | None = None, timeout: float = CALL_TIMEOUT_SECONDS
+) -> tuple[int, dict]:
     url = f"https://bedrock-mantle.{region}.api.aws{path}"
     data = json.dumps(payload).encode() if payload is not None else None
     req = AWSRequest(method=method, url=url, data=data, headers={"Content-Type": "application/json"})
@@ -58,7 +100,7 @@ def _call(method: str, path: str, region: str, payload: dict | None = None) -> t
     SigV4Auth(creds, "bedrock", region).add_auth(req)
     http_req = urllib.request.Request(url, data=data, headers=dict(req.headers), method=method)
     try:
-        with _urlopen_https(http_req, timeout=30) as r:
+        with _urlopen_https(http_req, timeout=timeout) as r:
             return r.status, json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"{}")
@@ -72,13 +114,16 @@ def _own_names(groups: list[str], prefix: str) -> list[tuple[str, str]]:
     return [(g, f"{prefix}{'unassigned' if g == '*' else g}") for g in [*groups, "*"]]
 
 
-def _list_projects(region: str) -> list[dict]:
-    """Every project of the account: the list is read to its last page."""
+def _list_projects(region: str, timeout=_fixed_timeout) -> list[dict]:
+    """Every project of the account: the list is read to its last page.
+
+    `timeout()` gives each page's timeout, and may raise to stop the list.
+    """
     projects: list[dict] = []
     after = None
     for _ in range(MAX_LIST_PAGES):
         query = f"?after={urllib.parse.quote(after, safe='')}" if after else ""
-        status, body = _call("GET", f"/v1/organization/projects{query}", region)
+        status, body = _call("GET", f"/v1/organization/projects{query}", region, timeout=timeout())
         if status != 200:
             raise RuntimeError(f"list projects failed: {status} {json.dumps(body)[:200]}")
         projects.extend(p for p in body.get("data") or [] if isinstance(p, dict))
@@ -111,23 +156,29 @@ def _ensure_projects(groups: list[str], prefix: str, region: str, tags: dict) ->
     return mapping
 
 
-def _archive_own_projects(groups: list[str], prefix: str, region: str) -> None:
+def _archive_own_projects(groups: list[str], prefix: str, region: str, timeout=_fixed_timeout) -> None:
     """Archive the active projects with this resource's exact names.
 
-    What could not be listed or archived is logged by name and stays active.
+    What could not be listed or archived, for a failed call or for lack of
+    time (`timeout()` raised _OutOfTime), is logged by name and stays active.
     """
     names = {name for _, name in _own_names(groups, prefix)}
     try:
-        projects = _list_projects(region)
+        projects = _list_projects(region, timeout)
     except Exception as e:  # noqa: BLE001 — teardown must end
         log.warning(f"delete: could not list projects, left active: {sorted(names)}: {e}")
         return
-    for p in projects:
+    own = [p for p in projects if p.get("name") in names and p.get("status") == "active"]
+    for i, p in enumerate(own):
         name = p.get("name")
-        if name not in names or p.get("status") != "active":
-            continue
         try:
-            status, body = _call("POST", f"/v1/organization/projects/{p['id']}/archive", region)
+            status, body = _call(
+                "POST", f"/v1/organization/projects/{p['id']}/archive", region, timeout=timeout()
+            )
+        except _OutOfTime as e:
+            left = [f"{q.get('name')} ({q.get('id')})" for q in own[i:]]
+            log.warning(f"delete: {e}, not archived, left active: {left}")
+            return
         except Exception as e:  # noqa: BLE001 — teardown must end
             log.warning(f"delete: archive of project {name} ({p.get('id')}) failed, left active: {e}")
             continue
@@ -188,7 +239,9 @@ def handler(event, context):
     if request_type == "Delete":
         old = event.get("PhysicalResourceId", "")
         try:
-            _archive_own_projects(json.loads(props.get("Groups", "[]")), prefix, region)
+            _archive_own_projects(
+                json.loads(props.get("Groups", "[]")), prefix, region, _delete_timeout(context)
+            )
         except Exception as e:  # noqa: BLE001 — a stack's delete must end
             log.warning(f"delete: projects named {prefix}… left active: {e}")
         return {"PhysicalResourceId": old or f"metering-projects-{prefix}"}

@@ -50,14 +50,35 @@ class _Response:
         return False
 
 
+class FakeContext:
+    """A Lambda context over a faked clock: the time left only goes down as calls spend it."""
+
+    def __init__(self, seconds: float):
+        self.left = seconds
+
+    def get_remaining_time_in_millis(self) -> int:
+        return int(self.left * 1000)
+
+
 class FakeProjects:
-    """In-memory Projects API: list (in pages), create, archive. Names are not unique."""
+    """In-memory Projects API: list (in pages), create, archive. Names are not unique.
+
+    With a `context`, a call for which `hangs(method, path)` is true spends its
+    whole timeout of the context's time and times out, as does one given less
+    than the `takes` seconds an answer needs; any other call spends `takes`
+    seconds and answers.
+    """
 
     def __init__(self, page_size: int = 20):
         self.page_size = page_size
         self.projects: list[dict] = []
         self.calls: list[tuple[str, str]] = []
         self.fail: dict[tuple[str, str], int | Exception] = {}
+        self.context: FakeContext | None = None
+        self.hangs = lambda method, path: False
+        self.takes = 0.0
+        self.timeouts: list[float] = []
+        self.left_at_call: list[float] = []
 
     def add(self, name: str, status: str = "active") -> str:
         pid = f"proj_{len(self.projects) + 1}"
@@ -83,6 +104,13 @@ class FakeProjects:
         method, path = req.get_method(), parts.path
         query = dict(urllib.parse.parse_qsl(parts.query))
         self.calls.append((method, path))
+        self.timeouts.append(timeout)
+        if self.context is not None:
+            self.left_at_call.append(self.context.left)
+            if self.hangs(method, path) or self.takes > timeout:
+                self.context.left -= timeout
+                raise TimeoutError("timed out")
+            self.context.left -= self.takes
         failure = self.fail.get((method, path))
         if isinstance(failure, Exception):
             raise failure
@@ -460,6 +488,173 @@ def test_delete_ends_when_an_archive_fails_and_still_archives_the_rest(api, capl
     assert f"{PREFIX}admins" in warnings[0] and mapping["admins"] in warnings[0] and said in warnings[0]
     infos = [r.getMessage() for r in caplog.records if r.getMessage().startswith("delete: archived")]
     assert len(infos) == 2 and f"{PREFIX}basic-users" in infos[0] and f"{PREFIX}unassigned" in infos[1]
+
+
+GROUPS = ["admins", "basic-users", "power-users"]
+OWN = [f"{PREFIX}{g}" for g in [*GROUPS, "unassigned"]]
+
+
+def _is_archive(method, path):
+    return path.endswith("/archive")
+
+
+def _deleting(api, seconds, hangs=lambda method, path: False, takes=0.0):
+    """The configured groups' projects made, then a context with `seconds` of function time."""
+    mapping = _mapping(prov.handler(_event("Create", GROUPS), None))
+    api.calls.clear()
+    api.timeouts.clear()
+    api.context = FakeContext(seconds)
+    api.hangs, api.takes = hangs, takes
+    return mapping
+
+
+def test_delete_where_every_call_hangs_ends_inside_the_functions_time_and_names_what_it_left(api, caplog):
+    mapping = _deleting(api, 120, hangs=lambda method, path: True)
+
+    result = prov.handler(_event("Delete", GROUPS), api.context)
+
+    assert result == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
+    assert api.context.left >= prov.DELETE_MARGIN_SECONDS
+    assert api.calls == [("GET", "/v1/organization/projects")] and api.timeouts == [30]
+    assert [api.status_of(pid) for pid in mapping.values()] == ["active"] * 4
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1 and "timed out" in warnings[0]
+    assert all(name in warnings[0] for name in OWN)
+
+
+def test_delete_where_the_archives_hang_archives_none_and_calls_nothing_after_the_deadline(api, caplog):
+    mapping = _deleting(api, 120, hangs=_is_archive)
+
+    result = prov.handler(_event("Delete", GROUPS), api.context)
+
+    assert result == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
+    assert api.context.left >= prov.DELETE_MARGIN_SECONDS
+    assert [api.status_of(pid) for pid in mapping.values()] == ["active"] * 4
+    # 120 s less the margin is 110 s: three calls of 30 s, and the fourth gets what is left.
+    assert api.timeouts == [30, 30, 30, 30, 20]
+    assert all(
+        left - timeout >= prov.DELETE_MARGIN_SECONDS for left, timeout in zip(api.left_at_call, api.timeouts)
+    )
+    warnings = _warnings(caplog)
+    assert len(warnings) == 4
+    for warning, name, pid in zip(warnings, OWN, mapping.values()):
+        assert f"{name} ({pid})" in warning and "left active" in warning
+
+
+def test_delete_with_little_time_makes_no_call_after_the_deadline_and_names_the_rest(api, caplog):
+    mapping = _deleting(api, 60, hangs=_is_archive)
+
+    result = prov.handler(_event("Delete", GROUPS), api.context)
+
+    assert result == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
+    assert api.context.left == prov.DELETE_MARGIN_SECONDS
+    assert [api.status_of(pid) for pid in mapping.values()] == ["active"] * 4
+    ids = list(mapping.values())
+    assert api.calls == [
+        ("GET", "/v1/organization/projects"),
+        ("POST", f"/v1/organization/projects/{ids[0]}/archive"),
+        ("POST", f"/v1/organization/projects/{ids[1]}/archive"),
+    ]
+    assert api.timeouts == [30, 30, 20]
+    warnings = _warnings(caplog)
+    assert len(warnings) == 3
+    assert f"{OWN[0]} ({ids[0]})" in warnings[0] and f"{OWN[1]} ({ids[1]})" in warnings[1]
+    assert "out of time" in warnings[2] and "left active" in warnings[2]
+    assert f"{OWN[2]} ({ids[2]})" in warnings[2] and f"{OWN[3]} ({ids[3]})" in warnings[2]
+    assert OWN[0] not in warnings[2] and OWN[1] not in warnings[2]
+
+
+def test_delete_archives_what_it_has_time_for_and_names_the_rest(api, caplog):
+    mapping = _deleting(api, 60, takes=20)  # every call answers, slowly
+
+    result = prov.handler(_event("Delete", GROUPS), api.context)
+
+    assert result == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
+    assert api.context.left == prov.DELETE_MARGIN_SECONDS
+    assert [api.status_of(pid) for pid in mapping.values()] == ["archived", "active", "active", "active"]
+    assert api.timeouts == [30, 30, 10]  # the second archive is given the 10 s that are left
+    ids = list(mapping.values())
+    warnings = _warnings(caplog)
+    assert len(warnings) == 2
+    assert f"{OWN[1]} ({ids[1]})" in warnings[0] and "timed out" in warnings[0]
+    assert "out of time" in warnings[1]
+    assert f"{OWN[2]} ({ids[2]})" in warnings[1] and f"{OWN[3]} ({ids[3]})" in warnings[1]
+    assert OWN[0] not in warnings[1] and OWN[1] not in warnings[1]
+
+
+def test_delete_whose_list_runs_out_of_time_between_pages_archives_none_and_names_all(api, caplog):
+    api.page_size = 1
+    mapping = _deleting(api, 60, takes=25)
+
+    result = prov.handler(_event("Delete", GROUPS), api.context)
+
+    assert result == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
+    assert api.calls == [("GET", "/v1/organization/projects")] * 2 and api.timeouts == [30, 25]
+    assert api.context.left == prov.DELETE_MARGIN_SECONDS
+    assert [api.status_of(pid) for pid in mapping.values()] == ["active"] * 4
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1 and "could not list" in warnings[0] and "out of time" in warnings[0]
+    assert all(name in warnings[0] for name in OWN)
+
+
+def test_delete_with_less_than_the_floor_left_makes_no_call(api, caplog):
+    seconds = prov.DELETE_MARGIN_SECONDS + prov.DELETE_MIN_CALL_SECONDS - 0.5
+    mapping = _deleting(api, seconds)
+
+    result = prov.handler(_event("Delete", GROUPS), api.context)
+
+    assert result == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
+    assert api.calls == [] and api.context.left == seconds
+    assert [api.status_of(pid) for pid in mapping.values()] == ["active"] * 4
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1 and "out of time" in warnings[0]
+    assert all(name in warnings[0] for name in OWN)
+
+
+def test_delete_with_the_floor_left_still_calls(api):
+    _deleting(api, prov.DELETE_MARGIN_SECONDS + prov.DELETE_MIN_CALL_SECONDS, hangs=lambda method, path: True)
+
+    prov.handler(_event("Delete", GROUPS), api.context)
+
+    assert api.calls == [("GET", "/v1/organization/projects")]
+    assert api.timeouts == [prov.DELETE_MIN_CALL_SECONDS]
+
+
+def test_delete_with_time_to_spare_archives_all_with_the_usual_timeout(api, caplog):
+    mapping = _deleting(api, 120, takes=1)
+
+    prov.handler(_event("Delete", GROUPS), api.context)
+
+    assert [api.status_of(pid) for pid in mapping.values()] == ["archived"] * 4
+    assert api.timeouts == [30] * 5
+    assert _warnings(caplog) == []
+
+
+def test_delete_ends_when_the_context_cannot_say_what_is_left(api, caplog):
+    mapping = _deleting(api, 120)
+
+    class Broken:
+        def get_remaining_time_in_millis(self):
+            raise RuntimeError("no clock")
+
+    result = prov.handler(_event("Delete", GROUPS), Broken())
+
+    assert result == {"PhysicalResourceId": f"metering-projects-{PREFIX}"}
+    assert api.calls == []
+    assert [api.status_of(pid) for pid in mapping.values()] == ["active"] * 4
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1 and all(name in warnings[0] for name in OWN)
+
+
+@pytest.mark.parametrize("request_type", ["Create", "Update"])
+def test_create_and_update_take_no_deadline_and_fail_on_a_call_that_hangs(api, request_type):
+    api.context = FakeContext(5)
+    api.hangs = lambda method, path: True
+
+    with pytest.raises(TimeoutError):
+        prov.handler(_event(request_type, GROUPS, old_groups=GROUPS), api.context)
+
+    assert api.timeouts == [30]
 
 
 def test_an_unknown_request_type_is_refused(api):
