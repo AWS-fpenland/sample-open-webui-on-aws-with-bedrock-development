@@ -613,7 +613,8 @@ After stack removal, inventory and deliberately handle:
 - retained or non-empty S3 buckets and object versions;
 - Secrets Manager secrets and recovery windows;
 - CloudWatch log groups, alarms, dashboards, and SNS subscriptions;
-- any archived Mantle Projects;
+- any Mantle Projects: archived ones, and active ones the provisioner did not
+  archive (see [Team attribution](METERING.md#team-attribution));
 - metering table/backups if a stack could not be deleted cleanly; and
 - NAT, endpoints, ENIs, or network resources blocked by retained dependencies.
 
