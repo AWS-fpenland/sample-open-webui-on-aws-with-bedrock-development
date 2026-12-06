@@ -173,8 +173,8 @@ def _settle(detail: dict):
     counter_key = {"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}}
 
     # Settle consumes the caller's OPEN admission estimate. The interceptor's
-    # estimate key is a gateway-side hash (sub + body + minute) the app-tier
-    # capture can never reconstruct, so matching is by CONTENT, not key: the
+    # estimate key is made at random for each admission, and the app-tier
+    # capture never sees it, so matching is by CONTENT, not key: the
     # oldest OPEN estimate for the same (sub, model). The OPEN set is small by
     # construction (bounded by max-stream-duration × request rate), so a
     # filtered GSI query is cheap. The matched estimate is ALSO the authoritative
