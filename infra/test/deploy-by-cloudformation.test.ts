@@ -99,9 +99,14 @@ describe('the default deployment, its address given with appHost', () => {
 
   // Registration is open with selfSignUp=on and ENABLE_OAUTH_SIGNUP is true, so
   // the role of an account in no permitted group is this setting. The stack
-  // gives it, and does not leave it to the image's own default.
-  test('an appEnv without DEFAULT_USER_ROLE: the task definition says pending', () => {
+  // names the value itself, whatever the image's own default is (pending, at
+  // v0.11.3 and v0.13.5).
+  test('an appEnv without DEFAULT_USER_ROLE: the task definition says pending, after the operator\'s settings', () => {
     expect(appEnvironment(s.templates['OpenWebUI-Compute']).DEFAULT_USER_ROLE).toBe('pending');
+    const container = resourcesOfType(s.templates['OpenWebUI-Compute'], 'AWS::ECS::TaskDefinition')[0]
+      .resource.Properties.ContainerDefinitions[0];
+    expect((container.Environment as any[]).slice(-3).map((e) => e.Name))
+      .toEqual(['WEBUI_NAME', 'ENABLE_SIGNUP', 'DEFAULT_USER_ROLE']);
     expect(SETTINGS.operatorDefaults).toEqual({ DEFAULT_USER_ROLE: 'pending' });
   });
 
@@ -252,6 +257,12 @@ describe('the config file: each deployment has its own image, address and settin
     const container = resourcesOfType(s.templates['OpenWebUI-Dev-Compute'], 'AWS::ECS::TaskDefinition')[0]
       .resource.Properties.ContainerDefinitions[0];
     expect((container.Environment as any[]).filter((e) => e.Name === 'DEFAULT_USER_ROLE')).toHaveLength(1);
+    // The operator's settings close the environment in the order given, as
+    // before there were defaults: a deployment that names the setting gets
+    // the task definition it had.
+    expect((container.Environment as any[]).slice(-2)).toEqual([
+      { Name: 'WEBUI_NAME', Value: 'Dev Chat' }, { Name: 'DEFAULT_USER_ROLE', Value: 'user' },
+    ]);
   }, 240_000);
 
   test('the command line wins over the file, for a named environment too', () => {

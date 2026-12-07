@@ -630,8 +630,9 @@ export class ComputeStack extends cdk.Stack {
   /**
    * The stack's own environment, the operator's checked settings, then the
    * default of each operator setting that has one and was not given
-   * (DEFAULT_USER_ROLE=pending). The defaults come last, so a deployment
-   * whose `appEnv` already names them keeps its task definition as it was.
+   * or was given empty (DEFAULT_USER_ROLE=pending). The defaults come last,
+   * so a deployment whose `appEnv` already names them keeps its task
+   * definition as it was.
    */
   private withAppEnv(appEnv: unknown, stackEnvironment: Record<string, string>): Record<string, string> {
     const operator = checkedAppEnv(appEnv, stackEnvironment);

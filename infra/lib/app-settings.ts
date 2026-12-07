@@ -83,9 +83,12 @@ export function checkedAppEnv(
 }
 
 /**
- * The defaults of the operator settings `appEnv` leaves out
- * (`operatorDefaults`). A default is for an operator setting only: one for a
- * name outside that list could not be overridden, so it is refused.
+ * The defaults of the operator settings `appEnv` leaves out or leaves empty
+ * (`operatorDefaults`). Empty counts as left out, as an empty line of `.env`
+ * does (scripts/deploy-settings.py): Open WebUI would take an empty
+ * DEFAULT_USER_ROLE as the role, not as "use your default". A default is for
+ * an operator setting only: one for a name outside that list could not be
+ * overridden, so it is refused.
  */
 export function operatorDefaultsFor(
   operator: Record<string, string>,
@@ -100,7 +103,7 @@ export function operatorDefaultsFor(
     if (typeof value !== 'string') {
       throw new Error(`config/app-settings.json: operatorDefaults.${name} must be a string.`);
     }
-    if (!Object.prototype.hasOwnProperty.call(operator, name)) defaults[name] = value;
+    if (!Object.prototype.hasOwnProperty.call(operator, name) || operator[name] === '') defaults[name] = value;
   }
   return defaults;
 }

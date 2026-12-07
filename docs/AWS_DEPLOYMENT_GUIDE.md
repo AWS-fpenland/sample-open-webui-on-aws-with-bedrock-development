@@ -291,7 +291,8 @@ deploy without it closes registration again.
 
 The Compute stack sets `DEFAULT_USER_ROLE=pending` in the task definition
 (`operatorDefaults` in [`config/app-settings.json`](../config/app-settings.json))
-unless `.env` or `appEnv` gives that setting another value, and it reads roles
+unless `.env` or `appEnv` gives that setting a value of its own (an empty one
+does not count), and it reads roles
 from the Cognito groups. The intent is that a registered account has no access
 until an administrator adds it to a permitted group. What Open WebUI does with
 these settings, read in its source at v0.11.3 and v0.13.5 (`config.py`,
@@ -305,7 +306,9 @@ these settings, read in its source at v0.11.3 and v0.13.5 (`config.py`,
   stack's `pending` therefore decides a new deployment. On an existing one,
   read the setting in the application.
 - **In no group:** an account's first sign-in creates it with the default
-  role. With `pending` it reaches only the "pending" page.
+  role. With `pending` it reaches only the "pending" page. The exception is
+  the first account of a new deployment, which the application makes an
+  administrator whatever its groups (see below).
 - **In a permitted group:** the role is set from the groups at every sign-in
   (`admin` for an administrator group, `user` for the others), over any role
   given inside the application.

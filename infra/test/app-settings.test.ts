@@ -22,9 +22,18 @@ describe('operatorDefaultsFor', () => {
     expect(loadAppSettings().operatorSettings).toContain('DEFAULT_USER_ROLE');
   });
 
-  test('a name the operator gave gets no default, whatever its value', () => {
+  test('a name the operator gave a value gets no default', () => {
     expect(operatorDefaultsFor({ DEFAULT_USER_ROLE: 'user' })).toEqual({});
-    expect(operatorDefaultsFor({ DEFAULT_USER_ROLE: '' })).toEqual({});
+    expect(operatorDefaultsFor({ DEFAULT_USER_ROLE: 'pending' })).toEqual({});
+  });
+
+  // Open WebUI reads an empty DEFAULT_USER_ROLE as the role itself, and
+  // deploy.sh drops an empty .env line: bare `-c appEnv` behaves the same.
+  test('an empty value is not a value: the default stands, in the operator\'s place', () => {
+    const operator = { DEFAULT_USER_ROLE: '', WEBUI_NAME: 'Team Chat' };
+    expect(operatorDefaultsFor(operator)).toEqual({ DEFAULT_USER_ROLE: 'pending' });
+    const merged = { ...operator, ...operatorDefaultsFor(operator) };
+    expect(Object.entries(merged)).toEqual([['DEFAULT_USER_ROLE', 'pending'], ['WEBUI_NAME', 'Team Chat']]);
   });
 
   test('a file without operatorDefaults gives none', () => {
