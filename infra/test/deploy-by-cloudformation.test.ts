@@ -22,7 +22,10 @@ import {
 
 const SETTINGS = JSON.parse(
   fs.readFileSync(path.join(__dirname, '..', '..', 'config', 'app-settings.json'), 'utf-8'),
-) as { operatorSettings: string[]; setByStack: Record<string, string>; derivedByStack: string[] };
+) as {
+  operatorSettings: string[]; operatorDefaults: Record<string, string>;
+  setByStack: Record<string, string>; derivedByStack: string[];
+};
 
 const appClient = (auth: Template) => {
   const clients = resourcesOfType(auth, 'AWS::Cognito::UserPoolClient');
@@ -94,6 +97,18 @@ describe('the default deployment, its address given with appHost', () => {
     expect(env.ENABLE_SIGNUP).toBe('false');
   });
 
+  // Registration is open with selfSignUp=on and ENABLE_OAUTH_SIGNUP is true, so
+  // the role of an account in no permitted group is this setting. The stack
+  // gives it, and does not leave it to the image's own default.
+  test('an appEnv without DEFAULT_USER_ROLE: the task definition says pending', () => {
+    expect(appEnvironment(s.templates['OpenWebUI-Compute']).DEFAULT_USER_ROLE).toBe('pending');
+    expect(SETTINGS.operatorDefaults).toEqual({ DEFAULT_USER_ROLE: 'pending' });
+  });
+
+  test('a default is given to operator settings only, so appEnv can replace each', () => {
+    for (const name of Object.keys(SETTINGS.operatorDefaults)) expect(SETTINGS.operatorSettings).toContain(name);
+  });
+
   // With WEBUI_AUTH off, Open WebUI signs every visitor in as an administrator.
   test('sign-in is on in the task definition, and is no operator setting', () => {
     expect(appEnvironment(s.templates['OpenWebUI-Compute']).WEBUI_AUTH).toBe('true');
@@ -111,6 +126,8 @@ describe('the default deployment, its address given with appHost', () => {
     for (const [name, value] of Object.entries(env)) {
       if (name in SETTINGS.setByStack) {
         expect({ [name]: value }).toEqual({ [name]: SETTINGS.setByStack[name] });
+      } else if (name in SETTINGS.operatorDefaults) {
+        expect({ [name]: value }).toEqual({ [name]: SETTINGS.operatorDefaults[name] });
       } else {
         expect(SETTINGS.derivedByStack).toContain(name);
       }
@@ -119,7 +136,8 @@ describe('the default deployment, its address given with appHost', () => {
     for (const name of SETTINGS.operatorSettings) {
       expect(Object.keys(SETTINGS.setByStack)).not.toContain(name);
       expect(SETTINGS.derivedByStack).not.toContain(name);
-      expect(Object.keys(env)).not.toContain(name);
+      // Not given in appEnv, an operator setting is in the task only by its default.
+      if (!(name in SETTINGS.operatorDefaults)) expect(Object.keys(env)).not.toContain(name);
     }
   });
 });
@@ -202,7 +220,7 @@ describe('the config file: each deployment has its own image, address and settin
   };
   const BOTH = {
     openWebuiImage: PLACEHOLDER_IMAGE, appHost: 'default.example.net', appEnv: { WEBUI_NAME: 'Default Chat' },
-    devOpenWebuiImage: DEV_IMAGE, devAppHost: 'dev.example.net', devAppEnv: { WEBUI_NAME: 'Dev Chat' },
+    devOpenWebuiImage: DEV_IMAGE, devAppHost: 'dev.example.net', devAppEnv: { WEBUI_NAME: 'Dev Chat', DEFAULT_USER_ROLE: 'user' },
   };
   const read = (s: Synthesis, prefix: string) => {
     expect(s.output).toContain('Successfully synthesized');
@@ -211,6 +229,7 @@ describe('the config file: each deployment has its own image, address and settin
     return {
       image: taskDefs[0].resource.Properties.ContainerDefinitions[0].Image,
       name: appEnvironment(compute).WEBUI_NAME,
+      role: appEnvironment(compute).DEFAULT_USER_ROLE,
       callback: appClient(s.templates[`${prefix}Auth`]).CallbackURLs,
     };
   };
@@ -219,14 +238,20 @@ describe('the config file: each deployment has its own image, address and settin
 
   test('the default deployment reads the plain keys', () => {
     expect(read(withConfig(BOTH), 'OpenWebUI-')).toEqual({
-      image: PLACEHOLDER_IMAGE, name: 'Default Chat', callback: ['https://default.example.net/oauth/oidc/callback'],
+      image: PLACEHOLDER_IMAGE, name: 'Default Chat', role: 'pending',
+      callback: ['https://default.example.net/oauth/oidc/callback'],
     });
   }, 240_000);
 
-  test('a named environment reads its own keys', () => {
-    expect(read(withConfig(BOTH, ['-c', 'environment=dev']), 'OpenWebUI-Dev-')).toEqual({
-      image: DEV_IMAGE, name: 'Dev Chat', callback: ['https://dev.example.net/oauth/oidc/callback'],
+  // devAppEnv gives DEFAULT_USER_ROLE: the operator's value, not the stack's default.
+  test('a named environment reads its own keys, and its DEFAULT_USER_ROLE wins over the default', () => {
+    const s = withConfig(BOTH, ['-c', 'environment=dev']);
+    expect(read(s, 'OpenWebUI-Dev-')).toEqual({
+      image: DEV_IMAGE, name: 'Dev Chat', role: 'user', callback: ['https://dev.example.net/oauth/oidc/callback'],
     });
+    const container = resourcesOfType(s.templates['OpenWebUI-Dev-Compute'], 'AWS::ECS::TaskDefinition')[0]
+      .resource.Properties.ContainerDefinitions[0];
+    expect((container.Environment as any[]).filter((e) => e.Name === 'DEFAULT_USER_ROLE')).toHaveLength(1);
   }, 240_000);
 
   test('the command line wins over the file, for a named environment too', () => {
@@ -250,7 +275,7 @@ describe('the config file: each deployment has its own image, address and settin
 
     const s = withConfig(withDomain, ['-c', 'environment=dev', '-c', 'appHost=dev.example.net', '-c', `openWebuiImage=${DEV_IMAGE}`]);
     expect(read(s, 'OpenWebUI-Dev-')).toEqual({
-      image: DEV_IMAGE, name: undefined, callback: ['https://dev.example.net/oauth/oidc/callback'],
+      image: DEV_IMAGE, name: undefined, role: 'pending', callback: ['https://dev.example.net/oauth/oidc/callback'],
     });
     expect(JSON.stringify(s.templates['OpenWebUI-Dev-Compute'])).not.toContain('chat.example.com');
   }, 480_000);
@@ -351,7 +376,10 @@ describe('a named environment (-c environment=dev) with metering on', () => {
 
   test('with metering on, config/app-settings.json still covers every name the stack sets', () => {
     const env = appEnvironment(s.templates['OpenWebUI-Dev-Compute']);
+    // No appEnv here: the only operator settings in the task are the defaults.
+    expect(env.DEFAULT_USER_ROLE).toBe('pending');
     for (const name of Object.keys(env)) {
+      if (name in SETTINGS.operatorDefaults) continue;
       expect([...Object.keys(SETTINGS.setByStack), ...SETTINGS.derivedByStack]).toContain(name);
       expect(SETTINGS.operatorSettings).not.toContain(name);
     }
