@@ -23,8 +23,12 @@
 # hashes, compiled from requirements.in by the command its header names. pip
 # installs nothing whose hash is not in it. The wheels asked for are the
 # function's (CPython 3.12 on x86_64 Linux, as infra/lib/gateway-stack.ts
-# declares it), not this machine's, so the asset is the same wherever the
-# command runs. The directory's .vendored file holds the lock file's SHA-256
+# declares it), not this machine's, so the packages are the same wherever the
+# command runs. The asset's hash is not: pip writes the packages' console
+# scripts under bin/ with the path of the Python that ran it, and their hashes
+# into the packages' RECORD files, so a function's asset differs from one
+# machine to another in those files alone. The functions run none of them.
+# The directory's .vendored file holds the lock file's SHA-256
 # with the platform asked for, and the names installed: a lock file or a
 # platform that changed since, or a name that is gone, installs again, and
 # what the last install left is removed first.
