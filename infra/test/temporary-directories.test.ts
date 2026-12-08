@@ -1,16 +1,19 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 /**
- * A synthesis leaves no copy of a Gateway function's package in the system's
+ * A synthesis leaves no copy of a function's package in the system's
  * temporary directory.
  *
- * The metering interceptor and the model refresher are packaged from several
- * places of the repository, so the Gateway stack puts each package together
- * in a directory of its own (lib/temporary-asset.ts). The refresher's holds
- * its vendored packages, about 36 MB. CDK copies the directory into the
- * output directory; these tests hold that the directory is gone after that,
- * also when the synthesis stops, that the package CDK copied is whole, and
- * that nothing is written beside the handlers in the working tree.
+ * Six functions are packaged from several places of the repository: the
+ * Gateway stack's metering interceptor and model refresher, and the Metering
+ * stack's debit, reconciler, pricing refresher and admin functions, each a
+ * handler with the shared pricing package. Their stacks put each package
+ * together in a directory of its own (lib/temporary-asset.ts). The model
+ * refresher's holds its vendored packages, about 36 MB. CDK copies the
+ * directory into the output directory; these tests hold that the directory
+ * is gone after that, also when the synthesis stops, that the package CDK
+ * copied is whole, and that nothing is written beside the handlers or into
+ * the pricing package in the working tree.
  *
  * Every test runs with a temporary directory of its own, so what it finds
  * there was made by its own synthesis.
@@ -29,7 +32,10 @@ import { useConsolePlaceholder } from './console-placeholder';
 import { INFRA_DIR, OFFLINE_ARGS, Template, resourcesOfType } from './offline';
 
 const REPO = path.join(__dirname, '..', '..');
-const PREFIXES = ['metering-interceptor-', 'model-refresher-'];
+const PREFIXES = [
+  'metering-interceptor-', 'model-refresher-',
+  'metering-debit-', 'metering-reconciler-', 'metering-pricing-refresher-', 'metering-admin-',
+];
 
 let tmp: string;
 
@@ -61,7 +67,11 @@ describe('the real app, metering and the model refresher on', () => {
   useConsolePlaceholder();
 
   test('no package directory is left, the packages are whole, and the handlers\' directories are untouched', () => {
-    const sources = ['metering-interceptor', 'refresher'].map((d) => path.join(REPO, 'gateway', d));
+    const sources = [
+      'gateway/metering-interceptor', 'gateway/refresher',
+      'metering/debit', 'metering/reconciler', 'metering/pricing-refresher', 'metering/admin-api',
+      'metering/pricing',
+    ].map((d) => path.join(REPO, d));
     const before = sources.map(listing);
     const outDir = path.join(tmp, 'cdk.out');
 
@@ -71,11 +81,14 @@ describe('the real app, metering and the model refresher on', () => {
     ], { cwd: INFRA_DIR, encoding: 'utf-8', timeout: 180_000, env: { ...process.env, TMPDIR: tmp } });
     expect(`${r.status}: ${r.stderr}`).toMatch(/^0: /);
 
-    // Both functions are in the template, each with the package CDK copied
+    // Each function is in its stack's template with the package CDK copied
     // for it, and the template names that copy as the CLI's synthesis does.
-    const gateway: Template = JSON.parse(fs.readFileSync(path.join(outDir, 'OpenWebUI-Gateway.template.json'), 'utf-8'));
-    const packaged = (id: RegExp): string[] => {
-      const found = resourcesOfType(gateway, 'AWS::Lambda::Function').filter((f) => id.test(f.id));
+    const template = (stack: string): Template =>
+      JSON.parse(fs.readFileSync(path.join(outDir, `${stack}.template.json`), 'utf-8'));
+    const gateway = template('OpenWebUI-Gateway');
+    const metering = template('OpenWebUI-Metering');
+    const packaged = (id: RegExp, stack: Template = gateway): string[] => {
+      const found = resourcesOfType(stack, 'AWS::Lambda::Function').filter((f) => id.test(f.id));
       expect(found).toHaveLength(1);
       const hash = (found[0].resource.Properties.Code.S3Key as string).replace(/\.zip$/, '');
       expect(found[0].resource.Metadata).toMatchObject({
@@ -91,6 +104,29 @@ describe('the real app, metering and the model refresher on', () => {
     expect(refresher).toEqual(expect.arrayContaining([
       ...before[1].map((line) => line.split(' ')[0]), 'model-capabilities.json', 'served_caps.py',
     ]));
+    // The Metering stack's four: the handler and every module of the pricing
+    // package, and nothing else but the pricing refresher's two added files.
+    const pricing = fs.readdirSync(path.join(REPO, 'metering', 'pricing'))
+      .filter((n) => n.endsWith('.py')).map((n) => `pricing/${n}`);
+    expect(pricing).toContain('pricing/__init__.py');
+    const withPricing = ['index.py', ...pricing].sort();
+    expect(packaged(/^DebitFn[0-9A-F]{8}$/, metering)).toEqual(withPricing);
+    expect(packaged(/^ReconcilerFn[0-9A-F]{8}$/, metering)).toEqual(withPricing);
+    expect(packaged(/^AdminFn[0-9A-F]{8}$/, metering)).toEqual(withPricing);
+    expect(packaged(/^PricingRefresherFn[0-9A-F]{8}$/, metering)).toEqual(
+      [...withPricing, 'model-capabilities.json', 'served_caps.py'].sort(),
+    );
+    // Each handler in its package is the one in the working tree.
+    const handlerOf = (id: RegExp): string => {
+      const fn = resourcesOfType(metering, 'AWS::Lambda::Function').find((f) => id.test(f.id))!;
+      return fs.readFileSync(path.join(outDir, fn.resource.Metadata!['aws:asset:path'], 'index.py'), 'utf-8');
+    };
+    for (const [id, dir] of [
+      [/^DebitFn[0-9A-F]{8}$/, 'debit'], [/^ReconcilerFn[0-9A-F]{8}$/, 'reconciler'],
+      [/^PricingRefresherFn[0-9A-F]{8}$/, 'pricing-refresher'], [/^AdminFn[0-9A-F]{8}$/, 'admin-api'],
+    ] as [RegExp, string][]) {
+      expect(handlerOf(id)).toBe(fs.readFileSync(path.join(REPO, 'metering', dir, 'index.py'), 'utf-8'));
+    }
 
     expect(fs.readdirSync(tmp).filter((name) => PREFIXES.some((p) => name.startsWith(p)))).toEqual([]);
     expect(sources.map(listing)).toEqual(before);
