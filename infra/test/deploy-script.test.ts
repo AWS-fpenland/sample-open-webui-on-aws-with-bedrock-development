@@ -154,7 +154,7 @@ function run(opts: {
     }
   }
   fs.copyFileSync(path.join(REPO, 'deploy.sh'), path.join(dir, 'deploy.sh'));
-  for (const f of ['scripts/deploy-settings.py', 'scripts/resolve-owui-image.py', 'config/app-settings.json']) {
+  for (const f of ['scripts/deploy-settings.py', 'scripts/resolve-owui-image.py', 'scripts/vendor-gateway-packages.sh', 'config/app-settings.json']) {
     fs.copyFileSync(path.join(REPO, f), path.join(dir, f));
   }
   for (const [name, body] of Object.entries(STUBS)) {
@@ -559,6 +559,9 @@ describe('deploy.sh ends at cdk deploy', () => {
   );
 });
 
+// deploy.sh holds none of this itself: it runs scripts/vendor-gateway-packages.sh, the
+// one command that does (test/gateway-packages.test.ts runs it alone). These tests keep
+// to what a deployment sees of it.
 describe('deploy.sh vendors the gateway functions\' packages from their lock files', () => {
   const saved = { openWebuiImage: DIGEST, appHost: HOST };
   const PROVISIONER = 'gateway/provisioner';
@@ -736,7 +739,7 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
   });
 
   test('the wheels asked for are those of the functions as the stack declares them', () => {
-    // --platform and --python-version in deploy.sh name x86_64 and Python 3.12. A function
+    // --platform and --python-version in the command name x86_64 and Python 3.12. A function
     // moved to another runtime or to arm64 needs the install command moved with it.
     const stack = fs.readFileSync(path.join(REPO, 'infra', 'lib', 'gateway-stack.ts'), 'utf-8');
     for (const d of ['provisioner', 'refresher']) {

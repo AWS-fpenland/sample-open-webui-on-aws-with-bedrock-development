@@ -40,7 +40,9 @@ cp .env.example .env
 
 See the [deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md). Do not present
 `npx cdk deploy --all` as an equivalent quick start: it needs the image
-digest, the address and the vendored dependencies first.
+digest, the address and the vendored dependencies first
+(`scripts/vendor-gateway-packages.sh`, from the repository root; synthesis
+refuses without them).
 
 ## Configuration precedence
 

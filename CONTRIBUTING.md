@@ -99,6 +99,16 @@ npm test
 npm run synth:offline
 ```
 
+The Gateway stack packages two functions with their own Python packages,
+which are not in git, and refuses to synthesize until they are installed. The
+tests stand in a placeholder for the length of a run; `synth:offline` needs
+the real ones, once and again when a lock file changes (Python 3 with pip, no
+credentials), from the repository root:
+
+```bash
+scripts/vendor-gateway-packages.sh   # add --refresher for -c enableModelRefresh=true
+```
+
 Synthesis with metering on packages the built console, so build it first
 (next section), then, from `infra/`:
 
