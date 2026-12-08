@@ -12,6 +12,15 @@ import * as path from 'path';
  */
 export const VENDOR_WHEELS = '--platform manylinux2014_x86_64 --implementation cp --python-version 3.12';
 
+/**
+ * The one name in the record that a run of the infra tests writes where the
+ * command has not run (test/gateway-packages-placeholder.ts): it stands for
+ * the packages only inside that run, which sets the variable below. The
+ * command installs over such a record.
+ */
+export const TEST_PLACEHOLDER = 'vendored-placeholder-written-by-the-tests';
+export const TEST_PLACEHOLDER_ENV = 'OWUI_TEST_ACCEPTS_PLACEHOLDER_PACKAGES';
+
 const REPO_DIR = path.join(__dirname, '..', '..');
 
 /**
@@ -19,19 +28,26 @@ const REPO_DIR = path.join(__dirname, '..', '..');
  * does. The same reading of `.vendored` as the command's own: the first line
  * is the SHA-256 of requirements.txt with the platform asked for, every line
  * after it names something the install left in the directory, and there is at
- * least one.
+ * least one. A record that names the tests' placeholder counts only inside a
+ * test run.
  */
 export function vendoredPackagesProblem(dir: string): string | undefined {
   const lockFile = path.join(dir, 'requirements.txt');
   if (!fs.existsSync(lockFile)) return 'it has no requirements.txt';
   const record = path.join(dir, '.vendored');
-  if (!fs.existsSync(record)) return 'it has no .vendored record: the packages were never installed';
+  if (!fs.statSync(record, { throwIfNoEntry: false })?.isFile()) {
+    return 'it has no .vendored record: the packages were never installed';
+  }
   const want = `${createHash('sha256').update(fs.readFileSync(lockFile)).digest('hex')} ${VENDOR_WHEELS}`;
   const lines = fs.readFileSync(record, 'utf-8').split('\n');
   if (lines[lines.length - 1] === '') lines.pop();
-  const [have, ...names] = lines.map((l) => l.trim());
+  // Spaces and tabs around a line are not part of it, as the command's `read` takes them.
+  const [have, ...names] = lines.map((l) => l.replace(/^[ \t]+|[ \t]+$/g, ''));
   if (have !== want) return 'its .vendored record is of another requirements.txt or platform: the packages are stale';
   if (names.length === 0) return 'its .vendored record names no package';
+  if (names.includes(TEST_PLACEHOLDER) && process.env[TEST_PLACEHOLDER_ENV] !== '1') {
+    return 'its .vendored record is the placeholder of a test run, not the packages';
+  }
   for (const name of names) {
     if (name === '' || !fs.existsSync(path.join(dir, name))) {
       return `its .vendored record names ${name === '' ? 'an empty line' : `${name}, which is not there`}`;
@@ -50,7 +66,7 @@ export function vendoredPackagesDir(dir: string, command: string): string {
   if (problem) {
     throw new Error(
       `${path.relative(REPO_DIR, dir)} cannot be packaged: ${problem}. ` +
-      `Run ${command} from the repository root, then synthesize again. deploy.sh runs it itself.`,
+      `Run ${command} from the repository root, then synthesize again.`,
     );
   }
   return dir;

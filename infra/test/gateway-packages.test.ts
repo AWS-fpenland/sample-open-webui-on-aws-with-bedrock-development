@@ -17,8 +17,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-import { VENDOR_WHEELS, vendoredPackagesDir, vendoredPackagesProblem } from '../lib/vendored-packages';
-import { VENDORED_DIRS, recordKey } from './gateway-packages-placeholder';
+import {
+  TEST_PLACEHOLDER, TEST_PLACEHOLDER_ENV, VENDOR_WHEELS, vendoredPackagesDir, vendoredPackagesProblem,
+} from '../lib/vendored-packages';
+import { VENDORED_DIRS, placePlaceholders, recordKey, removePlaceholders } from './gateway-packages-placeholder';
 import { OFFLINE_ARGS, resourcesOfType, synthesize } from './offline';
 
 const REPO = path.join(__dirname, '..', '..');
@@ -28,6 +30,7 @@ const [PROVISIONER, REFRESHER] = VENDORED_DIRS;
 // Stands for pip, as in deploy-script.test.ts: a directory and its metadata
 // for each `name==version` line of the -r file, into --target.
 const PIP_STUB = `#!/bin/bash
+[ "$1" = "--version" ] && exit "\${STUB_PIP3_ABSENT:-0}"
 echo "pip3 $*" >> "$STUB_LOG"
 [ "\${STUB_PIP_RC:-0}" = 0 ] || exit "$STUB_PIP_RC"
 target=""; req=""; prev=""
@@ -42,13 +45,29 @@ grep -E '^[a-z0-9-]+==' "$req" | while read -r line _; do
   echo "$version" > "$target/$name/version"
 done
 `;
+// \`python3 -m pip\`: absent, or the same stand-in under its other name. Everything else is the real python3.
+const PYTHON_STUB = `#!/bin/bash
+if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
+  [ "\${STUB_PIP_MODULE:-absent}" = absent ] && exit 1
+  shift 2
+  [ "$1" = "--version" ] && exit 0
+  echo "python3 -m pip $*" >> "$STUB_LOG"
+  STUB_LOG=/dev/null exec "$(dirname "$0")/pip3" "$@"
+fi
+exec "$REAL_PYTHON3" "$@"
+`;
+const REAL_PYTHON3 = spawnSync('bash', ['-c', 'command -v python3'], { encoding: 'utf-8' }).stdout.trim();
 // Anything that would reach AWS is recorded, and fails.
 const AWS_STUB = '#!/bin/bash\necho "aws $*" >> "$STUB_LOG"\nexit 1\n';
 
 interface Run { status: number | null; out: string; calls: string[]; dir: string }
 
 /** The real command in a copy of the repository that holds the two lock files and nothing else. */
-function vendor(args: string[] = [], opts: { dir?: string; pipRc?: number; pip?: boolean } = {}): Run {
+function vendor(args: string[] = [], opts: {
+  dir?: string; pipRc?: number;
+  /** Which pip there is: `pip3` (the default), only `python3 -m pip`, or none. */
+  pip?: 'pip3' | 'module' | 'none';
+} = {}): Run {
   const dir = opts.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'vendor-command-'));
   if (!opts.dir) {
     for (const d of ['bin', 'scripts', 'gateway/provisioner', 'gateway/refresher']) {
@@ -59,10 +78,9 @@ function vendor(args: string[] = [], opts: { dir?: string; pipRc?: number; pip?:
     }
     fs.copyFileSync(path.join(REPO, COMMAND), path.join(dir, COMMAND));
     fs.writeFileSync(path.join(dir, 'bin', 'aws'), AWS_STUB, { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, 'bin', 'pip3'), PIP_STUB, { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, 'bin', 'python3'), PYTHON_STUB, { mode: 0o755 });
   }
-  const pip = path.join(dir, 'bin', 'pip3');
-  if (opts.pip === false) fs.rmSync(pip, { force: true });
-  else fs.writeFileSync(pip, PIP_STUB, { mode: 0o755 });
   const log = path.join(dir, 'calls.log');
   fs.rmSync(log, { force: true });
   const r = spawnSync('bash', [path.join(dir, COMMAND), ...args], {
@@ -75,6 +93,9 @@ function vendor(args: string[] = [], opts: { dir?: string; pipRc?: number; pip?:
       HOME: dir,
       STUB_LOG: log,
       STUB_PIP_RC: String(opts.pipRc ?? 0),
+      STUB_PIP3_ABSENT: (opts.pip ?? 'pip3') === 'pip3' ? '0' : '1',
+      STUB_PIP_MODULE: opts.pip === 'module' ? 'present' : 'absent',
+      REAL_PYTHON3,
     },
   });
   return {
@@ -138,6 +159,33 @@ describe('scripts/vendor-gateway-packages.sh installs the lock files beside the 
     expect(vendoredPackagesProblem(dirOf(r, 'provisioner'))).toContain('no .vendored record');
   });
 
+  test('without pip3 it installs with python3 -m pip, the same flags', () => {
+    const r = vendor([], { pip: 'module' });
+    expect(r.status).toBe(0);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]).toMatch(/^python3 -m pip install .*--require-hashes .*--only-binary=:all: /);
+    expect(vendoredPackagesProblem(dirOf(r, 'provisioner'))).toBeUndefined();
+  });
+
+  test('with no pip at all it stops and says so; with nothing to install it does not ask for pip', () => {
+    const none = vendor([], { pip: 'none' });
+    expect(none.status).toBe(1);
+    expect(none.out).toContain('python3 with pip is required');
+    expect(fs.existsSync(path.join(dirOf(none, 'provisioner'), '.vendored'))).toBe(false);
+
+    const filled = vendor(['--refresher']);
+    const again = vendor(['--refresher'], { dir: filled.dir, pip: 'none' });
+    expect(again.status).toBe(0);
+    expect(again.out).not.toContain('pip is required');
+  });
+
+  test('--help prints the usage and installs nothing', () => {
+    const r = vendor(['--help']);
+    expect(r.status).toBe(0);
+    expect(r.out).toContain(`usage: ${COMMAND} [--refresher]`);
+    expect(r.calls).toEqual([]);
+  });
+
   test('the wheels it asks for are the ones the stack\'s check expects in the record', () => {
     const text = fs.readFileSync(path.join(REPO, COMMAND), 'utf-8');
     expect(text).toContain(`VENDOR_WHEELS=(${VENDOR_WHEELS})`);
@@ -147,6 +195,74 @@ describe('scripts/vendor-gateway-packages.sh installs the lock files beside the 
     const text = fs.readFileSync(path.join(REPO, 'deploy.sh'), 'utf-8');
     expect(text).toContain(`"$SCRIPT_DIR/${COMMAND}"`);
     expect(text).not.toMatch(/pip3? install|--require-hashes|\.vendored/);
+  });
+});
+
+describe('the placeholder of a test run stands for the packages only inside that run', () => {
+  /** A copy of the two directories, with the command, as a checkout that was never vendored. */
+  const checkout = () => {
+    const r = vendor(['--help']);
+    return { root: r.dir, dirs: ['provisioner', 'refresher'].map((d) => path.join(r.dir, 'gateway', d)) };
+  };
+  /** Runs `during` as outside a test run: without the variable the run sets. */
+  function outsideTheRun<T>(during: () => T): T {
+    const kept = process.env[TEST_PLACEHOLDER_ENV];
+    delete process.env[TEST_PLACEHOLDER_ENV];
+    try {
+      return during();
+    } finally {
+      process.env[TEST_PLACEHOLDER_ENV] = kept;
+    }
+  }
+
+  test('this run has the variable set, which is what lets its syntheses through', () => {
+    expect(process.env[TEST_PLACEHOLDER_ENV]).toBe('1');
+  });
+
+  test('placed where there is no record, accepted inside the run and refused outside it', () => {
+    const { dirs } = checkout();
+    placePlaceholders(dirs);
+    for (const dir of dirs) {
+      expect(fs.readFileSync(path.join(dir, '.vendored'), 'utf-8')).toBe(`${recordKey(dir)}\n${TEST_PLACEHOLDER}\n`);
+      expect(vendoredPackagesProblem(dir)).toBeUndefined();
+      expect(outsideTheRun(() => vendoredPackagesProblem(dir))).toContain('the placeholder of a test run');
+    }
+    removePlaceholders(dirs);
+    for (const dir of dirs) {
+      expect(fs.readdirSync(dir)).toEqual(['requirements.txt']);
+    }
+  });
+
+  test('the command installs over one that a killed run left behind, and takes the placeholder away', () => {
+    const { root, dirs } = checkout();
+    placePlaceholders(dirs);
+    const r = vendor(['--refresher'], { dir: root });
+    expect(r.status).toBe(0);
+    expect(r.calls).toHaveLength(2);
+    for (const dir of dirs) {
+      expect(fs.existsSync(path.join(dir, TEST_PLACEHOLDER))).toBe(false);
+      expect(outsideTheRun(() => vendoredPackagesProblem(dir))).toBeUndefined();
+    }
+  });
+
+  test('a directory the command filled is left as it is: the record, and what it names', () => {
+    const { root, dirs } = checkout();
+    expect(vendor([], { dir: root }).status).toBe(0);
+    const [provisioner, refresher] = dirs;
+    const record = fs.readFileSync(path.join(provisioner, '.vendored'), 'utf-8');
+    // A record of an older lock file is not replaced either: the tests then refuse as a synthesis does.
+    fs.writeFileSync(path.join(refresher, '.vendored'), 'stale\nrequests\n');
+    placePlaceholders(dirs);
+    removePlaceholders(dirs);
+    expect(fs.readFileSync(path.join(provisioner, '.vendored'), 'utf-8')).toBe(record);
+    expect(fs.existsSync(path.join(provisioner, 'boto3', 'version'))).toBe(true);
+    expect(fs.existsSync(path.join(provisioner, TEST_PLACEHOLDER))).toBe(false);
+    expect(fs.readFileSync(path.join(refresher, '.vendored'), 'utf-8')).toBe('stale\nrequests\n');
+  });
+
+  test('the name is the same in the command and in the stack\'s check', () => {
+    const text = fs.readFileSync(path.join(REPO, COMMAND), 'utf-8');
+    expect(text).toContain(`TEST_PLACEHOLDER=${TEST_PLACEHOLDER}\n`);
   });
 });
 
@@ -178,6 +294,7 @@ describe('the stack reads the record as the command wrote it', () => {
     ['the key of another platform', (k: string) => `${k.replace('x86_64', 'aarch64')}\nboto3\n`, 'another requirements.txt or platform'],
     ['the key of another lock file', (k: string) => `${'0'.repeat(64)}${k.slice(64)}\nboto3\n`, 'another requirements.txt or platform'],
     ['an empty record', () => '', 'another requirements.txt or platform'],
+    ['a key that ends in a carriage return', (k: string) => `${k}\r\nboto3\r\n`, 'another requirements.txt or platform'],
   ] as Array<[string, ((k: string) => string) | null, string]>)('a directory with %s is refused, and the message names the command', (_what, text, why) => {
     const r = vendor();
     const dir = path.join(r.dir, 'gateway', 'provisioner');
@@ -195,6 +312,16 @@ describe('the stack reads the record as the command wrote it', () => {
     const dir = path.join(r.dir, 'gateway', 'provisioner');
     const record = path.join(dir, '.vendored');
     fs.writeFileSync(record, fs.readFileSync(record, 'utf-8').trimEnd());
+    expect(vendoredPackagesProblem(dir)).toBeUndefined();
+    expect(vendor([], { dir: r.dir }).calls).toEqual([]);
+  });
+
+  test('spaces and tabs around a line are not part of it, for the stack as for the command', () => {
+    const r = vendor();
+    const dir = path.join(r.dir, 'gateway', 'provisioner');
+    const record = path.join(dir, '.vendored');
+    const [key, ...names] = fs.readFileSync(record, 'utf-8').split('\n').filter(Boolean);
+    fs.writeFileSync(record, [` ${key}\t`, ...names.map((n) => `\t${n} `)].join('\n') + '\n');
     expect(vendoredPackagesProblem(dir)).toBeUndefined();
     expect(vendor([], { dir: r.dir }).calls).toEqual([]);
   });
@@ -246,6 +373,30 @@ describe('the synthesis refuses a function it would package without its packages
     expect(s.status).not.toBe(0);
     expect(s.output).toContain('gateway/refresher cannot be packaged');
     expect(s.output).toContain(`Run ${COMMAND} --refresher from the repository root`);
+  }, 240_000);
+
+  test('the refresher on and a record of another lock file in gateway/refresher: refused', () => {
+    const stale = `${'0'.repeat(64)} ${VENDOR_WHEELS}\nrequests\n`;
+    const s = withRecord(REFRESHER, stale, () => synthesize([...OFFLINE_ARGS, ...REFRESH]));
+    expect(s.status).not.toBe(0);
+    expect(s.output).toContain('gateway/refresher cannot be packaged');
+    expect(s.output).toContain('the packages are stale');
+  }, 240_000);
+
+  test('a placeholder outside a test run: refused, as a record that is not of the packages', () => {
+    const record = `${recordKey(PROVISIONER)}\n${TEST_PLACEHOLDER}\n`;
+    const file = path.join(PROVISIONER, TEST_PLACEHOLDER);
+    // Where the command has not run, this run's own placeholder is that record and that file.
+    const own = fs.existsSync(file);
+    if (!own) fs.writeFileSync(file, 'left behind\n');
+    try {
+      const outside = withRecord(PROVISIONER, record, () => synthesize(OFFLINE_ARGS, [TEST_PLACEHOLDER_ENV]));
+      expect(outside.status).not.toBe(0);
+      expect(outside.output).toContain('the placeholder of a test run, not the packages');
+      expect(outside.output).toContain(`Run ${COMMAND} from the repository root`);
+    } finally {
+      if (!own) fs.rmSync(file);
+    }
   }, 240_000);
 
   test('the refresher off: its directory is not packaged, so its record is not asked for', () => {

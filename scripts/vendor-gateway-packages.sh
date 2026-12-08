@@ -40,19 +40,28 @@ REFRESHER=false
 for arg in "$@"; do
   case "$arg" in
     --refresher) REFRESHER=true ;;
-    -h|--help) sed -n '5,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) echo "usage: scripts/vendor-gateway-packages.sh [--refresher]"; exit 0 ;;
     *) err "Unknown argument: $arg (usage: scripts/vendor-gateway-packages.sh [--refresher])"; exit 2 ;;
   esac
 done
 
-if command -v pip3 >/dev/null 2>&1; then
-  PIP="pip3"
-elif python3 -m pip --version >/dev/null 2>&1; then
-  PIP="python3 -m pip"
-else
-  err "python3 with pip is required to vendor the gateway functions' packages."
-  exit 1
-fi
+# What a run of the infra tests stands in while the packages are not vendored
+# (infra/test/gateway-packages-placeholder.ts). A record that names it is of
+# no install: one that a killed test run left behind is installed over.
+TEST_PLACEHOLDER=vendored-placeholder-written-by-the-tests
+
+PIP=""
+find_pip() {   # asked only when there is something to install
+  [[ -z "$PIP" ]] || return 0
+  if pip3 --version >/dev/null 2>&1; then
+    PIP="pip3"
+  elif python3 -m pip --version >/dev/null 2>&1; then
+    PIP="python3 -m pip"
+  else
+    err "python3 with pip is required to vendor the gateway functions' packages."
+    exit 1
+  fi
+}
 
 vendored_from() {   # vendored_from DIR KEY: DIR holds what the install recorded as KEY left
   local dir=$1 want=$2 have name names=0
@@ -61,7 +70,7 @@ vendored_from() {   # vendored_from DIR KEY: DIR holds what the install recorded
     read -r have || return 1
     [[ "$have" == "$want" ]] || return 1
     while read -r name || [[ -n "$name" ]]; do
-      [[ -n "$name" && -e "$dir/$name" ]] || return 1
+      [[ -n "$name" && "$name" != "$TEST_PLACEHOLDER" && -e "$dir/$name" ]] || return 1
       names=$((names + 1))
     done
   } < "$dir/.vendored"
@@ -76,6 +85,7 @@ vendor_requirements() {   # vendor_requirements DIR WHAT
     log "$what packages already vendored from this requirements.txt"
     return 0
   fi
+  find_pip
   tmp=$(mktemp -d)
   if ! $PIP install --quiet --no-compile --require-hashes --only-binary=:all: "${VENDOR_WHEELS[@]}" \
       --target "$tmp" -r "$dir/requirements.txt"; then
