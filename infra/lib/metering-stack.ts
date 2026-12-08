@@ -96,7 +96,7 @@ export class MeteringStack extends cdk.Stack {
     // synthesis leaves no copy of it in the system's temporary directory.
     // `add` writes what one function needs beside its handler and the
     // pricing package.
-    const codeWithPricing = (
+    const stageWithPricing = (
       prefix: string, handlerDir: string, add?: (dir: string) => void,
     ): lambda.Code => new TemporaryDirectoryCode(prefix, (dir) => {
       fs.copyFileSync(path.join(handlerDir, 'index.py'), path.join(dir, 'index.py'));
@@ -180,7 +180,7 @@ export class MeteringStack extends cdk.Stack {
       functionName: `${envPrefix}open-webui-metering-debit`,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: codeWithPricing(
+      code: stageWithPricing(
         'metering-debit-', path.join(__dirname, '..', '..', 'metering', 'debit')),
       timeout: cdk.Duration.seconds(30),
       memorySize: 256,
@@ -461,7 +461,7 @@ export class MeteringStack extends cdk.Stack {
       handler: 'index.handler',
       // With the pricing package: the reconciler joins a ledger model id to
       // the bill's model name through pricing/identity.py.
-      code: codeWithPricing(
+      code: stageWithPricing(
         'metering-reconciler-', path.join(__dirname, '..', '..', 'metering', 'reconciler')),
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
@@ -508,7 +508,7 @@ export class MeteringStack extends cdk.Stack {
     // deployed and the row holds a valid list, otherwise the packaged
     // capability matrix. Stage the rule and the matrix beside the handler so
     // both resolve in the Lambda task root.
-    const pricingRefresherCode = codeWithPricing(
+    const pricingRefresherCode = stageWithPricing(
       'metering-pricing-refresher-', path.join(__dirname, '..', '..', 'metering', 'pricing-refresher'),
       (dir) => {
         fs.copyFileSync(
@@ -662,7 +662,7 @@ export class MeteringStack extends cdk.Stack {
       functionName: `${envPrefix}open-webui-metering-admin`,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: codeWithPricing(
+      code: stageWithPricing(
         'metering-admin-', path.join(__dirname, '..', '..', 'metering', 'admin-api')),
       timeout: cdk.Duration.seconds(15),
       memorySize: 512,

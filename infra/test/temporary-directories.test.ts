@@ -105,27 +105,32 @@ describe('the real app, metering and the model refresher on', () => {
       ...before[1].map((line) => line.split(' ')[0]), 'model-capabilities.json', 'served_caps.py',
     ]));
     // The Metering stack's four: the handler and every module of the pricing
-    // package, and nothing else but the pricing refresher's two added files.
-    const pricing = fs.readdirSync(path.join(REPO, 'metering', 'pricing'))
-      .filter((n) => n.endsWith('.py')).map((n) => `pricing/${n}`);
-    expect(pricing).toContain('pricing/__init__.py');
-    const withPricing = ['index.py', ...pricing].sort();
-    expect(packaged(/^DebitFn[0-9A-F]{8}$/, metering)).toEqual(withPricing);
-    expect(packaged(/^ReconcilerFn[0-9A-F]{8}$/, metering)).toEqual(withPricing);
-    expect(packaged(/^AdminFn[0-9A-F]{8}$/, metering)).toEqual(withPricing);
-    expect(packaged(/^PricingRefresherFn[0-9A-F]{8}$/, metering)).toEqual(
-      [...withPricing, 'model-capabilities.json', 'served_caps.py'].sort(),
-    );
-    // Each handler in its package is the one in the working tree.
-    const handlerOf = (id: RegExp): string => {
+    // package, and nothing else but the pricing refresher's two added files,
+    // each file with the content it has in the working tree.
+    const pricing = fs.readdirSync(path.join(REPO, 'metering', 'pricing')).filter((n) => n.endsWith('.py'));
+    expect(pricing).toContain('__init__.py');
+    const withPricing = (handler: string): Record<string, string> => ({
+      'index.py': `metering/${handler}/index.py`,
+      ...Object.fromEntries(pricing.map((n) => [`pricing/${n}`, `metering/pricing/${n}`])),
+    });
+    for (const [id, sourceOf] of [
+      [/^DebitFn[0-9A-F]{8}$/, withPricing('debit')],
+      [/^ReconcilerFn[0-9A-F]{8}$/, withPricing('reconciler')],
+      [/^AdminFn[0-9A-F]{8}$/, withPricing('admin-api')],
+      [/^PricingRefresherFn[0-9A-F]{8}$/, {
+        ...withPricing('pricing-refresher'),
+        'model-capabilities.json': 'config/model-capabilities.json',
+        'served_caps.py': 'gateway/served_caps.py',
+      }],
+    ] as [RegExp, Record<string, string>][]) {
+      const files = packaged(id, metering);
+      expect(files).toEqual(Object.keys(sourceOf).sort());
       const fn = resourcesOfType(metering, 'AWS::Lambda::Function').find((f) => id.test(f.id))!;
-      return fs.readFileSync(path.join(outDir, fn.resource.Metadata!['aws:asset:path'], 'index.py'), 'utf-8');
-    };
-    for (const [id, dir] of [
-      [/^DebitFn[0-9A-F]{8}$/, 'debit'], [/^ReconcilerFn[0-9A-F]{8}$/, 'reconciler'],
-      [/^PricingRefresherFn[0-9A-F]{8}$/, 'pricing-refresher'], [/^AdminFn[0-9A-F]{8}$/, 'admin-api'],
-    ] as [RegExp, string][]) {
-      expect(handlerOf(id)).toBe(fs.readFileSync(path.join(REPO, 'metering', dir, 'index.py'), 'utf-8'));
+      const copy = path.join(outDir, fn.resource.Metadata!['aws:asset:path']);
+      for (const file of files) {
+        expect(`${file}: ${fs.readFileSync(path.join(copy, file), 'utf-8')}`)
+          .toBe(`${file}: ${fs.readFileSync(path.join(REPO, sourceOf[file]), 'utf-8')}`);
+      }
     }
 
     expect(fs.readdirSync(tmp).filter((name) => PREFIXES.some((p) => name.startsWith(p)))).toEqual([]);
