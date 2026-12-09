@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT-0
 //
 // The identity of the Compute stack's task definition, held on the
-// synthesized templates of the REAL composition root (bin/app.ts), with
-// metering off and on and for each named environment.
+// synthesized templates of the REAL composition root (bin/app.ts), for the
+// default environment with metering on and for a named one with metering off.
 //
 // CloudFormation replaces an AWS::ECS::TaskDefinition on almost any change,
 // and an update made with rollback off refuses every replacement. So the task
@@ -24,6 +24,8 @@
 //
 // The synth needs no AWS credentials (see compute-stack-image.test.ts).
 
+import * as cdk from 'aws-cdk-lib';
+import { Construct } from 'constructs';
 import { TASK_DEFINITION_FAMILIES, TASK_DEFINITION_LOGICAL_ID, taskDefinitionFamily } from '../lib/compute-stack';
 import { useConsolePlaceholder } from './console-placeholder';
 import { OFFLINE_ARGS, Template, resourcesOfType, synthesize } from './offline';
@@ -41,11 +43,12 @@ const KEPT = {
 };
 const SERVICE_ID = 'FargateServiceAC2B3B85';
 
+// Two syntheses cover both stack names' forms and metering off and on; the
+// stack has no other branch on the way to these resources. The families of
+// all three stacks are held without a synthesis, further down.
 describe.each([
-  ['the default environment, metering off', 'OpenWebUI-Compute', 'OpenWebUIComputeTaskDefD509BE51', ['-c', 'metering=off']],
   ['the default environment, metering on', 'OpenWebUI-Compute', 'OpenWebUIComputeTaskDefD509BE51', ['-c', 'metering=on']],
-  ['-c environment=dev', 'OpenWebUI-Dev-Compute', 'OpenWebUIDevComputeTaskDefF1B07D34', ['-c', 'metering=off', '-c', 'environment=dev']],
-  ['-c environment=prod', 'OpenWebUI-Prod-Compute', 'OpenWebUIProdComputeTaskDefDF0D04F9', ['-c', 'metering=off', '-c', 'environment=prod']],
+  ['-c environment=dev, metering off', 'OpenWebUI-Dev-Compute', 'OpenWebUIDevComputeTaskDefF1B07D34', ['-c', 'metering=off', '-c', 'environment=dev']],
 ])('the task definition of %s', (_what, stackName, family, extraArgs) => {
   useConsolePlaceholder();
 
@@ -96,6 +99,19 @@ test('no two environments share a family', () => {
     ['OpenWebUI-Compute', 'OpenWebUI-Dev-Compute', 'OpenWebUI-Prod-Compute'],
   );
   expect(new Set(families).size).toBe(families.length);
+});
+
+// Each literal is the name CDK derives from the path `<stack>/TaskDef`, which
+// is the family every deployment made before the table has revisions under.
+// Derived here from a bare construct at that path, without the app.
+test.each([
+  ['OpenWebUI-Compute', 'OpenWebUIComputeTaskDefD509BE51'],
+  ['OpenWebUI-Dev-Compute', 'OpenWebUIDevComputeTaskDefF1B07D34'],
+  ['OpenWebUI-Prod-Compute', 'OpenWebUIProdComputeTaskDefDF0D04F9'],
+])('the family of %s is %s, the name deployments already have', (stackName, family) => {
+  expect(taskDefinitionFamily(stackName)).toBe(family);
+  const atThePath = new Construct(new cdk.Stack(new cdk.App(), stackName), 'TaskDef');
+  expect(cdk.Names.uniqueId(atThePath)).toBe(family);
 });
 
 // No family is made up from a stack's name: one that only differs in a hyphen
