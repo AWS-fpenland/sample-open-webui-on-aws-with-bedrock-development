@@ -51,10 +51,28 @@ function referred(value: unknown, into = new Set<string>()): Set<string> {
     for (const [key, v] of Object.entries(value)) {
       if (key === 'Ref' && typeof v === 'string') into.add(v);
       else if (key === 'Fn::GetAtt' && Array.isArray(v)) into.add(v[0]);
-      else referred(v, into);
+      else if (key === 'Fn::GetAtt' && typeof v === 'string') into.add(v.split('.')[0]);
+      else if (key === 'Fn::Sub') {
+        const text: string = Array.isArray(v) ? v[0] : v;
+        for (const m of String(text).matchAll(/\$\{([^!}.]+)[^}]*\}/g)) into.add(m[1]);
+        if (Array.isArray(v)) referred(v[1], into);
+      } else referred(v, into);
     }
   }
   return into;
+}
+
+// The control plane's actions on a gateway's targets. A statement holds one
+// when its action, read as IAM reads it (`*` and `?`, any case), matches.
+const TARGET_ACTIONS = [
+  'CreateGatewayTarget', 'GetGatewayTarget', 'UpdateGatewayTarget', 'DeleteGatewayTarget',
+  'ListGatewayTargets', 'SynchronizeGatewayTargets',
+].map((a) => `bedrock-agentcore:${a}`);
+
+function holdsTargetAction(action: string): boolean {
+  const pattern = action.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  const re = new RegExp(`^${pattern}$`, 'i');
+  return TARGET_ACTIONS.some((a) => re.test(a));
 }
 
 /** The functions whose role has a statement with an action on gateway targets, by logical id. */
@@ -71,7 +89,7 @@ function functionsWithTargetActions(template: Template): string[] {
       const targetActions = (document.Statement as any[])
         .filter((s) => s.Effect === 'Allow')
         .flatMap((s) => ([] as string[]).concat(s.Action))
-        .filter((a) => /^(\*|bedrock-agentcore:(\*|.*GatewayTarget.*))$/i.test(a));
+        .filter(holdsTargetAction);
       if (targetActions.length) attached.forEach((role) => roles.add(role));
     }
   }

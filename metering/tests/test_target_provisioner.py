@@ -947,11 +947,36 @@ def test_hand_over_update_deletes_a_target_made_before_the_mark(control, clock):
 
 def test_hand_over_update_repeated_finds_the_target_gone(control, clock):
     result = prov.handler(
-        _event("Update", props=_hand_over(), old=_hand_over(), physical_id=f"{GW}/T404"),
+        _event("Update", props=_hand_over(), old=_props(), physical_id=f"{GW}/T404"),
         Context())
 
     assert result == {"PhysicalResourceId": f"{GW}/T404"}
     assert control.calls == [("delete", GW, "T404")]
+
+
+def test_hand_over_update_after_the_hand_over_makes_no_call(control, clock):
+    """An Update of a resource that had `HandOver` already: its target was
+    deleted by the Update that brought the property."""
+    result = prov.handler(
+        _event("Update", props=_hand_over(Other="changed"), old=_hand_over(),
+               physical_id=f"{GW}/T404"),
+        Context())
+
+    assert result == {"PhysicalResourceId": f"{GW}/T404"}
+    assert control.calls == []
+
+
+def test_hand_over_update_after_the_gateway_was_replaced_makes_no_call(control, clock):
+    """The function's role holds the targets of the stack's current gateway
+    only: a call for the gateway in the physical id would be refused, and the
+    update that replaces the gateway would fail."""
+    result = prov.handler(
+        _event("Update", props=_hand_over(gateway="gw-new"), old=_hand_over(),
+               physical_id=f"{GW}/T404"),
+        Context())
+
+    assert result == {"PhysicalResourceId": f"{GW}/T404"}
+    assert control.calls == []
 
 
 def test_hand_over_update_touches_only_the_target_in_the_physical_id(control, clock):
@@ -967,16 +992,19 @@ def test_hand_over_update_touches_only_the_target_in_the_physical_id(control, cl
     assert control.called("list") == []
 
 
-def test_hand_over_update_addresses_the_gateway_of_the_physical_id(control, clock):
+def test_hand_over_update_on_a_new_gateway_leaves_the_earlier_target(control, clock):
+    """The gateway is replaced in the update that hands over. The role cannot
+    reach the earlier gateway's target, and the name is free on the new one."""
     target = control.put("bedrock", gateway="gw-old")
 
     result = prov.handler(
-        _event("Update", props=_hand_over(), old=_hand_over(gateway="gw-old"),
+        _event("Update", props=_hand_over(), old=_props(gateway="gw-old"),
                physical_id=f"gw-old/{target}"),
         Context())
 
     assert result == {"PhysicalResourceId": f"gw-old/{target}"}
-    assert control.called("delete") == [("delete", "gw-old", target)]
+    assert control.calls == []
+    assert [t for _, t in control.targets] == [target]
 
 
 def test_hand_over_update_fails_when_the_target_cannot_be_deleted(control, clock):

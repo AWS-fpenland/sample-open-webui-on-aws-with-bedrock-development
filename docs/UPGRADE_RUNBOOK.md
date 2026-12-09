@@ -246,7 +246,10 @@ carries the hand-over: its first update deletes the custom resource's target
 and creates the type's, and the gateway has no `READY` target for about
 10 seconds. The
 [gateway guide](GATEWAY_INTEGRATION_GUIDE.md#the-first-update-from-a-release-with-the-custom-resource)
-has what the update does, what the deploying role needs, and the failures.
+has what the update does and the failures; the section before it there has
+what the deploying role needs. The commands below name the gateway stack
+`OpenWebUI-Gateway`; a deployment with a named environment has its prefix in
+the stack's name.
 
 - **Before the upgrade, check that the existing target reads `READY`:**
 
@@ -259,7 +262,8 @@ has what the update does, what the deploying role needs, and the failures.
 
   One target, `bedrock`, `READY`. Do not upgrade over a target in another
   status: the same connector on the same gateway and role is what the type
-  creates seconds after the old target is deleted.
+  creates seconds after the old target is deleted. With the model refresher
+  on, do not upgrade while its scheduled run is updating the target.
 - **Do not skip the hand-over release.** A later release has no custom
   resource. Deployed over a release that still has the custom resource's
   target, its create of the type's target finds the name `bedrock` in use

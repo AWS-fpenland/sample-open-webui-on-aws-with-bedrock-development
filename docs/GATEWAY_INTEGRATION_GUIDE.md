@@ -269,6 +269,16 @@ then creates the new one. Both come after every other resource of the stack.
   through the gateway fail in that time. The gateway, its address, and the
   target's name do not change; the target's ID does.
 - A later deployment of this release changes nothing on the target.
+- **Do not replace the gateway in the same update.** The hand-over's function
+  may delete targets of the stack's current gateway only, so it leaves the
+  earlier target where it is, and the earlier gateway, which still has a
+  target, is not deleted: the update completes, its cleanup reports
+  `DELETE_FAILED` for the earlier gateway, and both stay until the target is
+  deleted by hand. After the hand-over a gateway is replaced as described
+  above.
+- **An earlier release cannot be deployed over this one.** Its function
+  finds the type's target under the name; the update fails and rolls back,
+  and the type's target keeps serving.
 - A new deployment, which never had the custom resource's target, makes one
   target, of the type.
 - [`UPGRADE_RUNBOOK.md`](UPGRADE_RUNBOOK.md#the-inference-targets-hand-over)

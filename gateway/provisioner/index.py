@@ -60,21 +60,29 @@ Delete addresses the gateway named in the physical id.
 The hand-over (the property `HandOver`, whatever it holds):
   - Create makes nothing. The stack never had this function's target; the
     physical id is "<gateway id>/none".
-  - Update deletes the target named in the physical id, waits until it is
-    gone and answers with the same physical id, so CloudFormation sends no
-    Delete for it. The name is then free for the type's target, which the
-    stack creates next. A target that is gone already is no error, so an
-    Update repeated does the same.
-  - Delete is the Delete above: of a target that is gone, nothing.
+  - Update, from properties without `HandOver`: deletes the target named in
+    the physical id, waits until it is gone and answers with the same
+    physical id, so CloudFormation sends no Delete for it. The name is then
+    free for the type's target, which the stack creates next. A target that
+    is gone already is no error, so an Update repeated does the same.
+  - Update, from properties that had `HandOver` already (the gateway was
+    replaced after the hand-over): no call. The target was deleted then.
+  - Update that names another gateway than the physical id does (the gateway
+    is replaced in the update that hands over): no call. This function's
+    role holds the current gateway's targets only, and the name is free on a
+    new gateway. The earlier target stays on the earlier gateway, as it did
+    when an earlier release replaced a gateway.
+  - Delete is the Delete above: for a target that is gone, one call that
+    finds nothing.
 No target is created, adopted or looked for by name: a target of the name
 that this resource did not make is never touched.
 
 When the stack update that hands over fails later, CloudFormation's rollback
 sends the Update to the function code the stack had before, with the earlier
-properties. That code makes the target again only when the name or the
-connector differs between the two sets of properties, which is why the stack
-gives the hand-over a `ConnectorId` that is not the earlier one. This code
-does not read it.
+properties. The code of the release before this one makes the target again
+only when the name or the connector differs between the two sets of
+properties, which is why the stack gives the hand-over a `ConnectorId` that
+is not the earlier one. This code does not read it.
 """
 
 import hashlib
@@ -297,7 +305,9 @@ def handler(event, context):
     physical_id = event.get("PhysicalResourceId") or ""
     # The physical id says where the target is.
     old_gateway_id, _, old_target_id = physical_id.partition("/")
-    if old_target_id == "none":  # the id a Delete with no physical id was answered with
+    # "none": the id of a resource that has no target (a hand-over's Create,
+    # a Delete with no physical id).
+    if old_target_id == "none":
         old_target_id = ""
     deadline = _deadline(context)
 
@@ -312,11 +322,18 @@ def handler(event, context):
         raise KeyError("GatewayIdentifier")
 
     if (event.get("ResourceProperties") or {}).get("HandOver"):
-        if request_type == "Update" and old_target_id:
+        if request_type != "Update" or not old_target_id:
+            print("handing over: this resource has no target; no call")
+        elif (event.get("OldResourceProperties") or {}).get("HandOver"):
+            print(f"handed over before: target {old_target_id} was deleted then; no call")
+        elif old_gateway_id != gateway_id:
+            # This function's role holds the targets of the stack's gateway
+            # as it is now, and the name is free on a new gateway.
+            print(f"handing over on a new gateway: target {old_target_id} is left "
+                  f"on gateway {old_gateway_id}; no call")
+        else:
             print(f"handing over: deleting target {old_target_id} of gateway {old_gateway_id}")
             _delete(old_gateway_id, old_target_id, deadline)
-        else:
-            print("handing over: this resource has no target; no call")
         return {"PhysicalResourceId": physical_id or f"{gateway_id}/none"}
 
     if request_type == "Update":
