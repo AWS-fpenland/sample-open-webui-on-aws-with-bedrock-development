@@ -169,7 +169,7 @@ test('a tracked source file added without the header is found; others are not', 
   });
 });
 
-test('the check keeps no exception list: nothing a caller passes lets a file through', () => {
+test('the check keeps no exception list: no file of this repository passes without its header', () => {
   assert.deepEqual(Object.keys(sourceHeaders).sort(), [
     'checkTrackedFiles',
     'commentPrefixFor',
@@ -177,9 +177,31 @@ test('the check keeps no exception list: nothing a caller passes lets a file thr
     'hasHeader',
     'headerLines',
   ]);
-  assert.equal(checkTrackedFiles.length, 1);
+  // Nothing a caller passes lets a file through.
   withRepo({ 'old/without.py': 'import os\n' }, (dir) => {
-    assert.deepEqual(paths(checkTrackedFiles(dir, new Set(['old/without.py'])).findings), ['old/without.py']);
+    for (const extra of [new Set(['old/without.py']), ['old/without.py'], { known: new Set(['old/without.py']) }]) {
+      assert.deepEqual(paths(checkTrackedFiles(dir, extra).findings), ['old/without.py']);
+    }
+  });
+  // Nor does a list kept inside the module: every source file of this
+  // repository, at its own path with its header taken off, is a finding.
+  withRepo({}, (dir) => {
+    const expected = [];
+    for (const path of git(repo, 'ls-files', '-z').split('\0').filter(Boolean)) {
+      const prefix = commentPrefixFor(path);
+      if (!prefix || !existsSync(join(repo, path))) continue;
+      const text = readFileSync(join(repo, path), 'utf8');
+      if (text.trim() === '') continue;
+      assert.ok(hasHeader(text, prefix), path);
+      const lines = text.split('\n');
+      lines.splice(lines[0].startsWith('#!') ? 1 : 0, 2);
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), `${lines.join('\n')}\nx\n`);
+      expected.push(path);
+    }
+    git(dir, 'add', '-A');
+    assert.ok(expected.length > 100);
+    assert.deepEqual(paths(checkTrackedFiles(dir).findings), expected.sort());
   });
 });
 
@@ -241,9 +263,8 @@ test('docs-integrity reports every finding of the check, and counts the files it
     assert.ok(before.stdout.includes(`, ${files} source files checked for headers)`), before.stdout);
 
     // A tracked file that loses the header is found like a new one.
-    const stripped = 'integrations/agentcore-external-search/runtime/handler.py';
+    const stripped = tracked.find((path) => path.endsWith('.py') && readFileSync(join(dir, path), 'utf8').startsWith(header('# ')));
     const text = readFileSync(join(dir, stripped), 'utf8');
-    assert.ok(text.startsWith(header('# ')));
     writeFileSync(join(dir, 'metering/tests/test_added.py'), 'import os\n');
     writeFileSync(join(dir, 'infra/lib/added.ts'), 'export {};\n');
     writeFileSync(join(dir, stripped), text.slice(header('# ').length));
