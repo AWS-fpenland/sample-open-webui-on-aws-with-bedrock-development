@@ -3,12 +3,18 @@
 """
 CloudFormation custom resource: AgentCore Gateway inference *target*.
 
-CloudFormation supports AWS::BedrockAgentCore::Gateway natively, but there is
-no CFN resource type for inference targets yet. This Lambda is the onEvent
-handler for a CDK `custom-resources.Provider`, so it follows the *framework*
-contract: it RETURNS a result object ({"PhysicalResourceId", "Data"}) rather
-than POSTing to a response URL. The provider framework relays that to
-CloudFormation and polls isComplete if configured.
+The gateway stack's inference target is CloudFormation's own type now
+(AWS::BedrockAgentCore::GatewayTarget). Before that type existed this function
+made the target, and the stack keeps the resource for one release with the
+property `HandOver`: see "The hand-over" below. The rest of this text is what
+the function does for a resource without that property, as earlier releases
+of the stack had it.
+
+This Lambda is the onEvent handler for a CDK `custom-resources.Provider`, so
+it follows the *framework* contract: it RETURNS a result object
+({"PhysicalResourceId", "Data"}) rather than POSTing to a response URL. The
+provider framework relays that to CloudFormation and polls isComplete if
+configured.
 
 It creates/deletes the inference connector target on the gateway via the
 bedrock-agentcore-control API, so the whole gateway lifecycle stays in CDK. The gateway's own execution role provides outbound auth (GATEWAY_IAM_ROLE),
@@ -50,6 +56,25 @@ Update:
     of this case is the same case with the connectors swapped.
 
 Delete addresses the gateway named in the physical id.
+
+The hand-over (the property `HandOver`, whatever it holds):
+  - Create makes nothing. The stack never had this function's target; the
+    physical id is "<gateway id>/none".
+  - Update deletes the target named in the physical id, waits until it is
+    gone and answers with the same physical id, so CloudFormation sends no
+    Delete for it. The name is then free for the type's target, which the
+    stack creates next. A target that is gone already is no error, so an
+    Update repeated does the same.
+  - Delete is the Delete above: of a target that is gone, nothing.
+No target is created, adopted or looked for by name: a target of the name
+that this resource did not make is never touched.
+
+When the stack update that hands over fails later, CloudFormation's rollback
+sends the Update to the function code the stack had before, with the earlier
+properties. That code makes the target again only when the name or the
+connector differs between the two sets of properties, which is why the stack
+gives the hand-over a `ConnectorId` that is not the earlier one. This code
+does not read it.
 """
 
 import hashlib
@@ -285,6 +310,14 @@ def handler(event, context):
         raise ValueError(f"unexpected RequestType {request_type}")
     if not gateway_id:
         raise KeyError("GatewayIdentifier")
+
+    if (event.get("ResourceProperties") or {}).get("HandOver"):
+        if request_type == "Update" and old_target_id:
+            print(f"handing over: deleting target {old_target_id} of gateway {old_gateway_id}")
+            _delete(old_gateway_id, old_target_id, deadline)
+        else:
+            print("handing over: this resource has no target; no call")
+        return {"PhysicalResourceId": physical_id or f"{gateway_id}/none"}
 
     if request_type == "Update":
         old = _held(event.get("OldResourceProperties"))
