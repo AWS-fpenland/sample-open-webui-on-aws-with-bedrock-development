@@ -10,13 +10,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import * as sourceHeaders from './source-headers.mjs';
 import {
   checkTrackedFiles,
   commentPrefixFor,
   commentPrefixes,
   hasHeader,
   headerLines,
-  knownWithoutHeader,
 } from './source-headers.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -131,7 +131,7 @@ test('the kinds are exactly these, each with its prefix', () => {
   );
   for (const [extension, prefix] of commentPrefixes) {
     withRepo({ [`with${extension}`]: `${header(prefix)}x\n`, [`without${extension}`]: 'x\n' }, (dir) => {
-      assert.deepEqual(paths(checkTrackedFiles(dir, new Set()).findings), [`without${extension}`]);
+      assert.deepEqual(paths(checkTrackedFiles(dir).findings), [`without${extension}`]);
     });
   }
 });
@@ -155,7 +155,7 @@ test('a tracked source file added without the header is found; others are not', 
   };
   withRepo(files, (dir) => {
     writeFileSync(join(dir, 'untracked.py'), 'import os\n');
-    const { findings, files: count } = checkTrackedFiles(dir, new Set());
+    const { findings, files: count } = checkTrackedFiles(dir);
     assert.deepEqual(paths(findings), [
       '.github/workflows/new.yml',
       'lib/new.ts',
@@ -169,33 +169,17 @@ test('a tracked source file added without the header is found; others are not', 
   });
 });
 
-test('a file on the known list passes without the header and fails once it has it, is empty, or is gone', () => {
-  const files = {
-    'old/without.py': 'import os\n',
-    'old/fixed.py': `${header('# ')}import os\n`,
-    'old/emptied.py': '\n',
-    'old/not-checked-out.py': 'import os\n',
-    'new/without.py': 'import os\n',
-  };
-  withRepo(files, (dir) => {
-    // Still tracked, absent from the working tree (a sparse checkout): its
-    // line in the list is right, and nothing is said about it.
-    rmSync(join(dir, 'old/not-checked-out.py'));
-    const known = new Set([
-      'old/without.py',
-      'old/fixed.py',
-      'old/emptied.py',
-      'old/not-checked-out.py',
-      'old/removed.py',
-      'old/notes.md',
-    ]);
-    const { findings } = checkTrackedFiles(dir, known);
-    assert.deepEqual(paths(findings), ['new/without.py', 'old/emptied.py', 'old/fixed.py', 'old/notes.md', 'old/removed.py']);
-    const problem = (path) => findings.find((finding) => finding.path === path).problem;
-    assert.match(problem('old/fixed.py'), /^has the header now; remove it from knownWithoutHeader/);
-    assert.match(problem('old/emptied.py'), /^is empty now; remove it from knownWithoutHeader/);
-    assert.match(problem('old/removed.py'), /^is not a tracked source file; remove it from knownWithoutHeader/);
-    assert.match(problem('old/notes.md'), /^is not a tracked source file/);
+test('the check keeps no exception list: nothing a caller passes lets a file through', () => {
+  assert.deepEqual(Object.keys(sourceHeaders).sort(), [
+    'checkTrackedFiles',
+    'commentPrefixFor',
+    'commentPrefixes',
+    'hasHeader',
+    'headerLines',
+  ]);
+  assert.equal(checkTrackedFiles.length, 1);
+  withRepo({ 'old/without.py': 'import os\n' }, (dir) => {
+    assert.deepEqual(paths(checkTrackedFiles(dir, new Set(['old/without.py'])).findings), ['old/without.py']);
   });
 });
 
@@ -204,7 +188,7 @@ test('a symlink and a file deleted from the working tree are not read', { skip: 
     symlinkSync('good.py', join(dir, 'link.py'));
     git(dir, 'add', '-A');
     rmSync(join(dir, 'gone.py'));
-    assert.deepEqual(checkTrackedFiles(dir, new Set()), { findings: [], files: 1 });
+    assert.deepEqual(checkTrackedFiles(dir), { findings: [], files: 1 });
   });
 });
 
@@ -224,18 +208,17 @@ test('a directory that is not a repository throws instead of passing', () => {
   }
 });
 
-test('every prefix ends with one space, and the known list names only source kinds', () => {
+test('every prefix ends with one space', () => {
   for (const [extension, prefix] of commentPrefixes) {
     assert.match(extension, /^\.[a-z]+$/);
     assert.match(prefix, /^\S+ $/);
   }
-  for (const path of knownWithoutHeader) assert.ok(commentPrefixFor(path), path);
 });
 
-test('this repository passes, and its known list is exact', () => {
+test('every tracked source file of this repository has the header', () => {
   const { findings, files } = checkTrackedFiles(repo);
   assert.deepEqual(findings, []);
-  assert.ok(files > knownWithoutHeader.size);
+  assert.ok(files > 100);
 });
 
 test('docs-integrity reports every finding of the check, and counts the files it read', () => {
@@ -254,19 +237,22 @@ test('docs-integrity reports every finding of the check, and counts the files it
     const before = run();
     assert.equal(before.status, 0, before.stderr);
     const { files } = checkTrackedFiles(dir);
-    assert.ok(files > knownWithoutHeader.size);
+    assert.ok(files > 100);
     assert.ok(before.stdout.includes(`, ${files} source files checked for headers)`), before.stdout);
 
-    const [known] = knownWithoutHeader;
+    // A tracked file that loses the header is found like a new one.
+    const stripped = 'integrations/agentcore-external-search/runtime/handler.py';
+    const text = readFileSync(join(dir, stripped), 'utf8');
+    assert.ok(text.startsWith(header('# ')));
     writeFileSync(join(dir, 'metering/tests/test_added.py'), 'import os\n');
     writeFileSync(join(dir, 'infra/lib/added.ts'), 'export {};\n');
-    writeFileSync(join(dir, known), `${header(commentPrefixFor(known))}${readFileSync(join(dir, known), 'utf8')}`);
+    writeFileSync(join(dir, stripped), text.slice(header('# ').length));
     git(dir, 'add', '-A');
     const after = run();
     assert.equal(after.status, 1);
     assert.match(after.stderr, /docs-integrity: FAILED \(3 issues\)/);
     assert.match(after.stderr, /  - metering\/tests\/test_added\.py: source file must begin with the lines "# Copyright /);
     assert.match(after.stderr, /  - infra\/lib\/added\.ts: source file must begin with the lines "\/\/ Copyright /);
-    assert.ok(after.stderr.includes(`  - ${known}: source file has the header now; remove it from knownWithoutHeader`), after.stderr);
+    assert.ok(after.stderr.includes(`  - ${stripped}: source file must begin with the lines "# Copyright `), after.stderr);
   });
 });

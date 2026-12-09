@@ -59,10 +59,8 @@ the SPDX line, as its first two lines or right after a `#!` line:
 The kinds it reads, and the comment prefix of each (`# `, `// `, or `%% `),
 are in `scripts/source-headers.mjs`: Python, shell, TypeScript, JavaScript,
 YAML, and Mermaid sources. Markdown, HTML, JSON, lock files, requirement
-files, and images are outside it, and an empty file passes. The files that
-were added without the header before the check existed are listed there too
-(`knownWithoutHeader`); when one of them gains the header, remove its line.
-After changing the check, run its tests:
+files, and images are outside it, and an empty file passes. The check keeps
+no list of exceptions. After changing the check, run its tests:
 
 ```bash
 node --test scripts/source-headers.test.mjs
