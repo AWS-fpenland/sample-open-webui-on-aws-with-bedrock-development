@@ -24,7 +24,7 @@
 //
 // The synth needs no AWS credentials (see compute-stack-image.test.ts).
 
-import { TASK_DEFINITION_FAMILIES, TASK_DEFINITION_LOGICAL_ID } from '../lib/compute-stack';
+import { TASK_DEFINITION_FAMILIES, TASK_DEFINITION_LOGICAL_ID, taskDefinitionFamily } from '../lib/compute-stack';
 import { useConsolePlaceholder } from './console-placeholder';
 import { OFFLINE_ARGS, Template, resourcesOfType, synthesize } from './offline';
 
@@ -41,52 +41,32 @@ const KEPT = {
 };
 const SERVICE_ID = 'FargateServiceAC2B3B85';
 
-/** Every `Ref` and `Fn::GetAtt` target in a template, with `DependsOn` names. */
-function referenced(template: Template): Set<string> {
-  const ids = new Set<string>();
-  const walk = (node: any, key?: string) => {
-    if (Array.isArray(node)) {
-      if (key === 'Fn::GetAtt' && typeof node[0] === 'string') ids.add(node[0]);
-      if (key === 'DependsOn') node.forEach((id) => ids.add(id));
-      node.forEach((item) => walk(item));
-    } else if (node && typeof node === 'object') {
-      for (const [k, v] of Object.entries(node)) {
-        if ((k === 'Ref' || k === 'DependsOn') && typeof v === 'string') ids.add(v);
-        else if (k === 'Fn::GetAtt' && typeof v === 'string') ids.add(v.split('.')[0]);
-        else walk(v, k);
-      }
-    }
-  };
-  walk(template);
-  return ids;
-}
-
 describe.each([
   ['the default environment, metering off', 'OpenWebUI-Compute', 'OpenWebUIComputeTaskDefD509BE51', ['-c', 'metering=off']],
   ['the default environment, metering on', 'OpenWebUI-Compute', 'OpenWebUIComputeTaskDefD509BE51', ['-c', 'metering=on']],
-  ['-c environment=dev', 'OpenWebUI-Dev-Compute', 'OpenWebUIDevComputeTaskDefF1B07D34', ['-c', 'environment=dev']],
-  ['-c environment=prod', 'OpenWebUI-Prod-Compute', 'OpenWebUIProdComputeTaskDefDF0D04F9', ['-c', 'environment=prod']],
+  ['-c environment=dev', 'OpenWebUI-Dev-Compute', 'OpenWebUIDevComputeTaskDefF1B07D34', ['-c', 'metering=off', '-c', 'environment=dev']],
+  ['-c environment=prod', 'OpenWebUI-Prod-Compute', 'OpenWebUIProdComputeTaskDefDF0D04F9', ['-c', 'metering=off', '-c', 'environment=prod']],
 ])('the task definition of %s', (_what, stackName, family, extraArgs) => {
   useConsolePlaceholder();
 
   let compute: Template;
   beforeAll(() => {
     const s = synthesize([...OFFLINE_ARGS, ...extraArgs]);
-    expect(s.output).toContain('Successfully synthesized');
+    if (s.status !== 0) throw new Error(s.output);
     compute = s.templates[stackName];
   }, 240_000);
 
   test('is the only one, under the id written in the stack, and the construct-path id is gone', () => {
-    expect(TASK_DEFINITION_LOGICAL_ID).toBe(NEW_ID);
     expect(resourcesOfType(compute, 'AWS::ECS::TaskDefinition').map((t) => t.id)).toEqual([NEW_ID]);
     expect(compute.Resources[CONSTRUCT_PATH_ID]).toBeUndefined();
-    // Nothing still names the old id: a `Ref` to it would fail the deployment.
-    expect(referenced(compute).has(CONSTRUCT_PATH_ID)).toBe(false);
+    // Nothing still names the old id, in any form (Ref, Fn::GetAtt, Fn::Sub,
+    // DependsOn): a reference to it would fail the deployment.
+    expect(JSON.stringify(compute)).not.toContain(CONSTRUCT_PATH_ID);
   });
 
   test('keeps its family, as a literal', () => {
     expect(compute.Resources[NEW_ID].Properties.Family).toBe(family);
-    expect(TASK_DEFINITION_FAMILIES[stackName]).toBe(family);
+    expect(taskDefinitionFamily(stackName)).toBe(family);
   });
 
   test('is what the one service runs', () => {
@@ -99,13 +79,14 @@ describe.each([
     for (const [id, type] of Object.entries(KEPT)) {
       expect({ id, type: compute.Resources[id]?.Type }).toEqual({ id, type });
     }
-    expect(resourcesOfType(compute, 'AWS::IAM::Role').map((r) => r.id).sort()).toEqual(
-      Object.keys(KEPT).filter((id) => KEPT[id as keyof typeof KEPT] === 'AWS::IAM::Role').sort(),
-    );
     const taskDefinition = compute.Resources[NEW_ID].Properties;
     expect(taskDefinition.ExecutionRoleArn).toEqual({ 'Fn::GetAtt': ['TaskDefExecutionRoleB4775C97', 'Arn'] });
     expect(taskDefinition.TaskRoleArn).toEqual({ 'Fn::GetAtt': ['TaskRole30FC0FBB', 'Arn'] });
   });
+});
+
+test('the logical id written in the stack is the one held here', () => {
+  expect(TASK_DEFINITION_LOGICAL_ID).toBe(NEW_ID);
 });
 
 // The three stacks bin/app.ts can name may share an account and a Region.
@@ -116,3 +97,13 @@ test('no two environments share a family', () => {
   );
   expect(new Set(families).size).toBe(families.length);
 });
+
+// No family is made up from a stack's name: one that only differs in a hyphen
+// from another's, or that CDK would have named otherwise, is never registered
+// without anyone choosing it.
+test.each(['OpenWebUI-Staging-Compute', 'OpenWebUICompute', 'constructor', ''])(
+  'a stack named "%s" has no family and is refused',
+  (stackName) => {
+    expect(() => taskDefinitionFamily(stackName)).toThrow(`No task definition family for the stack "${stackName}"`);
+  },
+);

@@ -36,6 +36,20 @@ export const TASK_DEFINITION_FAMILIES: Record<string, string> = {
   'OpenWebUI-Prod-Compute': 'OpenWebUIProdComputeTaskDefDF0D04F9',
 };
 
+/**
+ * The family for a Compute stack. A stack under another name has no family
+ * here and is refused: a new environment names its own, in the table above.
+ */
+export function taskDefinitionFamily(stackName: string): string {
+  if (!Object.prototype.hasOwnProperty.call(TASK_DEFINITION_FAMILIES, stackName)) {
+    throw new Error(
+      `No task definition family for the stack "${stackName}". `
+      + 'Add one to TASK_DEFINITION_FAMILIES (lib/compute-stack.ts): a name no other stack in the account and Region uses.',
+    );
+  }
+  return TASK_DEFINITION_FAMILIES[stackName];
+}
+
 export interface ComputeStackProps extends cdk.StackProps {
   vpc: ec2.Vpc;
   ecsSecurityGroup: ec2.SecurityGroup;
@@ -220,8 +234,7 @@ export class ComputeStack extends cdk.Stack {
     // revisions its service runs, whatever the construct is called later. The
     // three environments keep one family each, so two of them in one account
     // and Region never register revisions into each other's.
-    const family = TASK_DEFINITION_FAMILIES[this.stackName]
-      ?? `${this.stackName.replace(/[^A-Za-z0-9]/g, '')}TaskDef`;
+    const family = taskDefinitionFamily(this.stackName);
     // The construct id stays `TaskDef`: the execution role is its child, and
     // the revisions a service returns to on a failed deployment run as that
     // role, so the role must not be removed and made again.
