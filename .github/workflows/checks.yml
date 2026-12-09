@@ -78,16 +78,18 @@ jobs:
   # gives a file to a shard by a hash of its path: the same file is in the same
   # shard on every run, and a new file joins one without a change here. Inside
   # a shard it is still one file at a time (infra/jest.config.js). For one
-  # more shard, add a number to the list.
+  # more shard, add a number to the list. The limit is at least twice the
+  # slowest shard's time, so that a runner half again as slow still ends with
+  # a quarter of it left; the same rule gives the next job its limit.
   infra-tests:
     name: Infrastructure tests (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.shard == 2 && 1 || 20 }} # PROBE, not for merge: shard 2 is cancelled at its limit
+    timeout-minutes: 20
     strategy:
       # A failed shard does not stop the others: one run names every failure.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -197,9 +199,9 @@ jobs:
 
   sample-checks:
     name: sample-checks
-    # `needs` holds one result for all the shards of infra-tests: `failure`
-    # when a shard failed, `cancelled` when one was cancelled or reached its
-    # time limit.
+    # `needs` holds one result for all the shards of infra-tests. A shard that
+    # reached its time limit made it `cancelled` (measured on the first head of
+    # this change), and anything but `success` everywhere fails this job.
     if: always()
     needs:
       - docs
