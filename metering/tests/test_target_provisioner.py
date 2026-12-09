@@ -1067,6 +1067,42 @@ def test_hand_over_delete_after_the_hand_over_finds_the_target_gone(control, clo
     assert list(control.targets) == [(GW, theirs)]
 
 
+def test_hand_over_delete_after_the_gateway_was_replaced_makes_no_call(control, clock):
+    """The gateway was replaced after the hand-over: the physical id still
+    names the earlier gateway, where this function's role is refused. The
+    target was deleted at the hand-over."""
+    result = prov.handler(
+        _event("Delete", props=_hand_over(gateway="gw-new"), physical_id=f"{GW}/T404"),
+        Context())
+
+    assert result == {"PhysicalResourceId": f"{GW}/T404"}
+    assert control.calls == []
+
+
+def test_hand_over_delete_after_a_hand_over_on_a_new_gateway_makes_no_call(control, clock):
+    """The gateway was replaced in the update that handed over: the earlier
+    target was left on the earlier gateway, and is left there by the Delete."""
+    target = control.put("bedrock", gateway="gw-old")
+
+    result = prov.handler(
+        _event("Delete", props=_hand_over(), physical_id=f"gw-old/{target}"), Context())
+
+    assert result == {"PhysicalResourceId": f"gw-old/{target}"}
+    assert control.calls == []
+    assert [t for _, t in control.targets] == [target]
+
+
+def test_delete_without_the_hand_over_still_addresses_the_gateway_of_the_physical_id(
+        control, clock):
+    """Only the hand-over leaves a physical id on another gateway with
+    nothing to delete; a resource of an earlier release is deleted where it is."""
+    target = control.put("bedrock", gateway="gw-old")
+
+    prov.handler(_event("Delete", props=_props(), physical_id=f"gw-old/{target}"), Context())
+
+    assert control.called("delete") == [("delete", "gw-old", target)]
+
+
 def test_hand_over_rolled_back_by_the_code_without_it_makes_the_target_again(control, clock):
     """A stack update that fails after the hand-over is rolled back by the
     function code the stack had before: the path of this function for

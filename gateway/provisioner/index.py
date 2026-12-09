@@ -73,7 +73,11 @@ The hand-over (the property `HandOver`, whatever it holds):
     new gateway. The earlier target stays on the earlier gateway, as it did
     when an earlier release replaced a gateway.
   - Delete is the Delete above: for a target that is gone, one call that
-    finds nothing.
+    finds nothing. A physical id that names another gateway than the one
+    asked for (either case before this one leaves it so) gets no call: the
+    role would be refused there, and the deletion of the resource, and of the
+    stack with it, would fail. That target was deleted at the hand-over or
+    left on the earlier gateway.
 No target is created, adopted or looked for by name: a target of the name
 that this resource did not make is never touched.
 
@@ -311,8 +315,15 @@ def handler(event, context):
         old_target_id = ""
     deadline = _deadline(context)
 
+    handing_over = bool((event.get("ResourceProperties") or {}).get("HandOver"))
+
     if request_type == "Delete":
-        if old_target_id:
+        if old_target_id and handing_over and gateway_id and old_gateway_id != gateway_id:
+            # Not this role's to reach, and nothing of this resource's is there
+            # to delete: see "The hand-over" above.
+            print(f"handed over: target {old_target_id} is of gateway {old_gateway_id}, "
+                  f"not the stack's ({gateway_id}); no call")
+        elif old_target_id:
             _delete(old_gateway_id, old_target_id, deadline)
         return {"PhysicalResourceId": physical_id or f"{gateway_id}/none"}
 
@@ -321,7 +332,7 @@ def handler(event, context):
     if not gateway_id:
         raise KeyError("GatewayIdentifier")
 
-    if (event.get("ResourceProperties") or {}).get("HandOver"):
+    if handing_over:
         if request_type != "Update" or not old_target_id:
             print("handing over: this resource has no target; no call")
         elif (event.get("OldResourceProperties") or {}).get("HandOver"):

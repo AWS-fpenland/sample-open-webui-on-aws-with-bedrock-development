@@ -275,7 +275,9 @@ then creates the new one. Both come after every other resource of the stack.
   target, is not deleted: the update completes, its cleanup reports
   `DELETE_FAILED` for the earlier gateway, and both stay until the target is
   deleted by hand. After the hand-over a gateway is replaced as described
-  above.
+  above: the hand-over resource then makes no call, at that update and when
+  it is deleted (by the release that removes it, or with the stack), because
+  its target is gone and its function may not call the earlier gateway.
 - **An earlier release cannot be deployed over this one.** Its function
   finds the type's target under the name; the update fails and rolls back,
   and the type's target keeps serving.
