@@ -5,7 +5,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,8 +23,12 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const header = (prefix) => headerLines.map((line) => `${prefix}${line}\n`).join('');
 
 // Git settings of whoever runs the tests (a hook, a rebase) must not point the
-// temporary repositories at the real one.
-const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+// temporary repositories at the real one: not for the commands run here, and
+// not for the check itself, which runs git in this process.
+for (const name of Object.keys(process.env)) {
+  if (name.startsWith('GIT_')) delete process.env[name];
+}
+const env = { ...process.env };
 
 function git(cwd, ...args) {
   const result = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
@@ -88,8 +92,47 @@ test('source kinds have a comment prefix; other kinds are outside the check', ()
   assert.equal(commentPrefixFor('console/src/App.TSX'), '// ');
   assert.equal(commentPrefixFor('scripts/check.mjs'), '// ');
   assert.equal(commentPrefixFor('docs/diagrams/flow.mmd'), '%% ');
-  for (const path of ['README.md', 'package.json', 'package-lock.json', 'requirements.txt', 'a.svg', 'LICENSE', 'index.html']) {
+  for (const path of [
+    'README.md',
+    'package.json',
+    'package-lock.json',
+    'requirements.txt',
+    'requirements.in',
+    '.gitignore',
+    '.env.example',
+    'a.svg',
+    'LICENSE',
+    'index.html',
+    'notes.py.bak',
+  ]) {
     assert.equal(commentPrefixFor(path), undefined, path);
+  }
+});
+
+test('the kinds are exactly these, each with its prefix', () => {
+  assert.deepEqual(
+    [...commentPrefixes].sort(),
+    [
+      ['.bash', '# '],
+      ['.cjs', '// '],
+      ['.cts', '// '],
+      ['.js', '// '],
+      ['.jsx', '// '],
+      ['.mjs', '// '],
+      ['.mmd', '%% '],
+      ['.mts', '// '],
+      ['.py', '# '],
+      ['.sh', '# '],
+      ['.ts', '// '],
+      ['.tsx', '// '],
+      ['.yaml', '# '],
+      ['.yml', '# '],
+    ],
+  );
+  for (const [extension, prefix] of commentPrefixes) {
+    withRepo({ [`with${extension}`]: `${header(prefix)}x\n`, [`without${extension}`]: 'x\n' }, (dir) => {
+      assert.deepEqual(paths(checkTrackedFiles(dir, new Set()).findings), [`without${extension}`]);
+    });
   }
 });
 
@@ -126,18 +169,31 @@ test('a tracked source file added without the header is found; others are not', 
   });
 });
 
-test('a file on the known list passes without the header and fails once it has it or is gone', () => {
+test('a file on the known list passes without the header and fails once it has it, is empty, or is gone', () => {
   const files = {
     'old/without.py': 'import os\n',
     'old/fixed.py': `${header('# ')}import os\n`,
+    'old/emptied.py': '\n',
+    'old/not-checked-out.py': 'import os\n',
     'new/without.py': 'import os\n',
   };
   withRepo(files, (dir) => {
-    const known = new Set(['old/without.py', 'old/fixed.py', 'old/removed.py', 'old/notes.md']);
+    // Still tracked, absent from the working tree (a sparse checkout): its
+    // line in the list is right, and nothing is said about it.
+    rmSync(join(dir, 'old/not-checked-out.py'));
+    const known = new Set([
+      'old/without.py',
+      'old/fixed.py',
+      'old/emptied.py',
+      'old/not-checked-out.py',
+      'old/removed.py',
+      'old/notes.md',
+    ]);
     const { findings } = checkTrackedFiles(dir, known);
-    assert.deepEqual(paths(findings), ['new/without.py', 'old/fixed.py', 'old/notes.md', 'old/removed.py']);
+    assert.deepEqual(paths(findings), ['new/without.py', 'old/emptied.py', 'old/fixed.py', 'old/notes.md', 'old/removed.py']);
     const problem = (path) => findings.find((finding) => finding.path === path).problem;
     assert.match(problem('old/fixed.py'), /^has the header now; remove it from knownWithoutHeader/);
+    assert.match(problem('old/emptied.py'), /^is empty now; remove it from knownWithoutHeader/);
     assert.match(problem('old/removed.py'), /^is not a tracked source file; remove it from knownWithoutHeader/);
     assert.match(problem('old/notes.md'), /^is not a tracked source file/);
   });
@@ -182,18 +238,13 @@ test('this repository passes, and its known list is exact', () => {
   assert.ok(files > knownWithoutHeader.size);
 });
 
-test('docs-integrity fails on a source file added without the header, and names it', () => {
+test('docs-integrity reports every finding of the check, and counts the files it read', () => {
   withRepo({}, (dir) => {
-    // A copy of the tree (tracked files, and new ones not yet added), so that
-    // docs-integrity's other checks pass.
-    const listed = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
-      cwd: repo,
-      env,
-      encoding: 'utf8',
-      maxBuffer: 64 * 1024 * 1024,
-    });
-    assert.equal(listed.status, 0, listed.stderr);
-    for (const path of listed.stdout.split('\0').filter(Boolean)) {
+    // A copy of the tracked tree, so that docs-integrity's other checks pass;
+    // these three by name, since this test may run before they are tracked.
+    const tracked = git(repo, 'ls-files', '-z').split('\0').filter(Boolean);
+    const own = ['scripts/docs-integrity.mjs', 'scripts/source-headers.mjs', 'scripts/identifier-scan.mjs'];
+    for (const path of new Set([...tracked, ...own])) {
       if (!existsSync(join(repo, path))) continue;
       mkdirSync(dirname(join(dir, path)), { recursive: true });
       copyFileSync(join(repo, path), join(dir, path));
@@ -202,13 +253,20 @@ test('docs-integrity fails on a source file added without the header, and names 
     const run = () => spawnSync(process.execPath, ['scripts/docs-integrity.mjs'], { cwd: dir, env, encoding: 'utf8' });
     const before = run();
     assert.equal(before.status, 0, before.stderr);
-    assert.match(before.stdout, /\d+ source files checked for headers/);
+    const { files } = checkTrackedFiles(dir);
+    assert.ok(files > knownWithoutHeader.size);
+    assert.ok(before.stdout.includes(`, ${files} source files checked for headers)`), before.stdout);
 
-    writeFileSync(join(dir, 'metering/tests/test_added.py'), '"""Added without the header."""\n');
+    const [known] = knownWithoutHeader;
+    writeFileSync(join(dir, 'metering/tests/test_added.py'), 'import os\n');
+    writeFileSync(join(dir, 'infra/lib/added.ts'), 'export {};\n');
+    writeFileSync(join(dir, known), `${header(commentPrefixFor(known))}${readFileSync(join(dir, known), 'utf8')}`);
     git(dir, 'add', '-A');
     const after = run();
     assert.equal(after.status, 1);
-    assert.match(after.stderr, /docs-integrity: FAILED \(1 issue\)/);
-    assert.match(after.stderr, /  - metering\/tests\/test_added\.py: source file must begin with the lines /);
+    assert.match(after.stderr, /docs-integrity: FAILED \(3 issues\)/);
+    assert.match(after.stderr, /  - metering\/tests\/test_added\.py: source file must begin with the lines "# Copyright /);
+    assert.match(after.stderr, /  - infra\/lib\/added\.ts: source file must begin with the lines "\/\/ Copyright /);
+    assert.ok(after.stderr.includes(`  - ${known}: source file has the header now; remove it from knownWithoutHeader`), after.stderr);
   });
 });

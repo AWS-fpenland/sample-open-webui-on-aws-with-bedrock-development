@@ -556,7 +556,7 @@ test('a directory git cannot list is an error, not a clean scan', () => {
 function copyRepository(dir) {
   const paths = git(repo, 'ls-files', '-z').split('\0').filter(Boolean);
   // This test may run before its own files are tracked.
-  for (const path of new Set([...paths, 'scripts/identifier-scan.mjs', 'scripts/docs-integrity.mjs'])) {
+  for (const path of new Set([...paths, 'scripts/identifier-scan.mjs', 'scripts/source-headers.mjs', 'scripts/docs-integrity.mjs'])) {
     if (!existsSync(join(repo, path))) continue;
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     copyFileSync(join(repo, path), join(dir, path));

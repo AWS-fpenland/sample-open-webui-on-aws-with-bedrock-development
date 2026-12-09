@@ -5,13 +5,13 @@
 // with the copyright line and the SPDX line (CONTRIBUTING.md, "Pull-request
 // expectations"). docs-integrity.mjs runs it.
 //
-// Authored source is a tracked file of a kind listed in `commentPrefixes`:
+// What it reads is a tracked file of a kind listed in `commentPrefixes`:
 // code, shell, workflows, and diagram sources, all of which take a line
-// comment. Everything else is outside the check: Markdown and HTML (the
-// header is a block comment there, and the documentation checks own them),
-// JSON, lock files and pip-compiled requirement files (generated, or without
-// a comment syntax), images, and licence texts. An empty file has nothing to
-// license and passes.
+// comment. Every other kind is outside the check, and nothing else checks a
+// header there: Markdown and HTML (the header is a block comment), JSON, lock
+// files, requirement files (`.in`, and the `.txt` files compiled from them),
+// files without one of the listed extensions (`.gitignore`, `.env.example`),
+// images, and licence texts. An empty file has nothing to license and passes.
 
 import { lstatSync, readFileSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
@@ -41,8 +41,9 @@ export const commentPrefixes = new Map([
 ]);
 
 // Files that were added without the header before this check existed. The
-// list only shrinks: a file here that gains the header, or is gone, fails the
-// check until its line is removed. Never add a new file.
+// list only shrinks: a file here that gains the header, is emptied, or is no
+// longer tracked fails the check until its line is removed. Never add a new
+// file.
 export const knownWithoutHeader = new Set([
   '.github/workflows/external-search.yml',
   'integrations/agentcore-external-search/bin/external-search.ts',
@@ -93,17 +94,21 @@ export function checkTrackedFiles(root, known = knownWithoutHeader) {
   for (const path of tracked.stdout.split('\0').filter(Boolean)) {
     const prefix = commentPrefixFor(path);
     if (!prefix) continue;
+    seen.add(path);
     // Tracked but deleted in the working tree, a symlink, or a submodule:
     // there is no file content of this repository to read.
     const stat = lstatSync(resolve(root, path), { throwIfNoEntry: false });
     if (!stat?.isFile()) continue;
-    seen.add(path);
     files += 1;
     const text = readFileSync(resolve(root, path), 'utf8');
-    const present = text.trim() === '' || hasHeader(text, prefix);
+    const empty = text.trim() === '';
+    const present = empty || hasHeader(text, prefix);
     if (known.has(path)) {
       if (present) {
-        findings.push({ path, problem: 'has the header now; remove it from knownWithoutHeader in scripts/source-headers.mjs' });
+        findings.push({
+          path,
+          problem: `${empty ? 'is empty' : 'has the header'} now; remove it from knownWithoutHeader in scripts/source-headers.mjs`,
+        });
       }
     } else if (!present) {
       findings.push({

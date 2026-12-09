@@ -48,8 +48,8 @@ changing the scan
 node --test scripts/identifier-scan.test.mjs
 ```
 
-It also checks that every tracked source file begins with the copyright line
-and the SPDX line, as its first two lines or right after a `#!` line:
+It also checks that a tracked source file begins with the copyright line and
+the SPDX line, as its first two lines or right after a `#!` line:
 
 ```text
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
@@ -58,9 +58,11 @@ and the SPDX line, as its first two lines or right after a `#!` line:
 
 The kinds it reads, and the comment prefix of each (`# `, `// `, or `%% `),
 are in `scripts/source-headers.mjs`: Python, shell, TypeScript, JavaScript,
-YAML, and Mermaid sources. Markdown, HTML, JSON, lock files, compiled
-requirement files, and images are outside it. After changing the check, run
-its tests:
+YAML, and Mermaid sources. Markdown, HTML, JSON, lock files, requirement
+files, and images are outside it, and an empty file passes. The files that
+were added without the header before the check existed are listed there too
+(`knownWithoutHeader`); when one of them gains the header, remove its line.
+After changing the check, run its tests:
 
 ```bash
 node --test scripts/source-headers.test.mjs
