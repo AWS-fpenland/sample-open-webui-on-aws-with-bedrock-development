@@ -6,7 +6,7 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 /**
  * The Amazon ECR repository of the GuardDuty security agent for Fargate
  * (Amazon ECS only): the same name in every Region (GuardDuty User Guide,
- * "Amazon ECR repository hosting GuardDuty agent").
+ * "ECR Repository for GuardDuty agent on AWS Fargate (Amazon ECS only)").
  */
 export const GUARDDUTY_FARGATE_AGENT_REPOSITORY = 'aws-guardduty-agent-fargate';
 

@@ -446,7 +446,8 @@ export class ComputeStack extends cdk.Stack {
     // The first task starts only once the execution role holds everything
     // above. CloudFormation otherwise orders the service after the role but
     // not after the role's policy, and a task started in between cannot read
-    // its secrets or pull the GuardDuty agent.
+    // its secrets or pull the GuardDuty agent. The dependency is on the
+    // service's construct, so its scaling target and policies carry it too.
     this.fargateService.node.addDependency(executionRole);
 
     const targetGroup = new elbv2.ApplicationTargetGroup(this, 'TargetGroup', {

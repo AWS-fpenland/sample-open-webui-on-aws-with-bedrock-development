@@ -50,7 +50,13 @@ function reachesEcr(pattern: string): boolean {
   return regex.test('ecr');
 }
 
-/** Every statement the role is allowed by, after checking that they are all in AWS::IAM::Policy resources of its stack. */
+/**
+ * Every statement the role is allowed by, after checking that they are all in
+ * AWS::IAM::Policy resources of its stack. What it can see: a policy of the
+ * role's own template that names the role by `Ref`, which is how every policy
+ * of this app is attached. One attached by the role's name, or from another
+ * stack, would not be read.
+ */
 function statementsOf(template: Template, roleId: string): any[] {
   const role = template.Resources[roleId];
   expect(role.Type).toBe('AWS::IAM::Role');
@@ -90,6 +96,8 @@ describe.each([
         tasks.push({ stack, template, id, roleId, policyIds });
       }
     }
+    // The tests below loop over the task definitions: none would pass them all.
+    if (tasks.length === 0) throw new Error('the app has no Fargate task definition');
   }, 240_000);
 
   test('the app has its one Fargate task definition, in the Compute stack', () => {
