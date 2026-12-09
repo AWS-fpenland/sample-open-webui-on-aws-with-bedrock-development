@@ -84,7 +84,7 @@ jobs:
   infra-tests:
     name: Infrastructure tests (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       # A failed shard does not stop the others: one run names every failure.
       fail-fast: false

@@ -173,8 +173,8 @@ bash -n scripts/vendor-gateway-packages.sh
   without bypassing checks. `.github/workflows/checks.yml` runs every command
   in this guide on each pull request; its last job, `sample-checks`, fails
   when any of them failed. There the infrastructure tests run as several
-  jobs at once (`npm test -- --shard=1/4` and so on), each with its share of
-  the test files; `npm test` on your machine runs them all.
+  jobs at once, each with its share of the test files (Jest's `--shard`; the
+  workflow has the count); `npm test` on your machine runs them all.
 
 ## Code of conduct
 
