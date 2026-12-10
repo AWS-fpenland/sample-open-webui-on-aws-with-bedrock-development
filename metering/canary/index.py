@@ -49,6 +49,7 @@ reported neither (metering-stack.ts, the "-canary-silent" alarms).
 """
 
 import base64
+import http.client
 import json
 import logging
 import os
@@ -323,11 +324,14 @@ def run_capture(sub: str, token: str):
 # The user's limit for a month, USD. Its own traffic cannot reach it: an
 # hourly run of three lanes is 2,232 calls in a 31-day month, each of a
 # prompt of one word and at most SERVED_OUT_TOKENS output tokens, so every
-# call would have to cost $0.04: an output rate above $2,500 per million
-# tokens. The counter is the month's and starts again with the next.
+# call would have to cost over $0.04: an output rate above $2,500 per
+# million tokens. The counter is the month's and starts again with the next.
 SERVED_LIMIT_USD = "100"
-# Seconds one lane's call may take. Three of them and the sign-in fit the
-# function's two minutes.
+# Seconds a lane's call may wait for the connection and for each read of the
+# answer. Three lanes that each give no answer and the sign-in fit the
+# function's two minutes; an answer that arrives a little at a time over
+# longer than that ends the run at the function's time-out, which the silent
+# alarm sees.
 SERVED_TIMEOUT_S = 30
 
 
@@ -414,7 +418,7 @@ def _settle_served(sub: str, lane: str, model: str, body: dict):
     usage = body.get("usage")
     reply_id = body.get("id")
     try:
-        events.put_events(
+        answer = events.put_events(
             Entries=[
                 {
                     "Source": "openwebui.metering",
@@ -438,8 +442,12 @@ def _settle_served(sub: str, lane: str, model: str, body: dict):
                 }
             ]
         )
+        # an entry the bus refused comes back counted, not raised
+        cause = "FailedEntry" if answer.get("FailedEntryCount") else ""
     except Exception as e:  # noqa: BLE001 — the verdict stands without it
-        log.warning(f"served canary: usage event for lane={lane} not sent ({type(e).__name__}); the sweeper refunds its estimate")
+        cause = type(e).__name__
+    if cause:
+        log.warning(f"served canary: usage event for lane={lane} not sent ({cause}); the sweeper refunds its estimate")
 
 
 def run_served(sub: str, token: str):
@@ -454,7 +462,9 @@ def run_served(sub: str, token: str):
         payload, is_reply, _ = SERVED[lane]
         try:
             status, body = _post(token, f"{url}/v1/{lane}", payload(f"{TARGET_PREFIX}{model}"), SERVED_TIMEOUT_S)
-        except (OSError, ValueError) as e:  # no answer: refused connection, time-out, a URL that is not https
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            # no answer: refused connection, time-out, an answer cut short, a
+            # URL that is not https
             failed.append(lane)
             log.error(f"SERVED CANARY FAILED: lane={lane} status=none code={type(e).__name__} body={{}}")
             continue
@@ -466,7 +476,7 @@ def run_served(sub: str, token: str):
         failed.append(lane)
         log.error(
             f"SERVED CANARY FAILED: lane={lane} status={status} code={_error_code(body)} "
-            f"body={json.dumps(body)[:300]}"
+            f"body={json.dumps(body).replace(token, '[token]')[:300]}"
         )
     if failed:
         _metric("ServedCanaryFailure")

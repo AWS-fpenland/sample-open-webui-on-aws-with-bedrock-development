@@ -1147,8 +1147,9 @@ no narrower resource for it than the pool.
 Each canary has two alarms. `…-block-canary`, `…-capture-canary` and
 `…-served-canary` fire on a
 reported failure, which includes a run that ended in an error before its
-verdict (Lambda retries such a run, and each failed attempt reports, so an
-error that a retry gets past still notifies once); they treat missing data as
+verdict (Lambda retries such a run of the block and the capture canary, and
+each failed attempt reports, so an error that a retry gets past still
+notifies once; a run of the served canary is not retried); they treat missing data as
 not breaching. `…-block-canary-silent`,
 `…-capture-canary-silent` and `…-served-canary-silent` fire when a canary has reported neither OK nor
 Failure in two consecutive hourly periods: its schedule is gone, or the
@@ -1214,7 +1215,9 @@ A lane that is not one of the three, or a model that is not a model id
 model is not checked against the catalog: a lane whose model the account
 cannot call, or that the Region does not serve on that lane, is answered 403
 or 404, and the canary reports Failure every hour, naming the lane, until the
-lane is given another model or left out.
+lane is given another model or left out. Each such call was admitted before
+it was refused, so it also leaves an estimate that the sweeper refunds: one
+more on `SweptEstimates` an hour for each such lane.
 
 **What a Failure means.** At least one lane did not serve an admitted request
 in that run; people's requests on that lane probably fail the same way. The
@@ -1223,27 +1226,40 @@ front of a model nobody reaches. First reads:
 
 1. The function's log (`/aws/lambda/…-metering-served-canary`). Each failed
    lane has one line, `SERVED CANARY FAILED: lane=… status=… code=… body=…`
-   (the first 300 characters of the answer, as the block canary logs; never
-   the token). `status=none` is a call that got no answer in 30 seconds or no
-   connection.
-2. The status and code. 401, or 403 `insufficient_scope`: the gateway's
-   authorizer (the canary client, the group check). 429 `quota_exceeded`:
+   (the first 300 characters of the answer's JSON object, as the block
+   canary logs, with the canary's token replaced if the answer repeats it;
+   `body={}` and an empty `code=` for an answer that is not a JSON object,
+   an HTML error page for one). `status=none` is a call that got no
+   connection, or no answer or a broken one within 30 seconds; `code` is
+   then the kind of error.
+2. The status and code. 401, or 403 (`insufficient_scope` where the answer
+   carries a code): the gateway's authorizer (the canary client, the group
+   check); 401 `subject_not_verified` is the interceptor's, for a token it
+   could not verify. 429 `quota_exceeded`:
    the canary user's counter for the month stands at its limit, which its own
    traffic does not do (the run sets the policy before it calls): read that
    user's counter and ledger rows. 429 `rate_limit_exceeded`: something else
-   calls as that user. 503 `metering_unavailable`, 500
+   calls as that user. 429 `too_many_concurrent_requests`: the interceptor
+   could not write that user's counter for other writes to it. 503
+   `metering_unavailable`, 500
    `internal_error`: the interceptor, whose own log has the cause. 403 or 404
    with a model-side code (`not_found_error`, an access-denied message): the
-   gateway's role or the account may not call that model. Another 5xx: the
-   gateway or Bedrock.
+   gateway's role or the account may not call that model. Another 429 or
+   5xx: the gateway or Bedrock.
 3. The interceptor's log for the canary user's `sub` at that time. A
-   `"decision":"allow"` line means the request was admitted and failed behind
-   the interceptor (the gateway's role, Bedrock, the model); a `deny` line
-   names the reason; no line means the request did not reach the interceptor.
+   `"decision": "allow"` line means the request was admitted and failed
+   behind the interceptor (the gateway's role, Bedrock, the model); a
+   `"decision": "deny"` line names the reason (with `meteringMode` `observe`
+   such a request is still sent on). No line with that `sub` at that time:
+   look for a `deny` line with `sub` `unknown` (the interceptor could not
+   read or verify the token) and for the warning `quota check degraded for
+   <sub>` (sent on while the table did not answer); with neither, the request
+   did not reach the interceptor.
 
 A run that ends in an error before its verdict (it cannot sign in, or its
-lanes are not lanes) also reports Failure and is tried again by Lambda, as
-for the other canaries.
+lanes are not lanes) also reports Failure. Unlike the other canaries' it is
+not tried again by Lambda: a second try would be a second call on every
+lane, and the next hour's run is the next reading.
 
 **The books.** Each call the gateway admits writes an estimate on the canary
 user's counter, like any request, and no usage event follows by itself: the
@@ -1253,18 +1269,23 @@ id and its own token counts, `source` `CANARY`. The debit function settles
 the estimate at that amount within seconds and writes the ledger row
 (`source` `CANARY`, the lane, the model, billing group `unassigned`): the
 ledger holds what the canary's calls cost, as the bill does, so they are no
-reconciliation drift. They count in `SettledUSD` and `SettledCalls`: with
-three lanes, 72 calls and well under a cent a day. An estimate the canary
-could not close (the event could not be sent, the debit function is down, or
-a lane answered 200 with something that is not a reply) is refunded by the
-sweeper 15 to 20 minutes later, and adds 1 to `SweptEstimates` and its amount
-to `SweptEstimateUSD`; that is the same refund an aborted request gets, and
-the sweeper's alarm, which is on the function's errors, does not move. A lane
-refused before admission (401, 403 at the authorizer, 429) writes no estimate.
+reconciliation drift. They count in `SettledUSD` and `SettledCalls`, and on
+the month's counter of the group `unassigned`: with three lanes, 72 calls and
+well under a cent a day. An estimate the canary does not close is refunded by
+the sweeper 15 to 20 minutes later, and adds 1 to `SweptEstimates` and its
+amount to `SweptEstimateUSD`. That is every admitted call that was not
+answered with a reply (refused or failed behind the interceptor: the
+gateway's role, Bedrock, a model the account cannot call; not answered in 30
+seconds; answered 200 with something that is not a reply), and a reply whose
+usage event could not be sent or was not settled (the debit function is
+down). It is the same refund an aborted request gets, and the sweeper's
+alarm, which is on the function's errors, does not move. A lane refused
+before admission (the authorizer's 401 or 403, the interceptor's own
+refusals) writes no estimate.
 
 The user's policy is the canary's, set again at each run: $100 a month and 60
 requests a minute. Its own traffic cannot reach either. Three lanes hourly
-are 2,232 calls in a 31-day month; at $100 each would have to cost $0.04,
+are 2,232 calls in a 31-day month; at $100 each would have to cost over $0.04,
 which with one-word prompts and at most 16 output tokens is an output rate
 above $2,500 per million tokens, and the counter starts again each month. At
 list price in `us-east-1` (2026-12) the three calls with the models above

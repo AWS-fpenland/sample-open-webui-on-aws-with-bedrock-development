@@ -423,6 +423,11 @@ export class MeteringStack extends cdk.Stack {
         resources: [props.userPool.userPoolArn],
       }));
       fn.addToRolePolicy(metricsPolicy);
+      if (mode === 'served') {
+        // A run that fails is not tried again: each try is a model call on
+        // every lane, and the next hour's run is the next reading.
+        fn.configureAsyncInvoke({ retryAttempts: 0 });
+      }
       new events.Rule(this, `${mode}CanarySchedule`, {
         schedule: events.Schedule.rate(cdk.Duration.hours(1)),
         targets: [new targets.LambdaFunction(fn)],

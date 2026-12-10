@@ -154,6 +154,18 @@ describe('with metering on', () => {
     expect(actions.filter((a) => /^(bedrock|bedrock-mantle|bedrock-agentcore)/.test(a))).toEqual([]);
   });
 
+  test('a failed run of it is not tried again; the other canaries keep Lambda\'s retries', () => {
+    const found = canaries(without);
+    const configs = resourcesOfType(without['OpenWebUI-Metering'], 'AWS::Lambda::EventInvokeConfig')
+      .map((c) => c.resource.Properties);
+    expect(configs.filter((c) => c.FunctionName?.Ref === found.served.id)).toEqual([
+      { FunctionName: { Ref: found.served.id }, MaximumRetryAttempts: 0, Qualifier: '$LATEST' },
+    ]);
+    for (const mode of ['block', 'capture']) {
+      expect(configs.filter((c) => c.FunctionName?.Ref === found[mode].id)).toEqual([]);
+    }
+  });
+
   test('without the setting it calls the default lanes', () => {
     expect(JSON.parse(canaries(without).served.resource.Properties.Environment.Variables.SERVED_LANES))
       .toEqual(SERVED_CANARY_LANE_DEFAULTS);
