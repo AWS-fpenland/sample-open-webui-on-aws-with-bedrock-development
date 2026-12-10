@@ -1703,7 +1703,7 @@ def _mcp_refused(result, mod, rpc_id, reason="path"):
     assert set(result["mcp"]) == {"transformedGatewayResponse"}
     resp = result["mcp"]["transformedGatewayResponse"]
     assert set(resp) == {"statusCode", "body"}
-    assert resp["statusCode"] == mod.MCP_REFUSAL_STATUS and 200 <= resp["statusCode"] < 500
+    assert resp["statusCode"] == 200  # as docs/METERING.md has it; never 404, never 5xx
     assert set(resp["body"]) == {"jsonrpc", "id", "error"}  # an error response: no `result`
     assert resp["body"]["jsonrpc"] == "2.0"
     assert resp["body"]["id"] == rpc_id and type(resp["body"]["id"]) is type(rpc_id)
@@ -1711,7 +1711,12 @@ def _mcp_refused(result, mod, rpc_id, reason="path"):
         "code": {"path": -32600, "internal": -32603}[reason], "message": message,
         "data": {"type": etype, "code": code},
     }
-    json.dumps(result)  # what the function returns must serialize
+    assert resp["body"]["error"]["data"] == {
+        "path": {"type": "invalid_request_error", "code": "unsupported_path"},
+        "internal": {"type": "internal_error", "code": "internal_error"},
+    }[reason]
+    assert {"path": "The request named another path", "internal": "could not be processed"}[reason] in message
+    json.dumps(result, allow_nan=False)  # what the function returns must be JSON
     return True
 
 
@@ -1749,18 +1754,70 @@ def test_observe_passes_an_mcp_request_on_in_the_mcp_shape_and_counts_it():
     ({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}, 7),
     ({"jsonrpc": "2.0", "id": "req-9", "method": "initialize", "params": {}}, "req-9"),
     ({"jsonrpc": "2.0", "id": 0, "method": "ping"}, 0),
+    ({"jsonrpc": "2.0", "id": 1.5, "method": "ping"}, 1.5),
+    ({"jsonrpc": "2.0", "id": float("inf"), "method": "ping"}, None),
+    ({"jsonrpc": "2.0", "id": float("nan"), "method": "ping"}, None),
     ({"jsonrpc": "2.0", "method": "notifications/initialized"}, None),
     ({"jsonrpc": "2.0", "id": True, "method": "tools/list"}, None),
     ({"jsonrpc": "2.0", "id": {"a": 1}, "method": "tools/list"}, None),
     ([{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}], None),
     ("not an object", None),
-], ids=["a number", "a string", "zero", "a notification", "a boolean", "an object", "a batch", "a body that is text"])
+], ids=["a number", "a string", "zero", "a fraction", "infinity", "not a number", "a notification", "a boolean",
+        "an object", "a batch", "a body that is text"])
 def test_the_refusal_of_an_mcp_request_carries_its_id(body, rpc_id):
     mod = load_interceptor(FakeDdb())
     assert _mcp_refused(mod.lambda_handler(mcp_event(body), None), mod, rpc_id)
     mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
     ev = mcp_event(body)
     assert _mcp_passed_on(mod.lambda_handler(ev, None), ev)
+
+
+@pytest.mark.parametrize("body", [[], "", 0, False], ids=repr)
+def test_observe_passes_on_an_mcp_body_that_is_empty_but_present_as_it_came(body):
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = mcp_event()
+    ev["mcp"]["gatewayRequest"]["body"] = body
+    r = mod.lambda_handler(ev, None)
+    passed = r["mcp"]["transformedGatewayRequest"]["body"]
+    assert passed == body and type(passed) is type(body)
+
+
+def test_the_decision_line_of_an_mcp_request_carries_its_own_path_cut_to_200_characters():
+    for mode in ("ENFORCE", "OBSERVE"):
+        mod = load_interceptor(FakeDdb(), enforce=mode)
+        ev = mcp_event()
+        ev["mcp"]["gatewayRequest"]["path"] = "/mcp/" + "x" * 400
+        with mock.patch.object(mod.log, "info") as info:
+            mod.lambda_handler(ev, None)
+        (entry,) = _decisions(info)
+        assert entry["path"] == ("/mcp/" + "x" * 400)[:200]
+
+
+@pytest.mark.parametrize("empty", [None, {}, "", 0, False], ids=repr)
+def test_an_mcp_event_with_an_empty_response_is_in_the_request_phase(empty):
+    """As under `http`: only a response that carries something makes the response phase."""
+    mod = load_interceptor(FakeDdb())
+    assert _mcp_refused(mod.lambda_handler(mcp_event(response=empty), None), mod, 7)
+    assert _deny_reasons(mod) == [("ENFORCE", "path")]
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = mcp_event(response=empty)
+    assert _mcp_passed_on(mod.lambda_handler(ev, None), ev)
+    assert _deny_reasons(mod) == [("OBSERVE", "path")]
+
+
+@pytest.mark.parametrize("mode", ["ENFORCE", "OBSERVE"])
+@pytest.mark.parametrize("response, passed", [
+    ({"statusCode": 200}, {"statusCode": 200, "body": {}}),
+    ({"statusCode": None, "body": {"a": 1}}, {"statusCode": 200, "body": {"a": 1}}),
+    ({"statusCode": True, "body": {"a": 1}}, {"statusCode": 200, "body": {"a": 1}}),
+    ({"statusCode": 404, "body": {"a": 1}}, {"statusCode": 404, "body": {"a": 1}}),
+    ("not-a-map", {"statusCode": 200, "body": {}}),
+], ids=["no body", "a status of null", "a status that is no number", "another status", "a response that is not a map"])
+def test_an_mcp_response_that_lacks_a_part_is_still_passed_on_in_the_mcp_shape(mode, response, passed):
+    mod = load_interceptor(FakeDdb(), enforce=mode)
+    r = mod.lambda_handler(mcp_event(response=response), None)
+    assert r == {"interceptorOutputVersion": "1.0", "mcp": {"transformedGatewayResponse": passed}}
+    assert _deny_reasons(mod) == []
 
 
 @pytest.mark.parametrize("mode", ["ENFORCE", "OBSERVE"])
@@ -1804,13 +1861,13 @@ def test_an_unhandled_error_on_an_mcp_request_is_answered_in_the_mcp_shape():
     mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
     with mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom")):
         assert _mcp_passed_on(mod.lambda_handler(ev, None), ev)
-    assert _deny_reasons(mod) == [("OBSERVE", "path")]
+    assert _deny_reasons(mod) == [("OBSERVE", "path")] and _degraded_reasons(mod) == ["outer"]
     for mode in ("ENFORCE", "OBSERVE"):
         mod = load_interceptor(FakeDdb(), enforce=mode)
         response_phase = mcp_event(response=dict(MCP_RESPONSE))
         with mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom")):
             assert _mcp_response_passed_on(mod.lambda_handler(response_phase, None), response_phase)
-        assert _deny_reasons(mod) == []
+        assert _deny_reasons(mod) == [] and _degraded_reasons(mod) == ["outer"]
 
 
 def test_when_even_the_last_resort_fails_an_mcp_event_is_answered_in_the_mcp_shape():
@@ -1885,3 +1942,13 @@ def test_an_event_with_an_http_part_is_read_as_http_whatever_else_it_carries():
     ev["mcp"] = mcp_event()["mcp"]
     r = mod.lambda_handler(ev, None)
     assert set(r) == {"interceptorOutputVersion", "http"} and _status(r) == 404
+
+
+@pytest.mark.parametrize("http", [{}, None], ids=repr)
+def test_an_mcp_event_with_an_empty_http_part_is_read_as_mcp(http):
+    ev = mcp_event()
+    ev["http"] = http
+    mod = load_interceptor(FakeDdb())
+    assert _mcp_refused(mod.lambda_handler(ev, None), mod, 7)
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    assert _mcp_passed_on(mod.lambda_handler(ev, None), ev)

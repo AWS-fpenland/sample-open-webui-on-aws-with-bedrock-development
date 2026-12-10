@@ -51,9 +51,10 @@ Failure posture, by mode (docs/METERING.md, "Assurance and failure posture"):
             or on the admission write: the request is forwarded within a
             bounded grace budget (GRACE_REQUESTS per subject, per container,
             per 5 minutes) and refused after it. Anything unhandled
-            is refused with one fixed opaque body: the platform's own answer
-            to an exception carries a stack trace (spike S7), so nothing is
-            allowed to reach it.
+            is refused with one fixed opaque body (for an MCP request: the
+            same text as a JSON-RPC error with the request's `id`): the
+            platform's own answer to an exception carries a stack trace
+            (spike S7), so nothing is allowed to reach it.
   OBSERVE   Never refuses. Every decision ENFORCE would have taken is logged
             and counted with Mode=OBSERVE, and the request is forwarded (the
             runbook's G2 ramp).
@@ -67,6 +68,7 @@ import decimal
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import string
@@ -364,11 +366,21 @@ _RPC_CODES = {"invalid_request_error": -32600, "internal_error": -32603}
 
 
 def _mcp_part(event) -> dict | None:
-    """The event's `mcp` part when it is an MCP event: it has one, and no
-    `http` part. Reads only types, so it cannot fail on any event."""
-    if isinstance(event, dict) and isinstance(event.get("mcp"), dict) and not isinstance(event.get("http"), dict):
-        return event["mcp"]
-    return None
+    """The event's `mcp` part when it is an MCP event: it has one, and its
+    `http` part is absent or empty. Reads only types, so it cannot fail on
+    any event."""
+    if not isinstance(event, dict) or not isinstance(event.get("mcp"), dict):
+        return None
+    http = event.get("http")
+    if isinstance(http, dict) and http:
+        return None
+    return event["mcp"]
+
+
+def _mcp_response(mcp: dict):
+    """The response an MCP event carries (response phase), or None. As under
+    `http`, an empty one is none."""
+    return mcp.get("gatewayResponse") or None
 
 
 def _mcp_request(mcp: dict) -> dict:
@@ -379,11 +391,15 @@ def _mcp_request(mcp: dict) -> dict:
 def _mcp_passthrough(mcp: dict):
     """An MCP event goes on as it came: the response it carries (response
     phase), or else the request's JSON-RPC body."""
-    resp = mcp.get("gatewayResponse")
+    resp = _mcp_response(mcp)
     if resp is not None:
         resp = resp if isinstance(resp, dict) else {}
+        status = resp.get("statusCode")
+        # a later event of a streamed response carries no status: the gateway
+        # has sent it, and ignores this one
         out = {"transformedGatewayResponse": {
-            "statusCode": resp.get("statusCode", 200), "body": resp.get("body", {}),
+            "statusCode": status if isinstance(status, int) and not isinstance(status, bool) else 200,
+            "body": resp.get("body", {}),
         }}
     else:
         body = _mcp_request(mcp).get("body")
@@ -393,11 +409,14 @@ def _mcp_passthrough(mcp: dict):
 
 def _mcp_refusal_response(reason: str, mcp: dict):
     """The refusal of an MCP request: a JSON-RPC error with the request's own
-    `id` (null when it carries none that JSON-RPC allows)."""
+    `id` (null when it carries none that JSON-RPC allows and JSON can carry:
+    a notification, a batch, an id that is no text or finite number)."""
     _status, etype, code, message, _headers = REFUSALS[reason]
     body = _mcp_request(mcp).get("body")
     rpc_id = body.get("id") if isinstance(body, dict) else None
     if isinstance(rpc_id, bool) or not isinstance(rpc_id, (str, int, float)):
+        rpc_id = None
+    elif isinstance(rpc_id, float) and not math.isfinite(rpc_id):
         rpc_id = None
     return {"interceptorOutputVersion": "1.0", "mcp": {"transformedGatewayResponse": {
         "statusCode": MCP_REFUSAL_STATUS,
@@ -868,7 +887,7 @@ def _handle(event):
     # phase is passed on.
     mcp = _mcp_part(event)
     if mcp is not None:
-        if mcp.get("gatewayResponse") is not None:
+        if _mcp_response(mcp) is not None:
             return _mcp_passthrough(mcp)
         return _refuse_mcp("path", mcp)
 
@@ -1012,7 +1031,7 @@ def _unhandled(event):
     answered as when nothing fails, in its own shape."""
     mcp = _mcp_part(event)
     if mcp is not None:
-        if mcp.get("gatewayResponse") is not None:
+        if _mcp_response(mcp) is not None:
             return _mcp_passthrough(mcp)
         return _refuse_mcp("path", mcp)
     http = event.get("http") if isinstance(event, dict) else None
@@ -1034,7 +1053,8 @@ def _unhandled(event):
 def lambda_handler(event, context):
     # Outermost guard. The platform answers an exception with the Lambda error
     # and its stack trace (spike S7), so nothing may escape: the answer here is
-    # either the request as it came or one fixed body, never the exception.
+    # either the request as it came or one fixed body (in an MCP answer, with
+    # the request's id), never the exception.
     try:
         return _handle(event)
     except Exception as e:  # noqa: BLE001
@@ -1049,10 +1069,11 @@ def lambda_handler(event, context):
 def _last_resort(event):
     """The answer when _unhandled raised too, in the shape of the event: the
     fixed refusal in ENFORCE, the request as it came in OBSERVE. Nothing is
-    logged or counted here, and nothing here can fail."""
+    logged or counted here, and nothing here can fail: the MCP answers read
+    types and fixed tables only."""
     mcp = _mcp_part(event)
     if mcp is not None:
-        if ENFORCE_MODE == "ENFORCE" and mcp.get("gatewayResponse") is None:
+        if ENFORCE_MODE == "ENFORCE" and _mcp_response(mcp) is None:
             return _mcp_refusal_response("internal", mcp)
         return _mcp_passthrough(mcp)
     if ENFORCE_MODE == "ENFORCE":
@@ -1060,5 +1081,5 @@ def _last_resort(event):
     return {"interceptorOutputVersion": "1.0", "http": {}}
 
 
-# built at import, so the last resort above has nothing left that can fail
+# built at import, so the `http` last resort above has nothing left that can fail
 _INTERNAL_REFUSAL = _refusal_response("internal")

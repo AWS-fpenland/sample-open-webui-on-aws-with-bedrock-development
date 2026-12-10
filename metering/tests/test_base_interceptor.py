@@ -73,9 +73,37 @@ def test_an_mcp_request_is_passed_on_in_the_mcp_shape(mod, body):
 
 
 def test_an_mcp_request_with_no_body_is_passed_on_with_an_empty_object(mod):
-    for ev in ({"mcp": {}}, {"mcp": {"gatewayRequest": {"path": "/mcp", "body": None}, "gatewayResponse": None}}):
+    for ev in ({"mcp": {}}, {"mcp": {"gatewayRequest": {"path": "/mcp", "body": None}, "gatewayResponse": None}},
+               {"mcp": {"gatewayRequest": "not-a-map"}}, {"mcp": {"gatewayRequest": {"path": "/mcp"}}, "http": {}}):
         assert mod.lambda_handler(ev, None) == {
             "interceptorOutputVersion": "1.0", "mcp": {"transformedGatewayRequest": {"body": {}}}}
+
+
+@pytest.mark.parametrize("body", [[], "", 0, False], ids=repr)
+def test_an_mcp_body_that_is_empty_but_present_is_passed_on_as_it_came(mod, body):
+    ev = mcp_event()
+    ev["mcp"]["gatewayRequest"]["body"] = body
+    passed = mod.lambda_handler(ev, None)["mcp"]["transformedGatewayRequest"]["body"]
+    assert passed == body and type(passed) is type(body)
+
+
+@pytest.mark.parametrize("empty", [None, {}, "", 0, False], ids=repr)
+def test_an_mcp_event_with_an_empty_response_is_in_the_request_phase(mod, empty):
+    ev = mcp_event(response=empty)
+    assert mod.lambda_handler(ev, None) == {"interceptorOutputVersion": "1.0", "mcp": {
+        "transformedGatewayRequest": {"body": ev["mcp"]["gatewayRequest"]["body"]}}}
+
+
+@pytest.mark.parametrize("response, passed", [
+    ({"statusCode": 200}, {"statusCode": 200, "body": {}}),
+    ({"statusCode": None, "body": {"a": 1}}, {"statusCode": 200, "body": {"a": 1}}),
+    ({"statusCode": True, "body": {"a": 1}}, {"statusCode": 200, "body": {"a": 1}}),
+    ({"statusCode": 404, "body": {"a": 1}}, {"statusCode": 404, "body": {"a": 1}}),
+    ("not-a-map", {"statusCode": 200, "body": {}}),
+], ids=["no body", "a status of null", "a status that is no number", "another status", "a response that is not a map"])
+def test_an_mcp_response_that_lacks_a_part_is_still_passed_on_in_the_mcp_shape(mod, response, passed):
+    r = mod.lambda_handler(mcp_event(response=response), None)
+    assert r == {"interceptorOutputVersion": "1.0", "mcp": {"transformedGatewayResponse": passed}}
 
 
 def test_the_response_phase_of_an_mcp_event_is_passed_on(mod):

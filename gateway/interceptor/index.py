@@ -45,22 +45,27 @@ def _mcp_passthrough(mcp):
     carries (response phase), or else the request's JSON-RPC body. The body is
     a JSON object here, not base64 as under `http`."""
     resp = mcp.get("gatewayResponse")
-    if resp is not None:
+    if resp:
+        resp = resp if isinstance(resp, dict) else {}
+        status = resp.get("statusCode")
+        # a later event of a streamed response carries no status: the gateway
+        # has sent it, and ignores this one
         out = {"transformedGatewayResponse": {
-            "statusCode": resp.get("statusCode", 200), "body": resp.get("body", {}),
+            "statusCode": status if isinstance(status, int) and not isinstance(status, bool) else 200,
+            "body": resp.get("body", {}),
         }}
     else:
-        body = (mcp.get("gatewayRequest") or {}).get("body")
+        req = mcp.get("gatewayRequest")
+        body = req.get("body") if isinstance(req, dict) else None
         out = {"transformedGatewayRequest": {"body": {} if body is None else body}}
     return {"interceptorOutputVersion": "1.0", "mcp": out}
 
 
 def lambda_handler(event, context):
     # A request for an MCP target comes under `mcp`, with no `http` part.
-    if isinstance(event.get("mcp"), dict) and not isinstance(event.get("http"), dict):
-        return _mcp_passthrough(event["mcp"])
-
     http = event.get("http") or {}
+    if isinstance(event.get("mcp"), dict) and not http:
+        return _mcp_passthrough(event["mcp"])
 
     # Only REQUEST interception is configured; be defensive if a response arrives.
     if http.get("gatewayResponse"):
