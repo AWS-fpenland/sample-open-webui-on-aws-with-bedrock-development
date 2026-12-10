@@ -31,6 +31,9 @@ export interface GatewayStackProps extends cdk.StackProps {
   metering?: boolean;
 }
 
+/** The inference target's name: the prefix of the model ids the gateway lists. */
+const INFERENCE_TARGET_NAME = 'bedrock';
+
 /**
  * AgentCore Gateway that fronts Amazon Bedrock's OpenAI-compatible endpoint
  * (bedrock-mantle) as a single, governed inference endpoint for Open WebUI.
@@ -45,8 +48,11 @@ export interface GatewayStackProps extends cdk.StackProps {
  *    the probed capability snapshot (config/model-capabilities.json). The
  *    snapshot reduces API-lane mismatches but is not a permanent availability
  *    guarantee.
- *  - The bedrock-mantle inference *target* is created via a custom resource
- *    (no native CFN type for inference targets yet).
+ *  - The bedrock-mantle inference *target* is CloudFormation's own type
+ *    (AWS::BedrockAgentCore::GatewayTarget): the deployment's credentials
+ *    create and delete it, and no function of this stack does. With
+ *    enableModelRefresh on, the refresher updates it (UpdateGatewayTarget);
+ *    no other function holds a *GatewayTarget action.
  */
 export class GatewayStack extends cdk.Stack {
   public readonly gatewayUrl: string;
@@ -141,7 +147,12 @@ export class GatewayStack extends cdk.Stack {
         actions: ['bedrock-mantle:*'],
         resources: ['*'],
       }));
-      const projectsProvider = new cr.Provider(this, 'ProjectsProvider', { onEventHandler: projectsFn });
+      const projectsProvider = new cr.Provider(this, 'ProjectsProvider', {
+        onEventHandler: projectsFn,
+        // The provider's own function has a log group as well, which
+        // expires events like every other function's.
+        logRetention: logs.RetentionDays.ONE_MONTH,
+      });
       const projects = new cdk.CustomResource(this, 'MeteringProjects', {
         serviceToken: projectsProvider.serviceToken,
         properties: {
@@ -311,44 +322,29 @@ export class GatewayStack extends cdk.Stack {
     this.gatewayId = gateway.getAtt('GatewayIdentifier').toString();
     this.gatewayUrl = gateway.getAtt('GatewayUrl').toString();
 
-    // ── Inference target (bedrock-mantle connector) via custom resource ────
-    const provisioner = new lambda.Function(this, 'TargetProvisioner', {
-      runtime: lambda.Runtime.PYTHON_3_12,
-      handler: 'index.handler',
-      code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'gateway', 'provisioner')),
-      timeout: cdk.Duration.minutes(6),
-      memorySize: 256,
-      logRetention: logs.RetentionDays.ONE_MONTH,
-    });
-    provisioner.addToRolePolicy(new iam.PolicyStatement({
-      actions: [
-        'bedrock-agentcore:CreateGatewayTarget',
-        'bedrock-agentcore:DeleteGatewayTarget',
-        'bedrock-agentcore:GetGatewayTarget',
-        'bedrock-agentcore:ListGatewayTargets',
-      ],
-      // Scoped to THIS gateway (create/list authorize against the gateway
-      // resource; get/delete against its targets) — a wildcard here would let
-      // the provisioner mutate targets on any gateway in the account
-      // (security scan 2026-08-21, IAM and Authorization).
-      resources: [
-        `arn:${cdk.Aws.PARTITION}:bedrock-agentcore:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:gateway/${this.gatewayId}`,
-        `arn:${cdk.Aws.PARTITION}:bedrock-agentcore:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:gateway/${this.gatewayId}/target/*`,
-      ],
-    }));
-
-    const targetProvider = new cr.Provider(this, 'TargetProvider', {
-      onEventHandler: provisioner,
-    });
-    const target = new cdk.CustomResource(this, 'MantleTarget', {
-      serviceToken: targetProvider.serviceToken,
+    // ── Inference target (bedrock-mantle connector) ────────────────────────
+    // The target's name is the prefix of every model id the gateway lists
+    // (the interceptors' TARGET_PREFIX, the refresher's CONNECTOR_TARGET_NAME).
+    // The description says whose the target is. A deployment made before the
+    // target was this type had it from a custom resource, and must take the
+    // release that hands it over before this one: here the create would find
+    // the name in use and roll back (docs/UPGRADE_RUNBOOK.md, "The inference
+    // target's hand-over").
+    const inferenceTarget = new cdk.CfnResource(this, 'InferenceTarget', {
+      type: 'AWS::BedrockAgentCore::GatewayTarget',
       properties: {
         GatewayIdentifier: this.gatewayId,
-        TargetName: 'bedrock',
-        ConnectorId: 'bedrock-mantle',
+        Name: INFERENCE_TARGET_NAME,
+        Description: `Inference target of ${cdk.Aws.STACK_NAME}`,
+        TargetConfiguration: {
+          Inference: { Connector: { Source: { ConnectorId: 'bedrock-mantle' } } },
+        },
+        CredentialProviderConfigurations: [{ CredentialProviderType: 'GATEWAY_IAM_ROLE' }],
       },
     });
-    target.node.addDependency(gateway);
+    // At the create the service lists the connector's models as the gateway's
+    // role, so the role's policy is in place first.
+    inferenceTarget.node.addDependency(gatewayRole);
 
     // ── Opt-in: scheduled model-capability refresher ───────────────────────
     // Bedrock Mantle adds/moves models over time. When enabled, a scheduled
