@@ -204,7 +204,7 @@ field of the interceptor's decision log line.
 | `key_fetch` | The signing keys were needed and could not be read from `JWKS_URL` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `no_table` | The interceptor has no `TABLE` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `store` | The read of the quota state, or the admission write, fails for a cause that is not one of its own conditions or a conflict with another write, and the container's grace for that user is spent | 503 `metering_unavailable`, `Retry-After: 60` |
-| `path` | The path names none of the three inference paths and is not the model list. Decided before the token, the body or the table is read | 404 `unsupported_path` |
+| `path` | The path names none of the three inference paths and is not the model list. Decided before the token, the body or the table is read | 404 `unsupported_path` (an MCP request: a JSON-RPC error, see below) |
 | `body` | The body is absent or is not a JSON object | 400 `invalid_request_body` |
 | `output_tokens` | The lane's output-token field is present and is not a positive integer (negative, zero, a fraction, text, a boolean, a list) | 400 `invalid_output_tokens` |
 | `internal` | Any other error in the interceptor (a stored policy value or a request field it cannot use, for example), or an event it cannot read | 500 `internal_error`, one fixed body with no error text |
@@ -221,11 +221,25 @@ A path is read the same way for all of this: without its query string and
 fragment, without trailing slashes, in any letter case, by how it ends. What
 ends in `/chat/completions`, `/responses` or `/messages` is metered; what ends
 in `/models` is the model list; everything else is `path`, an event that
-carries no path included. The interceptor is the gateway's one request
-interceptor, and the sample adds no MCP target to the gateway: if you add one,
-run OBSERVE first and read the `path` count, as below, before ENFORCE. The rule is written
+carries no path included. The rule is written
 from what the module meters, not from a list of other paths: a request it has
 no estimate, counter or price for is not sent to a model under ENFORCE.
+
+**An MCP request.** The interceptor is the gateway's one request interceptor,
+and the sample adds no MCP target to the gateway. If you add one, the gateway
+hands each MCP request (`POST /mcp`) to the interceptor too. It is on no
+metered lane, so it is decided as `path` and counted like any other, with
+`/mcp` as the path of its decision line; the answer is in the form the gateway
+takes for an MCP request:
+
+| Mode | What an MCP request gets |
+|---|---|
+| OBSERVE | Passed on to the gateway's MCP targets unchanged. |
+| ENFORCE | Not passed on. The caller gets a JSON-RPC error response with the request's `id` (HTTP status 200, error code `-32600`, the `unsupported_path` message, and `unsupported_path` under `error.data.code`). |
+| Module off (the default) | Passed on unchanged by the base interceptor. |
+
+The module does not meter tool calls. A deployment that wants MCP tools while
+ENFORCE is on puts them on a gateway of their own, without this interceptor.
 
 What the sample itself sends is inside that: Open WebUI's two connections
 (`/v1/models`, `/v1/chat/completions`, `/v1/responses`), the Anthropic pipe

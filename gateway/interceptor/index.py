@@ -16,6 +16,11 @@ messages, streaming) pass through untouched.
 
 Capability lists come from the MODEL_CAPS environment variable (JSON), which the
 GatewayStack populates from config/model-capabilities.json.
+
+The sample adds no MCP target to the gateway. The gateway hands a request for
+one (POST /mcp) to this function under `mcp` instead of `http`, and takes the
+answer only under the same key: such an event is passed on unchanged, in that
+shape (_mcp_passthrough).
 """
 
 import base64
@@ -35,7 +40,26 @@ def _passthrough(http):
     return {"interceptorOutputVersion": "1.0", "http": out}
 
 
+def _mcp_passthrough(mcp):
+    """An MCP event goes on as it came, answered under `mcp`: the response it
+    carries (response phase), or else the request's JSON-RPC body. The body is
+    a JSON object here, not base64 as under `http`."""
+    resp = mcp.get("gatewayResponse")
+    if resp is not None:
+        out = {"transformedGatewayResponse": {
+            "statusCode": resp.get("statusCode", 200), "body": resp.get("body", {}),
+        }}
+    else:
+        body = (mcp.get("gatewayRequest") or {}).get("body")
+        out = {"transformedGatewayRequest": {"body": {} if body is None else body}}
+    return {"interceptorOutputVersion": "1.0", "mcp": out}
+
+
 def lambda_handler(event, context):
+    # A request for an MCP target comes under `mcp`, with no `http` part.
+    if isinstance(event.get("mcp"), dict) and not isinstance(event.get("http"), dict):
+        return _mcp_passthrough(event["mcp"])
+
     http = event.get("http") or {}
 
     # Only REQUEST interception is configured; be defensive if a response arrives.
