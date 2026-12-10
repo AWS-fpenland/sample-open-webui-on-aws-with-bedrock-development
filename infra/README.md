@@ -16,7 +16,7 @@ the corresponding stack files under [`lib/`](lib/).
 
 | Stack | Primary resources | Dependency |
 |---|---|---|
-| `OpenWebUI-Network` | VPC, two-AZ public/private subnets, NAT gateways, endpoints, security groups | — |
+| `OpenWebUI-Network` | VPC, two-AZ public/private subnets, NAT gateways (`natGateways`), the Amazon S3 gateway endpoint and four interface endpoints, security groups | — |
 | `OpenWebUI-Data` | Aurora PostgreSQL Serverless v2/pgvector, ElastiCache Redis, S3 uploads | Network |
 | `OpenWebUI-Auth` | Cognito user pool, app client and its secret in Secrets Manager, Managed Login, role groups | — |
 | `OpenWebUI-Gateway` | AgentCore gateway, interceptor, target custom resource, optional capability refresher | Auth |
@@ -77,6 +77,7 @@ for another.
 | `auroraBackupRetentionDays` | `7` | Days Aurora keeps its automated backups, `1` to `35` (`lib/data-settings.ts`). Context or `deploy.config.json` (`devAuroraBackupRetentionDays`/`prodAuroraBackupRetentionDays` for a named environment); no shell flag. |
 | `redisSnapshotRetentionDays` | `1` | Days ElastiCache keeps each daily snapshot of the Redis node, `0` (none) to `35`. Context or `deploy.config.json`, as above; no shell flag. |
 | `redisFailover` | `off` | `on` makes the Redis replication group two nodes in two Availability Zones with automatic failover; it doubles the cache's price. Any value but `on` or `off` is refused. Context or `deploy.config.json`, as above; no shell flag. |
+| `natGateways` | `2` | The number of NAT gateways, `1` or `2` (`lib/network-settings.ts`): one for each Availability Zone, or one in the first zone that both private subnets route to. `1` halves the gateways' hourly charge and leaves both zones without a way out when the first fails. Anything else is refused, `0` included. Context or `deploy.config.json` (`devNatGateways`/`prodNatGateways` for a named environment); no shell flag. |
 | `alarmNotification` | unset | An e-mail address, or the ARN of a standard SNS topic in the deployment's Region, that every alarm of every stack notifies (`lib/alarm-notification.ts`); the alarm that gates ECS deployments is left out. An address makes one topic in Data with the address subscribed; an ARN makes nothing. Unset, the base alarms have no action. Anything else is refused. Context or `deploy.config.json` (`devAlarmNotification`/`prodAlarmNotification` for a named environment); no shell flag. |
 | `waf` | `off` | `on` creates an AWS WAF web ACL in Compute and puts it on the application's distribution (`lib/app-edge.ts`); a monthly charge. Only where Compute is in `us-east-1`, where CloudFront web ACLs live; elsewhere synthesis refuses and names `webAclArn`. Any value but `on` or `off` is refused. Consumer flag: `--waf`. |
 | `webAclArn` | unset | An existing CloudFront web ACL (`arn:aws:wafv2:us-east-1:<account>:global/webacl/<name>/<id>`) for the application's distribution, instead of `waf=on`. Context or `deploy.config.json` (`devWebAclArn`/`prodWebAclArn` for a named environment); no shell flag. |

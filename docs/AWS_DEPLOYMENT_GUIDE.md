@@ -87,9 +87,11 @@ Review and commit intentional changes before deployment. See
 ### Cost and data-retention review
 
 Build a workload estimate with [`COSTS.md`](COSTS.md). Do not deploy from a
-static monthly number. In particular, account for two NAT gateways, Aurora
-writer/reader capacity, Redis, ALB/CloudFront, endpoints, logs, model usage, and
-optional metering resources.
+static monthly number. In particular, account for the NAT gateways (two by
+default) and the four interface endpoints
+([Network](#network-nat-gateways-and-vpc-endpoints)), Aurora writer/reader
+capacity, Redis, ALB/CloudFront, logs, model usage, and optional metering
+resources.
 
 Aurora, the Cognito user pool, and the upload bucket use retention-oriented
 behavior. Stack deletion does not necessarily remove data or stop every charge.
@@ -277,6 +279,96 @@ Know these before you change them:
   Aurora from 1 day to 7 and turns the daily Redis snapshot on. Going from
   `redisFailover=on` back to `off` removes the second node; that update has
   not been tried on a running group.
+
+### Network: NAT gateways and VPC endpoints
+
+One setting of the Network stack, given like the data layer's: a key of
+`infra/deploy.config.json` (`devNatGateways`, `prodNatGateways` for a
+deployment made with `--environment`), or `-c natGateways=1` with bare CDK.
+There is no `deploy.sh` flag, and a value the setting does not take stops
+the synthesis.
+
+| Setting | Default | Values | What it does |
+|---|---|---|---|
+| `natGateways` | `2` | `1`, `2` | The number of NAT gateways. `2` is one in each of the two Availability Zones. With `1` the gateway is in the first zone and the private subnet of the second zone routes to it. |
+
+Everything the tasks send outside the VPC, except to the services in the
+endpoint table below, leaves through a NAT gateway: the pull of the Open WebUI
+image from its registry, inference and model listing (the AgentCore gateway and
+`bedrock-mantle`), the Cognito endpoints the sign-in uses, with metering the
+filter's usage events and its read of the user's balance (EventBridge and
+DynamoDB), and whatever the application downloads or an operator connects it
+to. `0` is refused for that reason.
+
+- **What one gateway saves.** A NAT gateway is billed for each hour it exists
+  and for each GB it processes. In `us-east-1` the AWS Price List gave
+  $0.045 an hour and $0.045 a GB on 2026-12-09: $32.85 for a 730-hour month
+  for each gateway, so $65.70 with two and $32.85 with one, before data. The
+  data charge follows the traffic, not the number of gateways. With one
+  gateway, what the second zone's tasks send through it also crosses a zone
+  boundary, billed as regional data transfer ($0.01 a GB in each direction).
+- **What one gateway costs in availability.** With two, a zone that fails
+  takes only its own gateway with it, and the tasks of the other zone keep
+  their way out. With one, a failure of the first zone, or of the gateway
+  itself, leaves the tasks of both zones without one: the application still
+  answers and still reaches Aurora, Redis and the services in the table below,
+  but no model answers, nobody new can sign in, no usage event of the
+  metering filter is sent, and a task that starts cannot pull its image,
+  until the zone is back. Suited to a deployment that can
+  be down for that long.
+- **Changing it on a running deployment.** The VPC, the subnets and the first
+  gateway stay. Going from `2` to `1`, CloudFormation points the second private
+  subnet's default route at the first gateway, then deletes the second gateway
+  and releases its Elastic IP address; from `1` to `2` it creates them and
+  moves the route back. In both directions the connections open from tasks in
+  the second zone to anything reached through NAT are cut when the route moves
+  (a model answer that is streaming among them), and those tasks then leave
+  from another public address: an allow list elsewhere that names the old
+  address needs the new one. Neither direction has been tried on a running
+  deployment.
+
+The VPC's endpoints, and what uses each:
+
+| Endpoint | Type | Used by |
+|---|---|---|
+| `com.amazonaws.<region>.s3` | Gateway | The application's uploads, the pipe, the metering filter and their installers that the container downloads at start, and the layers of an image pulled from Amazon ECR. |
+| `com.amazonaws.<region>.ecr.api` | Interface | The pull of the GuardDuty security agent, where the account has Runtime Monitoring on ([Amazon GuardDuty Runtime Monitoring](#amazon-guardduty-runtime-monitoring)). |
+| `com.amazonaws.<region>.ecr.dkr` | Interface | The same pull: the first is the Amazon ECR API, this one the registry. |
+| `com.amazonaws.<region>.logs` | Interface | The container's log stream. |
+| `com.amazonaws.<region>.secretsmanager` | Interface | The secrets the task definition names, read at each task start. |
+
+A gateway endpoint has no charge. An interface endpoint is billed for each
+hour in each Availability Zone it is in and for each GB: $0.01 an hour and
+$0.01 a GB in `us-east-1` on 2026-12-09, so $14.60 for a 730-hour month for
+each of the four in two zones, $58.40 together, before data. The two Amazon
+ECR endpoints carry nothing in an account without Runtime Monitoring, unless
+`openWebuiImage` names an Amazon ECR repository of the deployment's Region
+(the task execution role then also needs a pull on that repository, which
+the sample does not grant).
+
+Read the prices for your Region and date before you rely on these figures:
+
+```bash
+aws pricing get-products --region us-east-1 --service-code AmazonEC2 \
+  --filters Type=TERM_MATCH,Field=regionCode,Value=us-east-1 \
+            Type=TERM_MATCH,Field=productFamily,Value="NAT Gateway"
+aws pricing get-products --region us-east-1 --service-code AmazonVPC \
+  --filters Type=TERM_MATCH,Field=regionCode,Value=us-east-1 \
+            Type=TERM_MATCH,Field=productFamily,Value=VpcEndpoint
+```
+
+**There is no Amazon Bedrock Runtime endpoint.** Earlier versions of the
+sample created one (`com.amazonaws.<region>.bedrock-runtime`), and nothing
+the sample configures calls that service: inference goes to the AgentCore
+gateway, the pipe lists models on `bedrock-mantle`, neither host is served by
+that endpoint, and the task role allows no `bedrock:` action. A redeploy of a
+deployment that has the endpoint deletes it and its security group, which
+ends its hourly charge. If you connected the application to Bedrock Runtime
+yourself ([Additional providers](#additional-providers)), those calls are cut
+once when the endpoint goes: connections open through it are closed, and a
+name already resolved to the endpoint's addresses fails until the resolver's
+answer expires. After that they go through a NAT gateway, at its rate for each
+GB instead of the endpoint's.
 
 ### 4. Review registration and groups
 
@@ -598,8 +690,11 @@ module automatically covers them.
 - CloudFront's VPC-origin policy is HTTP-only; the ALB listener is HTTP/80 and
   targets the task on HTTP/8080.
 - Fargate, Aurora, and Redis use private-with-egress subnets.
-- NAT gateways and selected VPC endpoints provide egress. AgentCore/Mantle and
-  GHCR interactions are not proven to stay inside the VPC.
+- The tasks reach Amazon S3, Amazon ECR, CloudWatch Logs and Secrets Manager
+  through VPC endpoints and everything else through a NAT gateway
+  ([Network](#network-nat-gateways-and-vpc-endpoints)): the AgentCore gateway,
+  `bedrock-mantle`, Cognito and the image registry are reached over the
+  internet.
 - CloudFront caching is disabled for the application behavior.
 
 If end-to-end TLS or no-internet-egress is a requirement, change and review the
@@ -614,6 +709,12 @@ architecture rather than describing the default as compliant.
   `bedrock-mantle:*` permissions on `*` in this implementation.
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
   permissions and log permissions.
+- The Fargate task execution role reads the secrets the task definition
+  names and the two that earlier task-definition revisions name, writes the
+  container's log stream, and can pull the GuardDuty security agent from
+  Amazon ECR
+  ([Amazon GuardDuty Runtime Monitoring](#amazon-guardduty-runtime-monitoring)).
+  It can pull from no repository of another name.
 - AgentCore Policy and Bedrock Guardrails are not deployed by default.
 - Cognito self-sign-up is off unless the deployment passes `--self-signup`.
 - With metering, the canary app client that the gateway also trusts offers only
@@ -680,6 +781,62 @@ Before any use outside a disposable evaluation environment:
 - establish alerts, runbooks, incident response, and cost ownership.
 
 The sample's alarms and defaults are starting evidence, not certification.
+
+### Amazon GuardDuty Runtime Monitoring
+
+The sample does not turn GuardDuty on and adds no agent. Where the account or
+its organization has Runtime Monitoring on and GuardDuty manages the security
+agent for Fargate (automated agent configuration, or a cluster tagged
+`GuardDutyManaged`:`true`), GuardDuty adds the agent as a sidecar container to
+the tasks of each new service deployment, and the image is pulled with the
+task execution role. The Open WebUI image is not in Amazon ECR, so this pull is the role's
+only Amazon ECR permission:
+
+| Action | Resource | Why |
+|---|---|---|
+| `ecr:GetAuthorizationToken` | `*` | The action takes no resource. |
+| `ecr:BatchCheckLayerAvailability`, `ecr:GetDownloadUrlForLayer`, `ecr:BatchGetImage` | `arn:<partition>:ecr:<region>:*:repository/aws-guardduty-agent-fargate` | See below. |
+
+The agent's repository has this name in every Region and is in an AWS account
+that differs by Region. The account is a wildcard so that a Region AWS adds
+later needs no change here. It also matches a repository of this name in any
+other account, which the role can pull only if that account's repository
+policy allows it and a task definition names the image.
+
+Without the pull the task still runs, but without the agent: the sidecar
+stops with `CannotPullContainerError`, and the cluster's Runtime Monitoring
+coverage reads Unhealthy.
+
+- **No new task is forced.** A deployment that takes this grant as an update
+  keeps its running tasks, which have no agent until they are next replaced.
+  To replace them now:
+
+  ```bash
+  aws ecs update-service --cluster open-webui-cluster \
+    --service "$(aws cloudformation describe-stacks --stack-name OpenWebUI-Compute \
+      --query "Stacks[0].Outputs[?OutputKey=='ServiceName'].OutputValue" --output text \
+      --profile YOUR_PROFILE --region us-east-1)" \
+    --force-new-deployment --profile YOUR_PROFILE --region us-east-1
+  ```
+
+  For a named environment the stack is `OpenWebUI-Dev-Compute` or
+  `OpenWebUI-Prod-Compute` and the cluster is `dev-open-webui-cluster` or
+  `prod-open-webui-cluster`.
+- **Telemetry needs no grant, and must not be denied.** The agent sends what
+  it collects with `guardduty:SendSecurityTelemetry` as the task execution
+  role. No policy of the sample allows or denies that action. A service
+  control policy, or a permissions boundary on the role, that denies it or
+  does not allow it stops the telemetry, and the coverage reads Unhealthy
+  although the agent runs.
+- **Network.** The sample changes nothing for the agent. The tasks reach
+  Amazon ECR through the VPC's two Amazon ECR interface endpoints and the
+  image layers through its Amazon S3 gateway endpoint, and the task security
+  group allows all outbound traffic. GuardDuty sets up the agent's connection
+  for the telemetry itself: a link-local address, or a `guardduty-data` VPC
+  endpoint that it creates.
+
+GuardDuty's requirements are in
+[Prerequisites for AWS Fargate (Amazon ECS only) support](https://docs.aws.amazon.com/guardduty/latest/ug/prereq-runtime-monitoring-ecs-support.html).
 
 ## Operations
 
