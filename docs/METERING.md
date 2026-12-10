@@ -971,9 +971,10 @@ request to the log group `/aws/vendedlogs/apigateway/open-webui-metering-admin`
 (with the environment's name before `open-webui` in a named environment), kept
 30 days: the request's id and time, the stage, the route, the status, the
 address the request came from, the subject of the token, the authorizer's or
-the integration's error, and the answer's size and time. On `$default` the
-address is the caller's; on `api` it is CloudFront's, which the console's
-requests come through. No header, query string or body is written. The
+the integration's error, and the answer's size and time. The address is the
+one API Gateway records as the request's source; on `api`, which the
+console's requests reach through CloudFront, treat it as the browser's all
+the same. No header, query string or body is written. The
 subject and the address are personal data: who may read the group, and
 whether 30 days suits, are yours to decide. What an administrator changed is
 in the audit records, not here.
