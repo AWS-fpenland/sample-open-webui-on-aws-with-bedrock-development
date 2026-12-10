@@ -245,7 +245,7 @@ def test_marketplace_name_with_provider_binds_to_the_control_plane_model():
     mod._fetch_offer = lambda svc: offer if svc == "AmazonBedrockFoundationModels" else empty
     out = mod.handler({}, None)
     assert out["unmatched"] == 0 and out["unclassified"] == 0 and out["rate_conflicts"] == 0
-    assert out["coverage"]["invokable_unpriced"] == 0
+    assert out["coverage"]["invokable_unpriced"] == 0 and out["unpriced"] == []
     row = _published(fake)["openai.gpt-6-astra"]
     assert row["resolved_via"]["S"] == "control-plane-name"
     tiers = row["rates"]["M"]["in_region"]["M"]
@@ -255,8 +255,20 @@ def test_marketplace_name_with_provider_binds_to_the_control_plane_model():
     fake = FakeDdb()
     mod.ddb = fake
     mod._list_cp_models = lambda: [("openai.gpt-6-astra", "GPT-6 Astra", "")]
-    out = mod.handler({}, None)
-    assert out["unmatched"] == 1 and out["coverage"]["invokable_unpriced"] == 1
+    # a model the capability list names and the catalog no longer serves is
+    # not counted, and so not named
+    mod._mantle_catalog = lambda: ["openai.gpt-6-astra", "zai.glm-4.6"]
+    mod._served_caps = lambda: {"chat_completions": ["zai.glm-4.6", "gone.model-1"]}
+    logged, info = [], mod.log.info
+    mod.log.info = lambda msg, *a: logged.append(msg)
+    try:
+        out = mod.handler({}, None)
+    finally:
+        mod.log.info = info
+    assert out["unmatched"] == 1 and out["coverage"]["invokable_unpriced"] == 2
+    # the run's log line names the models the gauge counts, sorted
+    assert out["unpriced"] == ["openai.gpt-6-astra", "zai.glm-4.6"]
+    assert json.loads(logged[-1])["unpriced"] == out["unpriced"]
     assert "openai.gpt-6-astra" not in _published(fake)
 
 

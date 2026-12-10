@@ -829,6 +829,11 @@ def handler(event, context):
             "coverage": coverage["counts"], "coverage_error": catalog_error,
             "excluded": len(acc.excluded), "unclassified": len(acc.unclassified),
             "rate_conflicts": len(acc.rate_conflicts),
+            # the ids behind UnpricedGatewayModels: the coverage row holds them
+            # too, but a role with no read of the table's data has only this
+            # line to tell which models the count is
+            "unpriced": sorted(m["id"] for m in coverage["models"]
+                               if m["catalog_available"] and not m["priced"]),
         }
         log.info(json.dumps(summary))
         return summary
