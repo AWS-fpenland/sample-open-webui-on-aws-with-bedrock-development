@@ -546,7 +546,10 @@ a legitimately empty regional Claude catalog is not necessarily a pipe defect.
 If enabled, follow [`METERING.md#enable-and-validate`](METERING.md#enable-and-validate).
 In particular, run the first pricing refresh before relying on USD limits and
 understand that the capture canary begins at EventBridge rather than at the Open
-WebUI filter.
+WebUI filter. The served canary sends one small request an hour to a model on
+each of its lanes (`servedCanaryLanes`; two open-weight models by default) and
+reports Failure for a lane whose model the account cannot call:
+[`METERING.md#the-served-canary`](METERING.md#the-served-canary).
 
 ## Post-deployment configuration
 

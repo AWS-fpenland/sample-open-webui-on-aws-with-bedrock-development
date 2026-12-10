@@ -13,6 +13,7 @@ import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
 import { absent, checkedDataSettings } from '../lib/data-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
+import { checkedServedCanaryLanes } from '../lib/served-canary-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
@@ -230,6 +231,9 @@ if (!effectiveAppUrl) {
 // metering bus/table.
 let meteringStack: MeteringStack | undefined;
 if (meteringEnabled) {
+  // The served canary's lanes and models (lib/served-canary-settings.ts):
+  // this deployment's own, read like the data layer's settings.
+  const servedCanaryLanes = checkedServedCanaryLanes(getDataSetting('servedCanaryLanes'));
   meteringStack = new MeteringStack(app, `${prefix}Metering`, {
     env,
     userPool: authStack.userPool,
@@ -239,6 +243,7 @@ if (meteringEnabled) {
     gatewayInferenceUrl: gatewayStack.gatewayInferenceUrl,
     userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
     environmentPrefix: envConfig?.environment,
+    servedCanaryLanes,
   });
   meteringStack.addDependency(gatewayStack);
 }

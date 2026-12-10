@@ -23,6 +23,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { MeteringConsole } from './metering-console';
+import { ServedCanaryLanes } from './served-canary-settings';
 
 /**
  * The `Reason` values with which the interceptor, in ENFORCE, answers 503 or
@@ -51,7 +52,11 @@ export interface MeteringStackProps extends cdk.StackProps {
   userPoolDomainName: string;
   /** Resource-name prefix (e.g. "dev", "prod"). Empty for the default single-env deploy. */
   environmentPrefix?: string;
+  /** The served canary's lanes, each with the model it asks (lib/served-canary-settings.ts). */
+  servedCanaryLanes: ServedCanaryLanes;
 }
+
+type CanaryMode = 'block' | 'capture' | 'served';
 
 /**
  * Opt-in metering / consumption-tracking / quota-enforcement module.
@@ -355,8 +360,10 @@ export class MeteringStack extends cdk.Stack {
 
     // ── Canaries: prove BOTH failure directions hourly (design §4.2/§4.8) ──
     // Block canary: over-quota synthetic user must get 429. Capture canary:
-    // a usage event must settle. They authenticate as real Cognito users so
-    // the whole JWT→interceptor→DDB path is exercised.
+    // a usage event must settle. Served canary: a request the gateway admits
+    // must be answered by a model, on each lane it is given. They
+    // authenticate as real Cognito users so the whole JWT→interceptor→DDB
+    // path is exercised; only the served canary's request goes on to Bedrock.
     const canaryPassword = new secretsmanager.Secret(this, 'CanaryPassword', {
       secretName: `open-webui/${envPrefix}metering-canary-password`,
       generateSecretString: { excludePunctuation: false, passwordLength: 24 },
@@ -373,7 +380,9 @@ export class MeteringStack extends cdk.Stack {
       PASSWORD_SECRET_ARN: canaryPassword.secretArn,
       GATEWAY_URL_PARAM: gatewayUrlParam.parameterName,
     };
-    const mkCanary = (mode: 'block' | 'capture') => {
+    const canaryMetric = (mode: CanaryMode, verdict: 'OK' | 'Failure') =>
+      `${mode[0].toUpperCase()}${mode.slice(1)}Canary${verdict}`;
+    const mkCanary = (mode: CanaryMode, environment: Record<string, string> = {}) => {
       const fn = new lambda.Function(this, `${mode}Canary`, {
         functionName: `${envPrefix}open-webui-metering-${mode}-canary`,
         runtime: lambda.Runtime.PYTHON_3_12,
@@ -381,7 +390,9 @@ export class MeteringStack extends cdk.Stack {
         code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'metering', 'canary')),
         timeout: cdk.Duration.minutes(2),
         memorySize: 256,
-        environment: { ...canaryEnvCommon, MODE: mode, USERNAME: `metering-${mode}-canary@example.invalid` },
+        environment: {
+          ...canaryEnvCommon, ...environment, MODE: mode, USERNAME: `metering-${mode}-canary@example.invalid`,
+        },
         logRetention: logs.RetentionDays.ONE_MONTH,
       });
       this.table.grantReadWriteData(fn);
@@ -394,6 +405,11 @@ export class MeteringStack extends cdk.Stack {
         resources: [props.userPool.userPoolArn],
       }));
       fn.addToRolePolicy(metricsPolicy);
+      if (mode === 'served') {
+        // A run that fails is not tried again: each try is a model call on
+        // every lane, and the next hour's run is the next reading.
+        fn.configureAsyncInvoke({ retryAttempts: 0 });
+      }
       new events.Rule(this, `${mode}CanarySchedule`, {
         schedule: events.Schedule.rate(cdk.Duration.hours(1)),
         targets: [new targets.LambdaFunction(fn)],
@@ -402,7 +418,7 @@ export class MeteringStack extends cdk.Stack {
         alarmName: `${envPrefix}open-webui-metering-${mode}-canary`,
         metric: new cloudwatch.Metric({
           namespace: 'Metering',
-          metricName: mode === 'block' ? 'BlockCanaryFailure' : 'CaptureCanaryFailure',
+          metricName: canaryMetric(mode, 'Failure'),
           statistic: 'Sum',
           period: cdk.Duration.hours(1),
         }),
@@ -433,8 +449,8 @@ export class MeteringStack extends cdk.Stack {
           label: `${mode} canary reports`,
           period: cdk.Duration.hours(1),
           usingMetrics: {
-            ok: reportCount(mode === 'block' ? 'BlockCanaryOK' : 'CaptureCanaryOK'),
-            failure: reportCount(mode === 'block' ? 'BlockCanaryFailure' : 'CaptureCanaryFailure'),
+            ok: reportCount(canaryMetric(mode, 'OK')),
+            failure: reportCount(canaryMetric(mode, 'Failure')),
           },
         }),
         comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
@@ -448,6 +464,10 @@ export class MeteringStack extends cdk.Stack {
     };
     mkCanary('block');
     mkCanary('capture');
+    // The served canary is the same function with a third mode, its own
+    // user, role, schedule and pair of alarms. Its lanes are a setting: a
+    // lane whose model the account cannot call reports Failure every hour.
+    mkCanary('served', { SERVED_LANES: JSON.stringify(props.servedCanaryLanes) });
 
     // ── Reconciler: nightly ledger-vs-invoice drift (design M3) ────────────
     const reconcilerFn = new lambda.Function(this, 'ReconcilerFn', {
@@ -790,7 +810,7 @@ export class MeteringStack extends cdk.Stack {
           width: 8,
         }),
         new cloudwatch.GraphWidget({ title: 'Sweeper (orphaned estimates)', left: [m('SweptEstimates'), m('SweptEstimateUSD')], width: 8 }),
-        new cloudwatch.GraphWidget({ title: 'Canaries (failures)', left: [m('BlockCanaryFailure'), m('CaptureCanaryFailure')], width: 8 }),
+        new cloudwatch.GraphWidget({ title: 'Canaries (failures)', left: [m('BlockCanaryFailure'), m('CaptureCanaryFailure'), m('ServedCanaryFailure')], width: 8 }),
       ], [
         new cloudwatch.GraphWidget({ title: 'Reconciliation drift % (ALL)', left: [m('ReconciliationDriftPct', 'Maximum', { Model: 'ALL' })], width: 8 }),
       ]],
