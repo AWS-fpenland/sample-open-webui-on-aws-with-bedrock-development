@@ -274,18 +274,22 @@ this was measured (one Claude model, December 2026); the rewrite there means
 such a request is answered at standard instead of refused.
 
 The rewrite is made as soon as the lane is known, before the token is read,
-so it holds for every way a request on a lane is forwarded: admitted, forwarded
-by OBSERVE where ENFORCE would refuse, and forwarded within the
-store-degradation grace. Each request that asked for another tier is:
+on a body the interceptor can read as a JSON object. It therefore holds on
+each way such a request is forwarded: admitted, forwarded by OBSERVE where
+ENFORCE would refuse, and forwarded within the store-degradation grace. A
+body that carries `service_tier` goes on serialized again from what the
+interceptor read (the same JSON values; spacing and escapes can differ), with
+the field once at most. Each request that asked for another tier is:
 
 - logged by the interceptor as `{"decision": "tier_rewrite", "mode", "lane",
-  "asked", "forwarded": "standard", "path"}` (`asked` is the value's first 40
-  characters, or the type of a value that is not text), and the request's
-  allow or deny line, which has the subject, carries `tier_asked`;
+  "asked", "path"}` (`asked` is the value's first 40 characters, or the type
+  of a value that is not text). The line has no subject, since it is written
+  before the token is read; the `allow` line of an admitted request and the
+  `quota` or `rate` line, which have the subject, carry `tier_asked`;
 - counted on `Metering/TierRewrites` with the dimensions `Mode` and `Lane`,
-  once per request that asked, whether or not it is then admitted (twice for
-  a request OBSERVE forwards after an error it did not expect). The metric is
-  published only with its dimensions; it has no alarm and no dashboard line.
+  once per request that asked, whether it is then forwarded or refused. The
+  metric is published only with its dimensions; it has no alarm and no
+  dashboard line.
 
 The reply names the tier it was served at (`service_tier`; on the Messages
 lane `usage.service_tier`), so a client that asked for another tier reads
@@ -295,13 +299,20 @@ lane `usage.service_tier`), so a client that asked for another tier reads
 gateway calls the model endpoint with carries a deny
 (`StandardServiceTierOnly`) of `bedrock-mantle:CreateInference` where the
 condition key `bedrock-mantle:ServiceTier` is present and is not `default`. A
-request that names no tier, or `default`, is not matched. One that reached the
-model endpoint still asking for `priority` or `flex` would be answered 403
-`access_denied` there; the interceptor's rewrite comes first, so a client sees
-that only for a request the interceptor could not rewrite (in OBSERVE, an
-error in the rewrite itself). The deny names "not `default`" and no list of
-tiers, so a tier added later is covered. With the module off the role has no
-such statement.
+request that names no tier, or `default`, was not matched when this was
+measured, and neither was `auto` or the Messages lane's `standard_only`. One
+that reached the model endpoint still asking for `priority` or `flex` is
+answered 403 `access_denied` there; the interceptor's rewrite comes first, so
+a client sees that only where OBSERVE forwards a request without the rewrite
+(a body the interceptor cannot read as a JSON object, a path that names no
+lane, or an error in the rewrite itself). The deny names "not `default`" and
+no list of tiers, so a tier added later is covered. With the module off the
+role has no such statement.
+
+Not measured: an account that has bought reserved capacity. Where the
+condition key holds `reserved` for a request that names no tier, the deny
+matches every request. Before turning the module on in such an account, send
+one request through the gateway and read the answer.
 
 Headers and other fields: a tier or a latency setting sent as a header
 (`X-Amzn-Bedrock-Service-Tier`, `X-Amzn-Bedrock-PerformanceConfig-Latency`)
@@ -336,7 +347,8 @@ rate. Every decision ENFORCE would refuse on (each
 `Reason` above) is logged, counted on `DenyDecisions` with `Mode=OBSERVE`, and
 the request is forwarded; a request that could not be metered is forwarded
 as it arrived, but for a
-[service tier it asked for](#the-service-tier-a-request-is-forwarded-at). The accepted values are `enforce` and `observe`.
+[service tier it asked for](#the-service-tier-a-request-is-forwarded-at) in a
+body the interceptor can read. The accepted values are `enforce` and `observe`.
 
 `deploy.sh` and the Gateway stack always set the function's `ENFORCE_MODE`.
 The function refuses only when that variable is exactly `ENFORCE`; unset or
@@ -712,7 +724,7 @@ Settlement reads the tier from the usage event and takes `standard` when the
 event names none, and no emitter (the pipe, the filter, the gateway
 interceptor, the sweeper) sets one; admission asks for `standard`. Every call
 is therefore metered at the model's standard rate, and the gateway sends each
-one asking for the standard tier
+request on the three lanes asking for the standard tier
 ([the service tier a request is forwarded at](#the-service-tier-a-request-is-forwarded-at)).
 The other leaves are in the grid for the console and the export; no call
 through the gateway is priced from them.
@@ -1058,7 +1070,7 @@ until its manifest is cleaned up.
 | Body absent or not a JSON object, or the lane's output-token field not a positive integer | ENFORCE refuses with 400; OBSERVE forwards and logs the decision | Validation of the other fields inside a JSON object |
 | DynamoDB failure on the admission path (the read, or the write for a cause that is not one of its own conditions or a conflict with another write) | Requests pass within the grace budget (per user and per container) without an estimate: as they came after a failed read, as an admitted request is forwarded after a failed write; ENFORCE returns 503 after that container's budget is exhausted; OBSERVE keeps forwarding | Permanent fail-open or one account-wide grace count |
 | A path that is none of the three inference paths and is not the model list | ENFORCE refuses with 404 and forwards nothing; OBSERVE forwards the request as it came and logs the decision; both emit `DenyDecisions` with `Reason` = `path` | That OBSERVE refuses anything |
-| A request that asks for a service tier other than standard (`service_tier`) | Forwarded asking for standard in both modes, logged and counted on `TierRewrites`; with the module on the gateway's role also denies inference that names another tier | That a call is priced at another tier's rate, or that an alarm watches the count |
+| A request that asks for a service tier other than standard (`service_tier`) | A body the interceptor can read is forwarded asking for standard in both modes, logged and counted on `TierRewrites`; with the module on the gateway's role also denies inference that names another tier | That a call is priced at another tier's rate, or that an alarm watches the count |
 | Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text; OBSERVE forwards and logs the decision. An error while making the model list is answered 500 in both modes and never forwarded | That the cause is visible to the caller; it is in the function's log |
 | Pricing read, metric, or filter failure | Logs/signals and preserves chat, in both modes: a failed price read estimates the request at $0 | Complete accounting for the affected request |
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |
@@ -1487,8 +1499,9 @@ stack does not delete the metering table (above).
   oldest open estimate. Usage that finds no estimate is charged all the same,
   and in `settle` mode the sweeper does not debit an estimate closed this way.
 - Missing rates settle at $0 and do not block.
-- Every call is asked for, and priced, at the standard service tier; the
-  module does not price a call at another tier. The values of `service_tier`
+- Requests on the three lanes are asked for, and every call is priced, at
+  the standard service tier; the module does not price a call at another
+  tier. The values of `service_tier`
   and the role's condition key were measured on two models (one per dialect),
   not on a model that takes `ultrafast` or on reserved capacity.
 - Group rollup can double-add when a counter write is applied but answered

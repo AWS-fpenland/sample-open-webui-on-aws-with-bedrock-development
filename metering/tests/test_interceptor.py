@@ -1702,9 +1702,9 @@ def test_a_request_for_another_tier_is_forwarded_asking_for_standard(lane, tier,
     asked = tier if isinstance(tier, str) else type(tier).__name__
     rewrite, decision = _decisions(info)
     assert rewrite == {"decision": "tier_rewrite", "mode": mode, "lane": lane, "asked": asked,
-                       "forwarded": "standard", "path": LANE_PATHS[lane]}
+                       "path": LANE_PATHS[lane]}
     assert (decision["decision"], decision["sub"], decision["tier_asked"]) == ("allow", "user-1", asked)
-    # metered as any other request: one estimate, at the standard rate
+    # metered as any other request: one estimate
     assert len(_rows(ddb, "EST#")) == 1
 
 
@@ -1772,6 +1772,37 @@ def test_observe_forwards_on_an_unhandled_error_asking_for_standard(fail, lane):
         r = mod.lambda_handler(gw_event(LANE_PATHS[lane], _tier_body("priority"), mint_jwt()), None)
     assert "service_tier" not in _req_body(r)
     assert _deny_reasons(mod) == [("OBSERVE", "internal")]
+    assert _tier_rewrites(mod) == [("OBSERVE", lane)]  # once, though the tier was taken out twice
+
+
+def test_each_request_is_counted_once_in_a_warm_container():
+    mod = load_interceptor(FakeDdb())
+    for _ in range(2):
+        mod.lambda_handler(gw_event("/v1/messages", _tier_body("priority"), mint_jwt()), None)
+    assert _tier_rewrites(mod) == [("ENFORCE", "messages")] * 2
+
+
+def test_the_logged_tier_is_cut_at_forty_characters():
+    mod = load_interceptor(FakeDdb())
+    with mock.patch.object(mod.log, "info") as info:
+        mod.lambda_handler(gw_event("/v1/responses", _tier_body("p" * 500), mint_jwt()), None)
+    assert _decisions(info)[0]["asked"] == "p" * 40
+
+
+def test_a_refused_request_that_asked_for_another_tier_is_counted_and_not_forwarded():
+    mod = load_interceptor(FakeDdb())
+    r = mod.lambda_handler(gw_event("/v1/chat/completions", _tier_body("priority"), None), None)
+    assert r["http"]["transformedGatewayResponse"]["statusCode"] == 401
+    assert "transformedGatewayRequest" not in r["http"]
+    assert _tier_rewrites(mod) == [("ENFORCE", "chat/completions")]
+
+
+def test_observe_forwards_a_body_it_cannot_read_as_it_came():
+    """Not a JSON object here: nothing to judge, so nothing rewritten or counted."""
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = _raw_event(_b64('{"service_tier": "priority", not json'), mint_jwt())
+    assert _forwarded_untouched(mod.lambda_handler(ev, None), ev)
+    assert _tier_rewrites(mod) == []
 
 
 def test_observe_still_forwards_when_the_tier_cannot_be_taken_out():
@@ -1801,16 +1832,21 @@ def test_grace_forwards_asking_for_standard_in_enforce():
 
 
 @pytest.mark.parametrize("as_b64", [True, False], ids=["base64 body", "plain body"])
-def test_the_forwarded_tier_is_the_one_that_was_read(as_b64):
-    """A body that names the field twice goes on with it once: the value judged."""
-    raw = ('{"model": "bedrock/qwen.qwen3-32b", "service_tier": "priority", '
-           '"messages": [{"role": "user", "content": "hi"}], "service_tier": "default"}')
+@pytest.mark.parametrize("first,last", [("priority", "default"), ("default", "priority")])
+def test_the_forwarded_tier_is_the_one_that_was_read(first, last, as_b64):
+    """A body that names the field twice goes on with it once at most: the value judged."""
+    raw = ('{"model": "bedrock/qwen.qwen3-32b", "service_tier": "%s", '
+           '"messages": [{"role": "user", "content": "hi"}], "service_tier": "%s"}' % (first, last))
     mod = load_interceptor(FakeDdb(), enforce="OBSERVE", TABLE="")
     r = mod.lambda_handler(_raw_event(_b64(raw) if as_b64 else raw, mint_jwt()), None)
     out = r["http"]["transformedGatewayRequest"]["body"]
     out = base64.b64decode(out).decode() if as_b64 else out
-    assert out.count("service_tier") == 1 and json.loads(out)["service_tier"] == "default"
-    assert _tier_rewrites(mod) == []
+    if last == "default":
+        assert out.count("service_tier") == 1 and json.loads(out)["service_tier"] == "default"
+        assert _tier_rewrites(mod) == []
+    else:
+        assert "service_tier" not in out and "priority" not in out
+        assert _tier_rewrites(mod) == [("OBSERVE", "chat/completions")]
 
 
 def test_a_path_in_no_lane_is_not_read_for_a_tier():
