@@ -204,7 +204,7 @@ field of the interceptor's decision log line.
 | `key_fetch` | The signing keys were needed and could not be read from `JWKS_URL` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `no_table` | The interceptor has no `TABLE` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `store` | The read of the quota state, or the admission write, fails for a cause that is not one of its own conditions or a conflict with another write, and the container's grace for that user is spent | 503 `metering_unavailable`, `Retry-After: 60` |
-| `path` | The path names none of the three inference paths and is not the model list. Decided before the token, the body or the table is read | 404 `unsupported_path` |
+| `path` | The path names none of the three inference paths and is not the model list. Decided before the token, the body or the table is read | 404 `unsupported_path` (an MCP request: a JSON-RPC error, see below) |
 | `body` | The body is absent or is not a JSON object | 400 `invalid_request_body` |
 | `output_tokens` | The lane's output-token field is present and is not a positive integer (negative, zero, a fraction, text, a boolean, a list) | 400 `invalid_output_tokens` |
 | `internal` | Any other error in the interceptor (a stored policy value or a request field it cannot use, for example), or an event it cannot read | 500 `internal_error`, one fixed body with no error text |
@@ -221,11 +221,31 @@ A path is read the same way for all of this: without its query string and
 fragment, without trailing slashes, in any letter case, by how it ends. What
 ends in `/chat/completions`, `/responses` or `/messages` is metered; what ends
 in `/models` is the model list; everything else is `path`, an event that
-carries no path included. The interceptor is the gateway's one request
-interceptor, and the sample adds no MCP target to the gateway: if you add one,
-run OBSERVE first and read the `path` count, as below, before ENFORCE. The rule is written
+carries no path included. The rule is written
 from what the module meters, not from a list of other paths: a request it has
 no estimate, counter or price for is not sent to a model under ENFORCE.
+
+**An MCP request.** The interceptor is the gateway's one request interceptor,
+and the sample adds no MCP target to the gateway. If you add one, the gateway
+hands each MCP request (`POST /mcp`) to the interceptor too. It is on no
+metered lane, so it is decided as `path` and counted like any other, with
+`/mcp` as the path of its decision line; the answer is in the form the gateway
+takes for an MCP request:
+
+| Mode | What an MCP request gets |
+|---|---|
+| OBSERVE | Passed on to the gateway's MCP targets unchanged. |
+| ENFORCE | Not passed on. The caller gets a JSON-RPC error response with the request's `id` (HTTP status 200, error code `-32600`, the `unsupported_path` message, and under `error.data` the `type` `invalid_request_error` and the `code` `unsupported_path`). The `id` is `null` for a request that carries none: a notification, or a batch, which gets one error. |
+| Module off (the default) | Passed on unchanged by the base interceptor. |
+
+An interceptor error on an MCP request is answered in the same form: `path`
+as above, or, if that cannot be made either, a JSON-RPC error with code
+`-32603` and the fixed `internal_error` text in ENFORCE, and the request
+passed on in OBSERVE. If the gateway also calls the interceptor for the
+response, the response is passed on unchanged in both modes.
+
+The module does not meter tool calls. A deployment that wants MCP tools while
+ENFORCE is on puts them on a gateway of their own, without this interceptor.
 
 What the sample itself sends is inside that: Open WebUI's two connections
 (`/v1/models`, `/v1/chat/completions`, `/v1/responses`), the Anthropic pipe
@@ -909,7 +929,12 @@ did not apply on every run, so a hold is not forgotten.
 ## Team attribution
 
 [`config/metering-groups.json`](../config/metering-groups.json) defines ordered
-Cognito groups. The Gateway stack provisions a Mantle Project per configured
+Cognito groups: `admin`, `power-users` and `basic-users`, three of the groups
+the Auth stack creates. A name in the file that is not a group of the pool
+attributes nobody's requests. If you made a group of your own in the pool,
+add its name to the file, in the place its precedence has.
+
+The Gateway stack provisions a Mantle Project per configured
 group plus a catch-all and freezes the group→project map into the live
 interceptor version. The interceptor chooses the first configured group and
 adds:
@@ -926,6 +951,17 @@ whatever its name starts with. One it could not list or archive is named in the
 provisioner's log and stays active. Removing a group from the configuration, or
 changing the Mantle Region, leaves the projects that are no longer mapped active
 and names them in the log; archive them yourself once nothing sends their ids.
+
+A deployment made while the file had `admins` in the place of `admin` changes
+at its next deploy with metering on: a project for `admin` is made; requests
+of the members of `admin` are attributed to it from then on (before, to the
+next of their groups in the file, or to the catch-all); the interceptor gets
+the new map as a new version, through its staged deployment; and the `admins`
+project stays active with nothing mapped to it, named in the provisioner's
+log. Spend already attributed does not move. Admission is not touched: it is
+by person and by default, not by these groups; the ledger rows and the
+advisory group counters of those members carry `admin` from then on. If your
+pool has a group `admins` of your own, put that name back in the file.
 
 This creates an attribution path, not an automatic finance guarantee. Activate
 the project cost-allocation tags in Billing, account for propagation delay and
@@ -946,6 +982,24 @@ routes.
 - **Members of `admin`, `admins`, or `webui-admins`:** users/groups, policies,
   audit, estimates, metrics, alarms, subscriptions, pricing/coverage, counter
   resets, and pricing refresh.
+
+The API takes 50 requests a second and a burst of 100, set as the default of
+the routes of the `$default` stage (scripts) and of the console's `api` stage
+alike; above that the API answers 429. The console asks for a handful of
+things when a page opens and one for each action, so a person does not reach
+the limit. The settings `adminApiRateLimit` and `adminApiBurstLimit` change it
+([`infra/README.md`](../infra/README.md)). Both stages write one line for each
+request to the log group `/aws/vendedlogs/apigateway/open-webui-metering-admin`
+(with the environment's name before `open-webui` in a named environment), kept
+30 days: the request's id and time, the stage, the route, the status, the
+address the request came from, the subject of the token, the authorizer's or
+the integration's error, and the answer's size and time. The address is the
+one API Gateway records as the request's source; on `api`, which the
+console's requests reach through CloudFront, treat it as the browser's all
+the same. No header, query string or body is written. The
+subject and the address are personal data: who may read the group, and
+whether 30 days suits, are yours to decide. What an administrator changed is
+in the audit records, not here.
 
 Client-side navigation mirrors these roles, but the API is the authorization
 boundary. Admin mutations are audited. Self-targeted user policy changes,
@@ -1071,9 +1125,9 @@ until its manifest is cleaned up.
 | No metering table configured | ENFORCE refuses with 503; OBSERVE forwards and logs the decision | Availability of chat in ENFORCE without the table |
 | Body absent or not a JSON object, or the lane's output-token field not a positive integer | ENFORCE refuses with 400; OBSERVE forwards and logs the decision | Validation of the other fields inside a JSON object |
 | DynamoDB failure on the admission path (the read, or the write for a cause that is not one of its own conditions or a conflict with another write) | Requests pass within the grace budget (per user and per container) without an estimate: as they came after a failed read, as an admitted request is forwarded after a failed write; ENFORCE returns 503 after that container's budget is exhausted; OBSERVE keeps forwarding | Permanent fail-open or one account-wide grace count |
-| A path that is none of the three inference paths and is not the model list | ENFORCE refuses with 404 and forwards nothing; OBSERVE forwards the request as it came and logs the decision; both emit `DenyDecisions` with `Reason` = `path` | That OBSERVE refuses anything |
+| A path that is none of the three inference paths and is not the model list, an MCP request included | ENFORCE refuses with 404 (an MCP request: with a JSON-RPC error, [above](#a-path-outside-the-metered-lanes)) and forwards nothing; OBSERVE forwards the request as it came and logs the decision; both emit `DenyDecisions` with `Reason` = `path` | That OBSERVE refuses anything |
 | A request that asks for a service tier other than standard (`service_tier`) | A body the interceptor can read is forwarded asking for standard in both modes, logged and counted on `TierRewrites`; with the module on the gateway's role also denies inference that names another tier | That a call is priced at another tier's rate, or that an alarm watches the count |
-| Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text; OBSERVE forwards and logs the decision. An error while making the model list is answered 500 in both modes and never forwarded | That the cause is visible to the caller; it is in the function's log |
+| Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text (an MCP request: decided as `path`, [above](#a-path-outside-the-metered-lanes)); OBSERVE forwards and logs the decision. An error while making the model list is answered 500 in both modes and never forwarded | That the cause is visible to the caller; it is in the function's log |
 | Pricing read, metric, or filter failure | Logs/signals and preserves chat, in both modes: a failed price read estimates the request at $0 | Complete accounting for the affected request |
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |
 | Block canary | Real Cognito auth (the canary client's `ADMIN_USER_PASSWORD_AUTH`, signed with the function's role) + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |
@@ -1093,7 +1147,7 @@ one stray answer does not notify, and a missing setting or signing keys out of
 reach refuse every request, so a single person using chat reaches it. What it
 does not see: a store failure while each user stays within the grace budget
 (those requests are forwarded unmetered and counted on `DegradedChecks` with
-`Reason` = `store`, and are refused only past the budget), and the 500 of the
+`Reason` = `store`, and are refused only past the budget), and the answer of the
 last resort, when the interceptor's own error handling fails (counted on
 `DegradedChecks` with `Reason` = `outer`). A store failure within the grace
 budget is not silent when it lasts: the block canary fails within the hour,
@@ -1217,7 +1271,12 @@ cannot call, or that the Region does not serve on that lane, is answered 403
 or 404, and the canary reports Failure every hour, naming the lane, until the
 lane is given another model or left out. Each such call was admitted before
 it was refused, so it also leaves an estimate that the sweeper refunds: one
-more on `SweptEstimates` an hour for each such lane.
+more on `SweptEstimates` an hour for each such lane. Before naming a lane's
+model, read `aws bedrock get-foundation-model-availability --model-id ID`: an
+`agreementAvailability.status` of `NOT_AVAILABLE` says the model's agreement
+is not accepted in the account, and a call may then be answered 403 with a
+message that names `aws-marketplace` although the model is listed and
+authorized. Accepting the agreement is the account owner's step.
 
 **What a Failure means.** At least one lane did not serve an admitted request
 in that run; people's requests on that lane probably fail the same way. The

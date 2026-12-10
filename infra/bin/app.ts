@@ -15,6 +15,8 @@ import { absent, checkedDataSettings } from '../lib/data-settings';
 import { checkedNetworkSettings } from '../lib/network-settings';
 import { checkDefaultUserRole, checkedGatewaySettings, permittedGroups } from '../lib/gateway-settings';
 import { checkedTerminationProtection, protectStacks } from '../lib/stack-settings';
+import { checkedAuthSettings } from '../lib/auth-settings';
+import { checkedAdminApiSettings } from '../lib/admin-api-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
 import { checkedServedCanaryLanes } from '../lib/served-canary-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
@@ -204,7 +206,13 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
 });
 dataStack.addDependency(networkStack);
 
-// Auth Stack
+// Auth Stack. `passwordMinLength` and `mfa` (lib/auth-settings.ts) are this
+// deployment's own, read like the data layer's settings; neither given, the
+// pool is what it was.
+const authSettings = checkedAuthSettings(
+  { passwordMinLength: getDataSetting('passwordMinLength'), mfa: getDataSetting('mfa') },
+  { metering: meteringEnabled },
+);
 const authStack = new AuthStack(app, `${prefix}Auth`, {
   env,
   callbackUrls: effectiveAppUrl
@@ -216,6 +224,8 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
   cognitoDomainPrefix,
   selfSignUp,
   appClientIdentityProviders,
+  passwordMinLength: authSettings.passwordMinLength,
+  mfa: authSettings.mfa,
   environmentPrefix: envConfig?.environment,
 });
 
@@ -253,6 +263,12 @@ if (meteringEnabled) {
   // The served canary's lanes and models (lib/served-canary-settings.ts):
   // this deployment's own, read like the data layer's settings.
   const servedCanaryLanes = checkedServedCanaryLanes(getDataSetting('servedCanaryLanes'));
+  // The admin API's request limits (lib/admin-api-settings.ts), this
+  // deployment's own like the settings above.
+  const adminApiSettings = checkedAdminApiSettings({
+    adminApiRateLimit: getDataSetting('adminApiRateLimit'),
+    adminApiBurstLimit: getDataSetting('adminApiBurstLimit'),
+  });
   meteringStack = new MeteringStack(app, `${prefix}Metering`, {
     env,
     userPool: authStack.userPool,
@@ -263,6 +279,8 @@ if (meteringEnabled) {
     userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
     environmentPrefix: envConfig?.environment,
     servedCanaryLanes,
+    adminApiRateLimit: adminApiSettings.adminApiRateLimit,
+    adminApiBurstLimit: adminApiSettings.adminApiBurstLimit,
   });
   meteringStack.addDependency(gatewayStack);
 }
