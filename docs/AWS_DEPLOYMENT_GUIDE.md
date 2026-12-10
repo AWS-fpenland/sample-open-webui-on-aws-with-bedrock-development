@@ -318,10 +318,12 @@ Know these before you change them:
   these settings existed: Aurora moves from 1 day to 7, and Redis keeps no
   snapshot (the update still reaches the group, which is `modifying` for
   about three minutes: see "In place"). One made while `redisSnapshotRetentionDays`
-  defaulted to `1` (this sample between 2026-12-04 and 2026-12-10) and not
-  set since: the update turns the daily Redis snapshot off. Set
-  `redisSnapshotRetentionDays` to `1` to keep it; that deployment needs no
-  `redisSnapshotNode`, its group has named its node since it was made.
+  defaulted to `1`, and not set since, takes a daily Redis snapshot now, and
+  the update turns it off. Check for yourself: if the
+  `describe-replication-groups` command above prints a limit of `1` or more
+  and a node, set `redisSnapshotRetentionDays` to that number of days to keep
+  the snapshot. That deployment needs no `redisSnapshotNode`: its group has
+  named its node since it was made.
 
 ### 4. Review registration and groups
 
