@@ -156,7 +156,9 @@ def _mp_offer(rows):
 def test_ultrafast_rates_grid_apart_from_standard_and_leave_it_unchanged():
     from pricing.resolver import UNIT_PER_1M, resolve_rate
 
-    rows = [(ut, "10") for ut, *_ in _ULTRAFAST_SHAPES]
+    # one price per shape, so a rate on the wrong leaf is a wrong number
+    price = {ut: 100.0 + i for i, (ut, *_) in enumerate(_ULTRAFAST_SHAPES)}
+    rows = [(ut, str(usd)) for ut, usd in price.items()]
     rows += [("USE1-MP:USE1_input_tokens_standard-Units", "2"),
              ("USE1-MP:USE1_output_tokens_standard-Units", "8")]
     acc = ParseAccounting()
@@ -174,6 +176,8 @@ def test_ultrafast_rates_grid_apart_from_standard_and_leave_it_unchanged():
     assert grid["in_region"]["standard"]["default"] == {"input": 2.0, "output": 8.0}
     assert set(grid["in_region"]["ultrafast"]) == {"default", "long"}
     assert set(grid["global"]) == {"ultrafast"}
+    for ut, direction, routing, context in _ULTRAFAST_SHAPES:
+        assert grid[routing]["ultrafast"][context][direction] == price[ut], ut
 
     entry = {"published": {"rates": grid, "_UNIT": UNIT_PER_1M, "offer_version": "TEST"}}
     # a settle that names no tier is priced at standard, as before
@@ -182,7 +186,7 @@ def test_ultrafast_rates_grid_apart_from_standard_and_leave_it_unchanged():
     # one that names the tier reads its own leaf, with no substitution
     fast = resolve_rate(entry, "input", tier="ultrafast", context="long")
     assert (fast.usd_per_1m, fast.matched_tier, fast.matched_context, fast.fallback) == (
-        10.0, "ultrafast", "long", False)
+        price["USE1-MP:USE1_input_tokens_long_ctx_ultrafast-Units"], "ultrafast", "long", False)
 
 
 # ── `cached_input_tokens`: the cache-read rate, not a second input rate ─────
@@ -197,6 +201,13 @@ def test_cached_input_tokens_is_cache_read():
     # a model name that ends in "cached" is still only a name before `output`
     v = classify_usagetype("USE1-cached-output-tokens", "AmazonBedrock")
     assert v.classified.direction == "output"
+    # only the token directly before `input` counts
+    v = classify_usagetype("USE1-cached-foo-input-tokens", "AmazonBedrock")
+    assert v.classified.direction == "input"
+    # the qualifiers after it are read as on any other direction
+    v = classify_usagetype("USE1-MP:USE1_cached_input_tokens_long_ctx_global_priority-Units",
+                           "AmazonBedrockFoundationModels")
+    assert v.classified == offers.Classified("cache_read", "priority", "global", "long")
 
 
 def test_cached_input_rate_does_not_conflict_with_the_input_rate():

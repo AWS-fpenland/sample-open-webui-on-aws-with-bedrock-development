@@ -10,8 +10,9 @@ current AWS Bedrock offer files, and prints, per model:
   * SKUs (token price dimensions) found per service code,
   * each dimension's classification (direction/tier/routing/context) or the
     named reason it was excluded / left unclassified,
-  * the identity join outcome (direct id, control-plane name, operator alias,
-    or unmatched — and why),
+  * the identity join outcome (direct id, control-plane name — the model's
+    name, or its provider and name together — operator alias, or unmatched —
+    and why),
   * the final effective standard in-region grid the resolver returns, and
   * if unpriced, the named reason (no-pricing-row / null-rates).
 

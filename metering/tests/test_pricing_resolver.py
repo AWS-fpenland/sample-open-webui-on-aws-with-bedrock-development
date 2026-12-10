@@ -195,6 +195,37 @@ def test_provider_qualified_name_never_replaces_the_plain_names_answer():
     assert hit == (None, ("a.one-x", "a.two-y"))
     # a model with no provider is not indexed under its bare name again
     assert identity.build_provider_name_index([("a.m", "Solo", "")]) == {}
+    # nor one with no name under its provider alone
+    assert identity.build_provider_name_index([("a.m", "", "Acme")]) == {}
+
+
+def test_diagnosis_script_joins_names_as_the_refresher_does():
+    import importlib.util
+    from pathlib import Path
+    from decimal import Decimal
+    from pricing import offers
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "diagnose-model-pricing.py"
+    spec = importlib.util.spec_from_file_location("diagnose_model_pricing", path)
+    diag = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(diag)
+
+    def rate(name, usd):
+        return offers.ParsedRate(
+            identity_kind="name", identity=name, display_name=name, provider="",
+            direction="input", tier="standard", routing="in_region", context="default",
+            usd_per_1m=Decimal(usd), effective_date="2026-12-01", usagetype="U")
+
+    cp = [("openai.gpt-6-astra", "GPT-6 Astra", "OpenAI"),
+          ("a.one-x", "Twin", "A"), ("a.two-y", "Twin", "A")]
+    parsed = {"AmazonBedrockFoundationModels": [
+        rate("OpenAI GPT-6 Astra", "11"), rate("A Twin", "3"), rate("Azure GPT-6 Astra", "9")]}
+    resolved, unmatched = diag.build_join(parsed, cp, {})
+    assert set(resolved) == {"openai.gpt-6-astra"}
+    assert resolved["openai.gpt-6-astra"]["via"] == "control-plane-name"
+    assert resolved["openai.gpt-6-astra"]["grid"]["in_region"]["standard"]["default"] == {"input": 11.0}
+    # ambiguous under provider + name, and no model at all: both stay unmatched
+    assert set(unmatched) == {"A Twin", "Azure GPT-6 Astra"}
 
 
 def test_normalize_name_strips_noise_not_ids():

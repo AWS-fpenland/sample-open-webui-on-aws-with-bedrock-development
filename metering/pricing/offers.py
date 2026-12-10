@@ -13,7 +13,8 @@ and ONE qualifier vocabulary, spelled once below. There is no longer a silent
 ``None`` drop — every dimension lands in the grid, on the named exclusion
 list (``excluded``), or in the loud unknown bucket (``unclassified``).
 
-Usage-type grammars the tokenizer subsumes (measured live us-east-1, 2026-07):
+Usage-type grammars the tokenizer subsumes (measured live us-east-1, 2026-07;
+the `ultrafast` and `cached_input` shapes 2026-12):
 
   AmazonBedrock ("mantle", unit `1K tokens`)
       USE1-openai.gpt-oss-120b-mantle-input-tokens-standard
@@ -25,6 +26,7 @@ Usage-type grammars the tokenizer subsumes (measured live us-east-1, 2026-07):
       USE1-MP:USE1_input_tokens_global_standard-Units          (snake)
       USE1-MP:USE1_CacheWrite1hInputTokenCount_Global-Units    (camel)
       USE1-MP:USE1_cached_input_tokens_long_ctx_standard-Units (cache read)
+      USE1-MP:USE1_output_tokens_long_ctx_global_ultrafast-Units (tier)
   AmazonBedrockService (unit `1K tokens`)
       USE1-Claude4Sonnet-output-tokens-long-context-cross-region-global
 

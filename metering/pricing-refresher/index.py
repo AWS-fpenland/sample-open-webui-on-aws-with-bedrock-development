@@ -17,7 +17,9 @@ Identity resolution per parsed product (design §4.2), first hit wins:
   1. operator alias  (PRICING#_ALIAS — operator intent outranks inference)
   2. direct model id (the usage type embeds one, e.g. mantle shapes)
   3. control-plane name join (bedrock:ListFoundationModels, normalized
-     name-to-name comparison — never applied to a model id)
+     name-to-name comparison — never applied to a model id); a name no
+     model carries is compared once more with "<provider> <name>", the form
+     a marketplace product is listed under
 Zero or multiple candidates → PRICING#_UNMATCHED, which never prices a
 request (Requirements 2.7, 3.1, 3.2).
 
