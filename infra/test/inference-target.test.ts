@@ -74,26 +74,33 @@ function holdsTargetAction(action: string): boolean {
 
 /** The functions whose role has a statement with an action on gateway targets, by logical id. */
 function functionsWithTargetActions(template: Template): string[] {
+  const allows = (document: any): boolean => (document.Statement as any[])
+    .filter((s) => s.Effect === 'Allow')
+    .flatMap((s) => ([] as string[]).concat(s.Action))
+    .some(holdsTargetAction);
+  const functionRoles = new Set(Object.values(template.Resources)
+    .filter((r) => r.Type === 'AWS::Lambda::Function')
+    .map((r) => r.Properties.Role?.['Fn::GetAtt']?.[0]));
   const roles = new Set<string>();
-  for (const r of Object.values(template.Resources)) {
-    const documents: any[] = [];
-    let attached: string[] = [];
-    if (r.Type === 'AWS::IAM::Policy' || r.Type === 'AWS::IAM::ManagedPolicy') {
-      documents.push(r.Properties.PolicyDocument);
-      attached = ((r.Properties.Roles ?? []) as any[]).map((x) => x.Ref);
-    }
-    for (const document of documents) {
-      const targetActions = (document.Statement as any[])
-        .filter((s) => s.Effect === 'Allow')
-        .flatMap((s) => ([] as string[]).concat(s.Action))
-        .filter(holdsTargetAction);
-      if (targetActions.length) attached.forEach((role) => roles.add(role));
-    }
-  }
-  // No role carries a policy of its own: every statement is in a policy resource.
   for (const [id, r] of Object.entries(template.Resources)) {
-    if (r.Type === 'AWS::IAM::Role' && JSON.stringify(r.Properties.Policies ?? []).includes('GatewayTarget')) {
-      roles.add(id);
+    if (r.Type === 'AWS::IAM::Policy' || r.Type === 'AWS::IAM::ManagedPolicy') {
+      // A policy resource: its roles are named by reference.
+      const attached = (r.Properties.Roles ?? []) as any[];
+      expect([id, attached.filter((x) => typeof x?.Ref !== 'string')]).toEqual([id, []]);
+      if (allows(r.Properties.PolicyDocument)) attached.forEach((x) => roles.add(x.Ref));
+    }
+    if (r.Type === 'AWS::IAM::Role') {
+      // A role's own policies, read as the policy resources are.
+      if (((r.Properties.Policies ?? []) as any[]).some((p) => allows(p.PolicyDocument))) roles.add(id);
+      // A function's role has no managed policy but one of this template
+      // (read above) or Lambda's execution policies, which hold log and
+      // network-interface actions only: none brings an action this test does
+      // not read.
+      for (const arn of (functionRoles.has(id) ? r.Properties.ManagedPolicyArns ?? [] : []) as any[]) {
+        if (typeof arn?.Ref === 'string' && template.Resources[arn.Ref]?.Type === 'AWS::IAM::ManagedPolicy') continue;
+        expect([id, JSON.stringify(arn)]).toEqual([id, expect.stringMatching(
+          /:iam::aws:policy\/service-role\/(AWSLambdaBasicExecutionRole|AWSLambdaVPCAccessExecutionRole)"/)]);
+      }
     }
   }
   return Object.entries(template.Resources)
@@ -163,10 +170,14 @@ describe.each(VARIANTS)('the inference target (%s)', (_name, extra) => {
         .toEqual([id, []]);
       expect([id, Object.keys(r.Properties).filter((k) => /target|connector|gateway/i.test(k))]).toEqual([id, []]);
     }
-    // With metering on the stack has one custom resource of its own, the
-    // Bedrock projects; with it off, none.
-    const own = custom.filter(([, r]) => r.Type === 'AWS::CloudFormation::CustomResource').map(([id]) => id);
-    expect(own).toEqual(extra.includes('metering=on') ? ['MeteringProjects'] : []);
+    // Every custom resource of the stack, by type: the log retention of its
+    // functions, and with metering on the Bedrock projects. A new one, of
+    // either kind and under any id, fails here.
+    const kinds = [...new Set(custom.map(([id, r]) => (r.Type === 'Custom::LogRetention' ? r.Type : `${r.Type} ${id}`)))];
+    expect(kinds.sort()).toEqual([
+      ...(extra.includes('metering=on') ? ['AWS::CloudFormation::CustomResource MeteringProjects'] : []),
+      'Custom::LogRetention',
+    ]);
   });
 
   test('no function but the refresher holds an action on gateway targets', () => {

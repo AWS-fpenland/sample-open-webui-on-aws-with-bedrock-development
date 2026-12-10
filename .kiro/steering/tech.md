@@ -56,7 +56,7 @@ npm ci
 npm run build
 npx tsc --noEmit
 npm test
-../scripts/vendor-gateway-packages.sh     # the Gateway functions' packages; synthesis refuses without them
+../scripts/vendor-gateway-packages.sh --refresher   # only for -c enableModelRefresh=true; that synthesis refuses without them
 npm run synth:offline
 npm run synth:offline -- -c metering=on   # after the console build below
 ```

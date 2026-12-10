@@ -406,6 +406,10 @@ describe('the synthesis refuses a function it would package without its packages
   test('no directory but the refresher\'s is packaged through the check', () => {
     const stack = fs.readFileSync(path.join(REPO, 'infra', 'lib', 'gateway-stack.ts'), 'utf-8');
     expect(stack.match(/vendoredPackagesDir\(/g)).toHaveLength(1);
-    expect(fs.existsSync(path.join(REPO, 'gateway', 'provisioner'))).toBe(false);
+    // The earlier provisioner's source is gone. (The packages an earlier
+    // deployment vendored beside it are untracked, and are not this test's.)
+    const source = ['index.py', 'requirements.in', 'requirements.txt']
+      .filter((f) => fs.existsSync(path.join(REPO, 'gateway', 'provisioner', f)));
+    expect(source).toEqual([]);
   });
 });

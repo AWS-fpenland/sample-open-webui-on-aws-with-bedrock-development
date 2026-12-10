@@ -252,8 +252,8 @@ environment has its prefix in the stack's name.
 - **Which of the two a deployment is:**
 
   ```bash
-  aws cloudformation describe-stack-resources --stack-name OpenWebUI-Gateway \
-    --query "StackResources[?LogicalResourceId=='InferenceTarget' || LogicalResourceId=='MantleTarget'].[LogicalResourceId,ResourceType,ResourceStatus]" \
+  aws cloudformation list-stack-resources --stack-name OpenWebUI-Gateway \
+    --query "StackResourceSummaries[?LogicalResourceId=='InferenceTarget' || LogicalResourceId=='MantleTarget'].[LogicalResourceId,ResourceType,ResourceStatus]" \
     --output text
   ```
 
@@ -273,6 +273,10 @@ environment has its prefix in the stack's name.
   git checkout -   # then deploy this release
   ```
 
+  The first command reads the repository's history: in a shallow clone or
+  an archive of the source it finds nothing and the checkout fails. Fetch
+  the history first (`git fetch --unshallow`), or clone again.
+
   Its `docs/UPGRADE_RUNBOOK.md` and `docs/GATEWAY_INTEGRATION_GUIDE.md`
   ("Inference target lifecycle") are the ones to follow for that update. In
   short: check before it that the existing target reads `READY`
@@ -291,10 +295,12 @@ environment has its prefix in the stack's name.
 - **After the update to this release,** a checkout that was deployed before
   still holds the packages an earlier `deploy.sh` installed in the directory
   gateway/provisioner, which git no longer tracks or ignores. Nothing reads
-  them; delete the directory. A
-  deployment without the model refresher no longer installs any Python
-  package: `scripts/vendor-gateway-packages.sh` has only the refresher's to
-  install.
+  them; delete the directory. The log groups of the two functions the
+  update removed (`/aws/lambda/<stack name>-TargetProvisioner…` and
+  `…-TargetProviderframeworkonEvent…`) were never the stack's and stay;
+  delete them when their content is no longer wanted. A deployment without the model refresher no longer
+  installs any Python package: `scripts/vendor-gateway-packages.sh` has
+  only the refresher's to install.
 
 ## Capability refresh is a separate change
 

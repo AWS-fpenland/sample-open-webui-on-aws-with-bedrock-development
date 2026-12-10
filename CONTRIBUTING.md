@@ -118,13 +118,13 @@ npm ci
 npm run build
 npx tsc --noEmit
 npm test
-../scripts/vendor-gateway-packages.sh   # add --refresher for -c enableModelRefresh=true
+../scripts/vendor-gateway-packages.sh --refresher   # only for -c enableModelRefresh=true
 npm run synth:offline
 ```
 
-The Gateway stack packages two functions with their own Python packages,
-which are not in git, and refuses to synthesize until the command has
-installed them from the current lock files. In a checkout where it has never
+With the model refresher on, the Gateway stack packages one function with
+its own Python packages, which are not in git, and refuses to synthesize
+until the command has installed them from the current lock file. In a checkout where it has never
 run, the tests stand in a placeholder for the length of a run, which counts
 nowhere else; where it has run, they use what it left, so after a lock file
 changes they refuse, as a synthesis does, until it has run again.

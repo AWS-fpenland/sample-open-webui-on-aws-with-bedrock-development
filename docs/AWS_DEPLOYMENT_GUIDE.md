@@ -1133,9 +1133,8 @@ intend to remove. From the repository root, prepare a clean clone for synthesis:
 
 ```bash
 npm --prefix infra ci
-# The Gateway stack's function packages (add --refresher when the deployment
-# has the model refresher on):
-scripts/vendor-gateway-packages.sh
+# Only when the deployment has the model refresher on: its packages.
+scripts/vendor-gateway-packages.sh --refresher
 # Required when the stack list includes OpenWebUI-Metering:
 npm --prefix console ci
 npm --prefix console run build
