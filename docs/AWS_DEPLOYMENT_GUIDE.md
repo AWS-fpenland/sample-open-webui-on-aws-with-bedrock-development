@@ -611,7 +611,9 @@ architecture rather than describing the default as compliant.
 - AgentCore validates the user's access token; the gateway IAM role invokes
   Mantle.
 - The gateway and project-provisioning roles currently require broad
-  `bedrock-mantle:*` permissions on `*` in this implementation.
+  `bedrock-mantle:*` permissions on `*` in this implementation. With the
+  metering module on, the gateway role also denies inference that names a
+  service tier other than standard ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
   permissions and log permissions.
 - AgentCore Policy and Bedrock Guardrails are not deployed by default.
@@ -916,8 +918,9 @@ signals, and the ledger. Group policies are advisory and unpriced calls settle
 at $0.
 
 In ENFORCE mode an inference request that could not be metered is refused with
-401, 503, 400, or 500 rather than 429. The `Reason` dimension of the
-`Metering/DenyDecisions` metric and the interceptor's log name the cause; see
+401, 503, 400, or 500 rather than 429, and a request on a path that is not one
+of the three inference paths or the model list with 404. The `Reason`
+dimension of the `Metering/DenyDecisions` metric and the interceptor's log name the cause; see
 [A request that cannot be metered](METERING.md#a-request-that-cannot-be-metered);
 the `…-fault-refusals` alarm notifies when the cause is metering's own (503 or
 500).

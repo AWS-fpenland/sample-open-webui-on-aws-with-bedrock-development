@@ -22,18 +22,28 @@ per request (docs/METERING.md, "Enforcement contract"):
                             5. else: clamp per-lane max tokens, force
                                stream_options.include_usage (chat lane), inject
                                the per-team attribution header, forward
-  anything else           → passthrough
+  anything else           → refused (ENFORCE), forwarded and counted (OBSERVE)
+
+A request on a lane goes on asking for the standard service tier, the one it
+is counted at, in both modes and on each way out that forwards it: a
+`service_tier` in a body this function can read that names anything else is
+taken out before step 1 (_hold_tier), logged and counted
+(Metering/TierRewrites). For the tier, a request is rewritten, never refused.
 
 The lane (chat completions, responses, messages) is read from the path once,
 by _lane; every later choice uses that lane, never the path.
 
 Failure posture, by mode (docs/METERING.md, "Assurance and failure posture"):
 
-  ENFORCE   An inference request is forwarded only once it has been metered:
-            a locally verified subject, a table, a JSON-object body and a
-            written estimate. One that cannot be metered is refused, each
-            cause with its own `Reason` on Metering/DenyDecisions (REFUSALS
-            below). The one exception is a quota store that fails, on the read
+  ENFORCE   A request is forwarded only on one of the three lanes, and only
+            once it has been metered: a locally verified subject, a table, a
+            JSON-object body and a written estimate. One that cannot be
+            metered is refused, each cause with its own `Reason` on
+            Metering/DenyDecisions (REFUSALS below); a path that names no
+            lane and is not the models listing is one of them (`path`): what
+            the interceptor does not know how to meter is not forwarded.
+            The one exception is a
+            quota store that fails, on the read
             or on the admission write: the request is forwarded within a
             bounded grace budget (GRACE_REQUESTS per subject, per container,
             per 5 minutes) and refused after it. Anything unhandled
@@ -44,7 +54,8 @@ Failure posture, by mode (docs/METERING.md, "Assurance and failure posture"):
             and counted with Mode=OBSERVE, and the request is forwarded (the
             runbook's G2 ramp).
 
-The models listing and non-inference paths are the same in both modes.
+The models listing is answered here and never forwarded, in both modes: with
+the list, or with the `internal` answer if the list cannot be made.
 """
 
 import base64
@@ -142,6 +153,17 @@ PRICING_CACHE_TTL = int(os.environ.get("PRICING_CACHE_TTL", str(_SHARED_PRICING_
 
 # The three metered lanes, as the EST row's `lane` names them.
 LANES = ("chat/completions", "responses", "messages")
+# The body field that asks for a service tier, the same name on the three
+# lanes, and per lane the values of it that ask for the standard tier. A
+# request without the field is served at standard, so any other value is
+# answered by taking the field out (_hold_tier): that is the one form of
+# "standard" every model on a lane accepts.
+TIER_FIELD = "service_tier"
+STANDARD_TIER = {
+    "chat/completions": ("default",),
+    "responses": ("default",),
+    "messages": ("standard_only",),
+}
 # Tries of the admission transaction for one request: the first, and one more
 # each time another write to the same counter got in between. Before a try
 # that follows a transaction conflict it waits a random time up to
@@ -319,6 +341,12 @@ REFUSALS = {
         400, "invalid_request_error", "invalid_output_tokens",
         "The output-token limit (max_tokens or max_output_tokens) must be a positive integer.", None,
     ),
+    # the path names none of LANES and is not the models listing
+    "path": (
+        404, "invalid_request_error", "unsupported_path",
+        "This gateway serves chat completions, responses, messages and the model list. "
+        "The request named another path, so it was not sent to a model.", None,
+    ),
     "internal": (
         500, "internal_error", "internal_error",
         "The request could not be processed.", None,
@@ -333,7 +361,8 @@ def _refusal_response(reason: str):
 
 def _refuse(reason: str, req: dict, path: str, sub: str = "unknown"):
     """A request that cannot be metered: refused in ENFORCE, forwarded as it
-    came in OBSERVE. Both modes log the decision and count it by reason."""
+    came in OBSERVE (on a lane: as _hold_tier left it). Both modes log the
+    decision and count it by reason."""
     log.info(json.dumps({
         "decision": "deny", "mode": ENFORCE_MODE, "reason": reason, "sub": sub, "path": str(path)[:200],
     }))
@@ -343,8 +372,21 @@ def _refuse(reason: str, req: dict, path: str, sub: str = "unknown"):
     return _passthrough(req)
 
 
-def _is_models(path: str) -> bool:
-    return path.rstrip("/").endswith("/models")
+def _clean(path) -> str:
+    """The path as it is compared: without its query string, a fragment, white
+    space around it and trailing slashes, in lower case. One that is not text
+    is the empty path."""
+    if not isinstance(path, str):
+        return ""
+    p = path.strip().split("#", 1)[0].split("?", 1)[0]
+    return p.rstrip("/" + string.whitespace).lower()
+
+
+def _is_models(path) -> bool:
+    """The models listing: answered here (_models_response), never forwarded.
+    Read from the same form of the path as the lane, and only for a path that
+    names no lane."""
+    return _clean(path).endswith("/models")
 
 
 def _lane(path) -> str | None:
@@ -352,10 +394,7 @@ def _lane(path) -> str | None:
 
     The query string, a fragment, white space around the path, trailing
     slashes and letter case do not change the lane."""
-    if not isinstance(path, str):
-        return None
-    p = path.strip().split("#", 1)[0].split("?", 1)[0]
-    p = p.rstrip("/" + string.whitespace).lower()
+    p = _clean(path)
     for lane in LANES:
         if p.endswith("/" + lane):
             return lane
@@ -754,6 +793,42 @@ def _mutate_request(parsed: dict, lane: str, out_tokens: int) -> dict:
     return parsed
 
 
+# Whether this invocation has logged and counted its request's tier: once per
+# request, also when _unhandled takes the tier out again after _handle did.
+_tier_recorded = [False]
+
+
+def _hold_tier(req: dict, lane: str, path) -> tuple[dict, str | None]:
+    """The request as it goes on from here, and the tier it asked for when
+    that was not standard (else None).
+
+    A JSON-object body that carries TIER_FIELD is serialized again from what
+    was read here, so the field that goes on is the one this function judged.
+    A value that is not one of the lane's STANDARD_TIER names (another tier,
+    a name not known here, or not a string) is taken out, which asks for
+    standard; the request is logged and counted once, in both modes, whether
+    or not it is then admitted. Any other body is returned untouched: it
+    carries no such field, or it is not a JSON object this function can
+    read."""
+    parsed, was_b64 = _decode_body(req.get("body"))
+    if not isinstance(parsed, dict) or TIER_FIELD not in parsed:
+        return req, None
+    value = parsed[TIER_FIELD]
+    asked = None
+    if not (isinstance(value, str) and value in STANDARD_TIER[lane]):
+        del parsed[TIER_FIELD]
+        asked = (value if isinstance(value, str) else type(value).__name__)[:40]
+    held = {**req, "body": _encode_body(parsed, was_b64)}
+    if asked is not None and not _tier_recorded[0]:
+        _tier_recorded[0] = True
+        log.info(json.dumps({
+            "decision": "tier_rewrite", "mode": ENFORCE_MODE, "lane": lane,
+            "asked": asked, "path": str(path)[:200],
+        }))
+        _metric("TierRewrites", dims={"Mode": ENFORCE_MODE, "Lane": lane})
+    return held, asked
+
+
 def _project_header(lane: str, claims: dict) -> dict:
     if not PROJECT_MAP:
         return {}
@@ -786,11 +861,17 @@ def _handle(event):
     if lane is None and _is_models(path):
         return _models_response(headers)
 
-    # other paths: passthrough untouched
+    # 3. any other path: not one this module meters, so not one it forwards.
+    # Decided on what the path is not, with no list of other paths.
     if lane is None:
-        return _passthrough(req)
+        return _refuse("path", req, path)
 
-    # 3. inference: identity → table → body → quota → mutate-and-forward.
+    # a lane's request whose body can be read asks for the standard tier
+    # from here on, whichever way it leaves (admitted, forwarded by OBSERVE,
+    # forwarded in grace); "as it came" below means as _hold_tier left it
+    req, tier_asked = _hold_tier(req, lane, path)
+
+    # 4. inference: identity → table → body → quota → mutate-and-forward.
     # Each step that cannot be taken is a refusal of its own (_refuse).
     sub, groups, claims = "unknown", [], {}
     auth = headers.get("authorization")
@@ -887,6 +968,8 @@ def _handle(event):
         "decision": "allow" if allowed else "deny", "mode": ENFORCE_MODE, "sub": sub, "path": path,
         "est_usd": est_usd, "groups": groups[:5],
     }
+    if tier_asked is not None:
+        entry["tier_asked"] = tier_asked  # with the subject; forwarded as standard
     if not allowed:
         entry["reason"] = "rate" if rate else "quota"
     log.info(json.dumps(entry))
@@ -902,17 +985,29 @@ def _handle(event):
 
 
 def _unhandled(event):
-    """What is answered when _handle raised. An inference request, or one whose
-    path cannot be read, was not metered: _refuse. The models listing, other
-    paths and the response phase are forwarded, as they are when nothing fails."""
+    """What is answered when _handle raised. A request on a lane, or one whose
+    path cannot be read: _refuse as `internal`. One on any other path: _refuse
+    as `path`, as when nothing fails. The models listing, whose answer could
+    not be made: the `internal` answer in both modes, since the listing is
+    never forwarded. Only the response phase is passed on."""
     http = event.get("http") if isinstance(event, dict) else None
     http = http if isinstance(http, dict) else {}
     req = http.get("gatewayRequest")
     req = req if isinstance(req, dict) else {}
     path = req.get("path")
     known = isinstance(path, str) and path != ""
-    if http.get("gatewayResponse") or (known and _lane(path) is None):
+    if http.get("gatewayResponse"):
         return _passthrough(req)
+    if known and _lane(path) is None:
+        if not _is_models(path):
+            return _refuse("path", req, path)
+        _refuse("internal", req, path)  # logged and counted; OBSERVE's forward is not used
+        return _refusal_response("internal")
+    if known and ENFORCE_MODE != "ENFORCE":
+        try:  # OBSERVE forwards it: asking for standard, if that much can be done
+            req, _ = _hold_tier(req, _lane(path), path)
+        except Exception:  # noqa: BLE001 - what failed in _handle may fail here; forwarded as it came
+            pass
     return _refuse("internal", req, path if known else "")
 
 
@@ -920,6 +1015,7 @@ def lambda_handler(event, context):
     # Outermost guard. The platform answers an exception with the Lambda error
     # and its stack trace (spike S7), so nothing may escape: the answer here is
     # either the request as it came or one fixed body, never the exception.
+    _tier_recorded[0] = False
     try:
         return _handle(event)
     except Exception as e:  # noqa: BLE001
