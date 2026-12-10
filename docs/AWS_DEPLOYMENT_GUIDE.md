@@ -393,7 +393,7 @@ The supported script:
    `infra/deploy.config.json`;
 3. bootstraps the target account/region unless skipped;
 4. installs CDK dependencies and optionally builds the metering console;
-5. vendors the SDK packages the provisioner/refresher assets need, from each
+5. when the model refresher is on, vendors the SDK packages its asset needs, from the
    directory's `requirements.txt` (exact versions with hashes), and again
    whenever that file has changed since the last run;
 6. pins the Open WebUI image to a digest and keeps it in
@@ -440,7 +440,8 @@ task-definition revision still starts.
 A bare `npx cdk deploy --all` deploys the same stacks when it is given the
 same input: `-c openWebuiImage=<digest>` and, without a custom domain,
 `-c appHost=<the distribution's name>` (or `-c appHostPending=true` for the
-first run of a new deployment), after the preparation steps 4 and 5. Synthesis
+first run of a new deployment), after the preparation steps 4 and 5 (step 5
+applies only with `-c enableModelRefresh=true`). Synthesis
 refuses to run without an image digest or without an address, and refuses a
 custom domain that has no certificate.
 

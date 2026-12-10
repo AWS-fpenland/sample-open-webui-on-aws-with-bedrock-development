@@ -61,13 +61,12 @@ for any authenticated UI capture.
 
 ### Gateway function packages
 
-`gateway/provisioner/requirements.txt` and `gateway/refresher/requirements.txt`
-are lock files: exact versions with hashes, generated from the
-`requirements.in` beside each (the command is in the file's header; run it
-from the repository root, with `--upgrade` to move the versions). `deploy.sh`
-installs them with `--require-hashes` as the functions' platform (CPython
-3.12 on x86_64 Linux), and installs again when a lock file has changed since
-the last deploy. Change a range in `requirements.in`, regenerate, and commit
+`gateway/refresher/requirements.txt` is a lock file: exact versions with
+hashes, generated from the `requirements.in` beside it (the command is in the
+file's header; run it from the repository root, with `--upgrade` to move the
+versions). When the model refresher is on, `deploy.sh` installs it with
+`--require-hashes` as the function's platform (CPython 3.12 on x86_64 Linux),
+and installs again when the lock file has changed since the last deploy. Change a range in `requirements.in`, regenerate, and commit
 both files.
 
 ### Metering Python

@@ -562,12 +562,13 @@ if [[ "${METERING:-off}" == "on" ]]; then
     || { err "Metering console build failed (need node+npm; see console/README.md)."; exit 1; }
 fi
 
-# ── Vendor the gateway functions' Python packages ───────────
+# ── Vendor the model refresher's Python packages ────────────
 # The Lambda python3.12 runtime bundles boto3 < 1.43, which does not know the
-# AgentCore "inference" gateway-target parameter, so each function's asset
-# carries its own packages (gitignored; installed here at deploy time).
+# AgentCore "inference" gateway-target parameter, so the model refresher's
+# asset carries its own packages (gitignored; installed here at deploy time,
+# and only when the refresher is on).
 #
-# requirements.txt in each directory is a lock file: exact versions with
+# requirements.txt in its directory is a lock file: exact versions with
 # hashes, compiled from requirements.in by the command its header names. pip
 # installs nothing whose hash is not in it. The wheels asked for are the
 # function's (CPython 3.12 on x86_64 Linux, as infra/lib/gateway-stack.ts
@@ -630,12 +631,12 @@ vendor_requirements() {   # vendor_requirements DIR WHAT
   log "$what packages vendored into ${dir#"$SCRIPT_DIR"/}"
 }
 
-header "Vendoring provisioner dependencies"
+header "Vendoring gateway function dependencies"
 PIP="python3 -m pip"; command -v pip3 >/dev/null 2>&1 && PIP="pip3"
-vendor_requirements "$SCRIPT_DIR/gateway/provisioner" "provisioner"
 
-# The opt-in model-refresher Lambda (enableModelRefresh) also needs a current
-# boto3 + requests. Only vendor when the flag is on, so default deploys stay lean.
+# The opt-in model-refresher Lambda (enableModelRefresh) needs a current
+# boto3 + requests. Only vendor when the flag is on: a deployment without it
+# installs no Python package.
 if [[ "$(cd "$INFRA_DIR" && npx --no-install cdk context 2>/dev/null | grep -c 'enableModelRefresh.*true')" != "0" \
       || "${ENABLE_MODEL_REFRESH:-false}" == "true" ]]; then
   vendor_requirements "$SCRIPT_DIR/gateway/refresher" "refresher"

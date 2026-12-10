@@ -19,7 +19,7 @@ the corresponding stack files under [`lib/`](lib/).
 | `OpenWebUI-Network` | VPC, two-AZ public/private subnets, NAT gateways, endpoints, security groups | — |
 | `OpenWebUI-Data` | Aurora PostgreSQL Serverless v2/pgvector, ElastiCache Redis, S3 uploads | Network |
 | `OpenWebUI-Auth` | Cognito user pool, app client and its secret in Secrets Manager, Managed Login, role groups | — |
-| `OpenWebUI-Gateway` | AgentCore gateway, interceptor, target custom resource, optional capability refresher | Auth |
+| `OpenWebUI-Gateway` | AgentCore gateway, interceptor, inference target, optional capability refresher | Auth |
 | `OpenWebUI-Metering` | Optional table, settlement/recovery/pricing/assurance, admin API, console | Gateway |
 | `OpenWebUI-Compute` | Fargate, internal ALB, CloudFront VPC origin, application secrets and runtime assets | Data, Auth, Gateway, Metering when enabled; consumes Network resources |
 
@@ -40,7 +40,8 @@ cp .env.example .env
 
 See the [deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md). Do not present
 `npx cdk deploy --all` as an equivalent quick start: it needs the image
-digest, the address and the vendored dependencies first.
+digest and the address first, and with the model refresher on its vendored
+dependencies.
 
 ## Configuration precedence
 
