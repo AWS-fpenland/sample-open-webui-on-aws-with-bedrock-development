@@ -23,6 +23,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { MeteringConsole } from './metering-console';
+import { METERING_CANARY_GROUP } from './gateway-settings';
 
 /**
  * The `Reason` values with which the interceptor, in ENFORCE, answers 503 or
@@ -372,6 +373,7 @@ export class MeteringStack extends cdk.Stack {
       CLIENT_ID: props.canaryClient.userPoolClientId,
       PASSWORD_SECRET_ARN: canaryPassword.secretArn,
       GATEWAY_URL_PARAM: gatewayUrlParam.parameterName,
+      CANARY_GROUP: METERING_CANARY_GROUP,
     };
     const mkCanary = (mode: 'block' | 'capture') => {
       const fn = new lambda.Function(this, `${mode}Canary`, {
@@ -389,8 +391,15 @@ export class MeteringStack extends cdk.Stack {
       canaryPassword.grantRead(fn);
       gatewayUrlParam.grantRead(fn);
       fn.addToRolePolicy(new iam.PolicyStatement({
+        // AdminAddUserToGroup: the canary puts its own user in the canaries'
+        // group, which the gateway's group check lets through
+        // (lib/gateway-settings.ts). Cognito authorizes the action on the
+        // pool, not on a group, so the statement names no group: this role
+        // could put any user of the pool in any of its groups. It can already
+        // set any user's password (AdminSetUserPassword).
         actions: ['cognito-idp:AdminGetUser', 'cognito-idp:AdminCreateUser',
-                  'cognito-idp:AdminSetUserPassword', 'cognito-idp:AdminInitiateAuth'],
+                  'cognito-idp:AdminSetUserPassword', 'cognito-idp:AdminInitiateAuth',
+                  'cognito-idp:AdminAddUserToGroup'],
         resources: [props.userPool.userPoolArn],
       }));
       fn.addToRolePolicy(metricsPolicy);
