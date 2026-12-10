@@ -20,8 +20,13 @@ export interface DataStackProps extends cdk.StackProps {
   auroraDeletionProtection?: boolean;
   /** Context `auroraBackupRetentionDays` (lib/data-settings.ts): 1 to 35. Default 7. */
   auroraBackupRetentionDays?: number;
-  /** Context `redisSnapshotRetentionDays`: 0 (no snapshot) to 35. Default 1. */
+  /** Context `redisSnapshotRetentionDays`: 0 (no snapshot) to 35. Default 0. */
   redisSnapshotRetentionDays?: number;
+  /**
+   * Context `redisSnapshotNode`: the node the snapshot is taken from, for an
+   * existing group that takes none yet. Default: not named.
+   */
+  redisSnapshotNode?: string;
   /** Context `redisFailover`: a second node and automatic failover. Default off. */
   redisFailover?: boolean;
   /** Environment name the alarms' and the topic's names start with ("dev", "prod"). */
@@ -159,6 +164,11 @@ export class DataStack extends cdk.Stack {
       // A daily snapshot, kept this many days; 0 takes none. Written out
       // even when 0, so that an update turns snapshots off.
       snapshotRetentionLimit: redisSnapshotRetentionDays,
+      // The node the snapshot is taken from, only when the deployment names
+      // it. A new group takes the days alone. A group that exists and takes
+      // no snapshot is refused the days alone, and this stack cannot name
+      // the node for it (lib/data-settings.ts).
+      ...(props.redisSnapshotNode ? { snapshottingClusterId: props.redisSnapshotNode } : {}),
     });
 
     this.redisEndpoint = this.redisReplicationGroup.attrPrimaryEndPointAddress;
