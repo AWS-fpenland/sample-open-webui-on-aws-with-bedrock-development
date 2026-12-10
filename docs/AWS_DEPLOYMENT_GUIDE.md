@@ -280,9 +280,12 @@ Know these before you change them:
   ```
 
   The stack cannot name the node for you: CloudFormation generates the
-  group's id, and a resource cannot refer to itself. With
+  group's id, and a resource cannot refer to itself. Once snapshots are on,
+  the group keeps its node: you can change the days with or without
+  `redisSnapshotNode`, and taking it out changes nothing. With
   `redisFailover=on` the group has a second node, `-002`; which of the two
-  to name there has not been tried.
+  to name there, and whether these updates pass on two nodes, has not been
+  tried.
 - **A snapshot is taken on the node that serves the application.** With one
   node there is no replica to take it from, and the copy needs memory and
   CPU of a `cache.t3.micro` while it runs (see
@@ -301,15 +304,24 @@ Know these before you change them:
   ([Modifying an Aurora DB cluster](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Modifying.html)).
   CloudFormation documents the Redis properties as updated without
   interruption, which says nothing of whether ElastiCache takes the update:
-  see the snapshot's own point above. Going from `redisFailover=on` back to
-  `off` removes the second node; that update has not been tried on a
-  running group.
+  see the snapshot's own point above. The snapshot updates were run on a
+  scratch group as this sample makes it (one node, Redis 7.1.0, 2026-12-10):
+  the days alone on a group with no snapshot (refused, and the stack rolled
+  back clean), the days with the node, a change of the days with and without
+  the node, and back to `0` each kept the same group. Every update of the
+  group, even one that changes nothing on it, left it in `modifying` for
+  half a minute to about three; nothing was connected to it, so whether
+  Redis answers the application meanwhile has not been tried. Going from
+  `redisFailover=on` back to `off` removes the second node; that update has
+  not been tried on a running group.
 - **What the next update does to a deployment that exists.** One made before
-  these settings existed: Aurora moves from 1 day to 7, and Redis stays as
-  it is, with no snapshot. One made while `redisSnapshotRetentionDays`
+  these settings existed: Aurora moves from 1 day to 7, and Redis keeps no
+  snapshot (the update still reaches the group, which is `modifying` for
+  about three minutes: see "In place"). One made while `redisSnapshotRetentionDays`
   defaulted to `1` (this sample between 2026-12-04 and 2026-12-10) and not
   set since: the update turns the daily Redis snapshot off. Set
-  `redisSnapshotRetentionDays` to `1` to keep it.
+  `redisSnapshotRetentionDays` to `1` to keep it; that deployment needs no
+  `redisSnapshotNode`, its group has named its node since it was made.
 
 ### 4. Review registration and groups
 
