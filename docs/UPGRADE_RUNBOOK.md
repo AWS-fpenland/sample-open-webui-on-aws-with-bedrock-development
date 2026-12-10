@@ -380,7 +380,8 @@ two updates of a deploy that goes through; a refused run reports once and is
 not tried again. If the deploy stops between the two stacks, every hourly run fails
 until the Metering stack is updated. The capture canary does not call the
 gateway and is not affected. The first block-canary run after the Metering
-stack's update reports `BlockCanaryOK`.
+stack's update reports `BlockCanaryOK`. On a release that has the served
+canary, the same holds for it (`ServedCanaryFailure`, `…-metering-served-canary`).
 
 The quiet way is two deploys: the first with the check off, which brings the
 group and the canary code and changes nothing on the gateway's authorizer;

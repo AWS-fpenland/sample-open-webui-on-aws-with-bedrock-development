@@ -229,8 +229,10 @@ no estimate, counter or price for is not sent to a model under ENFORCE.
 
 What the sample itself sends is inside that: Open WebUI's two connections
 (`/v1/models`, `/v1/chat/completions`, `/v1/responses`), the Anthropic pipe
-(`/v1/messages`) and the block canary (`/v1/chat/completions`). The model
-refresher and the capture canary do not call the gateway's inference endpoint.
+(`/v1/messages`), the block canary (`/v1/chat/completions`) and the served
+canary (the lanes it is given, `/v1/chat/completions` and `/v1/responses`
+unless set otherwise). The model refresher and the capture canary do not call
+the gateway's inference endpoint.
 
 **What changes for a deployment already in use.** A client of
 your own that calls the gateway's inference endpoint on another path now gets 404
@@ -1076,6 +1078,7 @@ until its manifest is cleaned up.
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |
 | Block canary | Real Cognito auth (the canary client's `ADMIN_USER_PASSWORD_AUTH`, signed with the function's role) + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |
 | Capture canary | Synthetic EventBridge event reaches debit/counter settlement | Open WebUI filter health, real model usage, or estimate matching |
+| Served canary | A request the gateway admits is answered 200 with a model's reply, on each lane it is given: real Cognito auth, the gateway's authorizer, the interceptor's admission, the gateway role's call to Bedrock ([the served canary](#the-served-canary)) | The application, the pipe or the filter (it calls the gateway directly); a lane it is not given; streaming; a model other than the one it asks; that the reply's content is right |
 | Disable seeded filter | Stops new Open WebUI usage events while chat continues | Capture canary failure—the canary bypasses the filter |
 | Nightly reconciliation | Compares D-2 ledger token totals with the Cost Explorer usage types the stack's own account was billed in the stack's Region, above a volume floor ([what it compares](#what-the-reconciliation-compares)) | Deployment/project-isolated invoice accuracy: two deployments in one account and Region share the comparison |
 | Group stream rollup | Provides a low-cost advisory aggregate; a batch whose counter write fails part-way is retried from its first failed record, so the rows before it are added once | Exactly-once team accounting under stream redelivery: a write applied but answered with an error, or an invocation that ends without an answer, is added again; a row the function cannot read is logged and left out of the counter |
@@ -1123,11 +1126,13 @@ Each canary owns the policy row of its synthetic user, and the block canary
 that user's counter for the month: every run sets the policy's limits again
 and the block canary sets `used_usd` back to its pinned value, so an edit to a
 canary user's policy or counter through the admin API lasts until that
-canary's next run (the capture canary's counter is not written by its canary).
+canary's next run (the capture and served canaries' counters are not written
+by their canaries).
 
 Each canary signs in as a user of the pool that it makes itself
 (`metering-block-canary@example.invalid`,
-`metering-capture-canary@example.invalid`). At every run it also puts that
+`metering-capture-canary@example.invalid`,
+`metering-served-canary@example.invalid`). At every run it also puts that
 user in the Cognito group `metering-canary`, which the Gateway stack makes
 with the canary app client. The gateway's group check lets that group through
 ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups));
@@ -1139,12 +1144,13 @@ without the group the run fails before it signs in. The canary functions'
 roles hold `cognito-idp:AdminAddUserToGroup` on the pool for this; Cognito has
 no narrower resource for it than the pool.
 
-Each canary has two alarms. `…-block-canary` and `…-capture-canary` fire on a
+Each canary has two alarms. `…-block-canary`, `…-capture-canary` and
+`…-served-canary` fire on a
 reported failure, which includes a run that ended in an error before its
 verdict (Lambda retries such a run, and each failed attempt reports, so an
 error that a retry gets past still notifies once); they treat missing data as
-not breaching. `…-block-canary-silent` and
-`…-capture-canary-silent` fire when a canary has reported neither OK nor
+not breaching. `…-block-canary-silent`,
+`…-capture-canary-silent` and `…-served-canary-silent` fire when a canary has reported neither OK nor
 Failure in two consecutive hourly periods: its schedule is gone, or the
 function cannot start, is cut off by its timeout, or cannot write its metric.
 A silent alarm goes to
@@ -1164,6 +1170,105 @@ refuses its reads or writes, and for runs cut off by the timeout. It does not
 see a sweeper that is not invoked at all (a schedule that is disabled or
 gone): OPEN estimates then stay on the counters, and no alarm of this stack
 says so.
+
+### The served canary
+
+The block canary passes on a refusal and the capture canary does not call the
+gateway, so neither sees a gateway that admits a request and cannot have it
+answered: a change to the gateway's role, to the interceptor or to the
+account's model access that stops every request leaves both green. The served
+canary (`…-metering-served-canary`, hourly) sends that request. It signs in
+as its own user, as the block canary does, and calls the gateway's address
+with that user's token, once on each lane it is given, asking for the fewest
+output tokens the lane takes (`max_tokens` 1 on `chat/completions` and
+`messages`, `max_output_tokens` 16 on `responses`, the least that API takes).
+It does not go through the application, the pipe or the filter, and no person's
+sign-in is involved.
+
+A run reports `ServedCanaryOK` only when every lane it called answered 200
+with a model's reply: a chat completion with a choice, a response that is
+`completed` or cut at the token limit (`incomplete`) and carries no error, a
+message. Anything else is `ServedCanaryFailure`, and the lanes after a failed
+one are still called.
+
+**Which lanes, which models.** `servedCanaryLanes` (CDK context or
+`infra/deploy.config.json`, `devServedCanaryLanes`/`prodServedCanaryLanes` for
+a named environment; no shell flag) is a JSON object of lane to model id.
+Unset, it is
+
+```json
+{"chat/completions": "qwen.qwen3-32b", "responses": "openai.gpt-oss-20b"}
+```
+
+two open-weight models an account calls without a step of its own, so the
+canary reports OK on a new deployment. Name `messages` once the account can
+call an Anthropic model (its one-time use-case form is submitted):
+
+```bash
+npx cdk deploy --all -c metering=on \
+  -c servedCanaryLanes='{"chat/completions":"qwen.qwen3-32b","responses":"openai.gpt-oss-20b","messages":"anthropic.claude-haiku-4-5"}'
+```
+
+A lane that is not one of the three, or a model that is not a model id
+(`provider.model`, without the `bedrock/` prefix), stops the synthesis. The
+model is not checked against the catalog: a lane whose model the account
+cannot call, or that the Region does not serve on that lane, is answered 403
+or 404, and the canary reports Failure every hour, naming the lane, until the
+lane is given another model or left out.
+
+**What a Failure means.** At least one lane did not serve an admitted request
+in that run; people's requests on that lane probably fail the same way. The
+block canary green and the served canary red is enforcement that works in
+front of a model nobody reaches. First reads:
+
+1. The function's log (`/aws/lambda/…-metering-served-canary`). Each failed
+   lane has one line, `SERVED CANARY FAILED: lane=… status=… code=… body=…`
+   (the first 300 characters of the answer, as the block canary logs; never
+   the token). `status=none` is a call that got no answer in 30 seconds or no
+   connection.
+2. The status and code. 401, or 403 `insufficient_scope`: the gateway's
+   authorizer (the canary client, the group check). 429 `quota_exceeded`:
+   the canary user's counter for the month stands at its limit, which its own
+   traffic does not do (the run sets the policy before it calls): read that
+   user's counter and ledger rows. 429 `rate_limit_exceeded`: something else
+   calls as that user. 503 `metering_unavailable`, 500
+   `internal_error`: the interceptor, whose own log has the cause. 403 or 404
+   with a model-side code (`not_found_error`, an access-denied message): the
+   gateway's role or the account may not call that model. Another 5xx: the
+   gateway or Bedrock.
+3. The interceptor's log for the canary user's `sub` at that time. A
+   `"decision":"allow"` line means the request was admitted and failed behind
+   the interceptor (the gateway's role, Bedrock, the model); a `deny` line
+   names the reason; no line means the request did not reach the interceptor.
+
+A run that ends in an error before its verdict (it cannot sign in, or its
+lanes are not lanes) also reports Failure and is tried again by Lambda, as
+for the other canaries.
+
+**The books.** Each call the gateway admits writes an estimate on the canary
+user's counter, like any request, and no usage event follows by itself: the
+filter that sends one is in the application, which the canary does not use.
+So after each reply the canary sends the usage event itself, with the reply's
+id and its own token counts, `source` `CANARY`. The debit function settles
+the estimate at that amount within seconds and writes the ledger row
+(`source` `CANARY`, the lane, the model, billing group `unassigned`): the
+ledger holds what the canary's calls cost, as the bill does, so they are no
+reconciliation drift. They count in `SettledUSD` and `SettledCalls`: with
+three lanes, 72 calls and well under a cent a day. An estimate the canary
+could not close (the event could not be sent, the debit function is down, or
+a lane answered 200 with something that is not a reply) is refunded by the
+sweeper 15 to 20 minutes later, and adds 1 to `SweptEstimates` and its amount
+to `SweptEstimateUSD`; that is the same refund an aborted request gets, and
+the sweeper's alarm, which is on the function's errors, does not move. A lane
+refused before admission (401, 403 at the authorizer, 429) writes no estimate.
+
+The user's policy is the canary's, set again at each run: $100 a month and 60
+requests a minute. Its own traffic cannot reach either. Three lanes hourly
+are 2,232 calls in a 31-day month; at $100 each would have to cost $0.04,
+which with one-word prompts and at most 16 output tokens is an output rate
+above $2,500 per million tokens, and the counter starts again each month. At
+list price in `us-east-1` (2026-12) the three calls with the models above
+cost about $0.00003 an hour, $0.02 a month ([costs](COSTS.md#optional-metering-module-cost)).
 
 ### What the reconciliation compares
 
@@ -1272,8 +1377,10 @@ After deployment:
 5. activate and validate project cost-allocation tags if team attribution is
    required;
 6. subscribe a verified endpoint to the alert topic;
-7. verify block/capture canary metrics after their schedules run, and that
-   both `-canary-silent` alarms have returned to `OK`; and
+7. verify block/capture/served canary metrics after their schedules run, and
+   that the three `-canary-silent` alarms have returned to `OK` (a served
+   canary that reports Failure names the lane in its log:
+   [the served canary](#the-served-canary)); and
 8. test each enabled lane with non-sensitive prompts while inspecting ledger
    rows and reservations.
 
@@ -1293,7 +1400,7 @@ Also inspect:
 - pricing refresh status and coverage timestamp/error;
 - unpriced invocation/admission metrics;
 - OPEN estimate age/count;
-- block and capture canary datapoints; and
+- block, capture and served canary datapoints; and
 - reconciliation scope before interpreting drift.
 
 ### Redrive debit failures
