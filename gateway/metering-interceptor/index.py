@@ -36,8 +36,8 @@ Failure posture, by mode (docs/METERING.md, "Assurance and failure posture"):
             metered is refused, each cause with its own `Reason` on
             Metering/DenyDecisions (REFUSALS below); a path that names no
             lane and is not the models listing is one of them (`path`): what
-            the interceptor does not know how to meter is not forwarded,
-            whatever the gateway would do with it. The one exception is a
+            the interceptor does not know how to meter is not forwarded.
+            The one exception is a
             quota store that fails, on the read
             or on the admission write: the request is forwarded within a
             bounded grace budget (GRACE_REQUESTS per subject, per container,
@@ -49,8 +49,8 @@ Failure posture, by mode (docs/METERING.md, "Assurance and failure posture"):
             and counted with Mode=OBSERVE, and the request is forwarded (the
             runbook's G2 ramp).
 
-The models listing is answered here, never forwarded, and is the same in
-both modes.
+The models listing is answered here and never forwarded, in both modes: with
+the list, or with the `internal` answer if the list cannot be made.
 """
 
 import base64
@@ -803,8 +803,7 @@ def _handle(event):
         return _models_response(headers)
 
     # 3. any other path: not one this module meters, so not one it forwards.
-    # Decided on what the path is not; nothing here knows what a gateway
-    # would do with it.
+    # Decided on what the path is not, with no list of other paths.
     if lane is None:
         return _refuse("path", req, path)
 
@@ -920,10 +919,11 @@ def _handle(event):
 
 
 def _unhandled(event):
-    """What is answered when _handle raised: _refuse, for every request. One
-    on a lane, the models listing (its answer could not be made) and one whose
-    path cannot be read: `internal`. One on any other path: `path`, as when
-    nothing fails. Only the response phase is passed on."""
+    """What is answered when _handle raised. A request on a lane, or one whose
+    path cannot be read: _refuse as `internal`. One on any other path: _refuse
+    as `path`, as when nothing fails. The models listing, whose answer could
+    not be made: the `internal` answer in both modes, since the listing is
+    never forwarded. Only the response phase is passed on."""
     http = event.get("http") if isinstance(event, dict) else None
     http = http if isinstance(http, dict) else {}
     req = http.get("gatewayRequest")
@@ -932,8 +932,11 @@ def _unhandled(event):
     known = isinstance(path, str) and path != ""
     if http.get("gatewayResponse"):
         return _passthrough(req)
-    if known and _lane(path) is None and not _is_models(path):
-        return _refuse("path", req, path)
+    if known and _lane(path) is None:
+        if not _is_models(path):
+            return _refuse("path", req, path)
+        _refuse("internal", req, path)  # logged and counted; OBSERVE's forward is not used
+        return _refusal_response("internal")
     return _refuse("internal", req, path if known else "")
 
 

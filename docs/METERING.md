@@ -210,9 +210,10 @@ field of the interceptor's decision log line.
 | `internal` | Any other error in the interceptor (a stored policy value or a request field it cannot use, for example), or an event it cannot read | 500 `internal_error`, one fixed body with no error text |
 
 The model list (a path ending in `/models`) is answered by the interceptor
-itself in both modes, from the capability cache: it needs none of the above,
-is never refused for a quota or a missing token, and is not forwarded to a
-target.
+itself in both modes: it needs none of the above, is never refused for a
+quota or a missing token, and is not forwarded to a target. If the interceptor
+fails while making the list, the answer is the 500 of `internal` in both
+modes.
 
 #### A path outside the metered lanes
 
@@ -220,7 +221,9 @@ A path is read the same way for all of this: without its query string and
 fragment, without trailing slashes, in any letter case, by how it ends. What
 ends in `/chat/completions`, `/responses` or `/messages` is metered; what ends
 in `/models` is the model list; everything else is `path`, an event that
-carries no path included. The rule is written
+carries no path included. The interceptor is the gateway's one request
+interceptor, and the sample adds no MCP target to the gateway: if you add one,
+run OBSERVE first and read the `path` count, as below, before ENFORCE. The rule is written
 from what the module meters, not from a list of other paths: a request it has
 no estimate, counter or price for is not sent to a model under ENFORCE.
 
@@ -230,12 +233,12 @@ What the sample itself sends is inside that: Open WebUI's two connections
 refresher and the capture canary do not call the gateway's inference endpoint.
 
 **What changes for a deployment already in use.** A client of
-your own that calls the gateway's inference endpoint on another path (an
-embeddings call, a token count, a provider-native path) now gets 404
+your own that calls the gateway's inference endpoint on another path now gets 404
 `unsupported_path` in ENFORCE. To see whether you have one before it is
 refused, deploy with `--metering-mode observe` first: OBSERVE forwards those
 requests as they came and counts each on `Metering/DenyDecisions` with `Mode` =
-`OBSERVE` and `Reason` = `path`; the decision log line carries the path. A
+`OBSERVE` and `Reason` = `path`; the decision log line carries the path as it
+was received, up to 200 characters. A
 count of zero over a period that covers your clients' normal use means ENFORCE
 refuses nothing of theirs for this reason. With the module off (the default)
 nothing changes: the gateway's base interceptor is not touched.
@@ -966,8 +969,8 @@ until its manifest is cleaned up.
 | No metering table configured | ENFORCE refuses with 503; OBSERVE forwards and logs the decision | Availability of chat in ENFORCE without the table |
 | Body absent or not a JSON object, or the lane's output-token field not a positive integer | ENFORCE refuses with 400; OBSERVE forwards and logs the decision | Validation of the other fields inside a JSON object |
 | DynamoDB failure on the admission path (the read, or the write for a cause that is not one of its own conditions or a conflict with another write) | Requests pass within the grace budget (per user and per container) without an estimate: as they came after a failed read, as an admitted request is forwarded after a failed write; ENFORCE returns 503 after that container's budget is exhausted; OBSERVE keeps forwarding | Permanent fail-open or one account-wide grace count |
-| A path that is none of the three inference paths and is not the model list | ENFORCE refuses with 404 and forwards nothing; OBSERVE forwards the request as it came and logs the decision; both emit `DenyDecisions` with `Reason` = `path` | That OBSERVE limits what the gateway's inference endpoint serves, or anything about a caller that reaches a model by another route than this gateway |
-| Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text; OBSERVE forwards and logs the decision. An error while answering the model list is one of these | That the cause is visible to the caller; it is in the function's log |
+| A path that is none of the three inference paths and is not the model list | ENFORCE refuses with 404 and forwards nothing; OBSERVE forwards the request as it came and logs the decision; both emit `DenyDecisions` with `Reason` = `path` | That OBSERVE refuses anything |
+| Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text; OBSERVE forwards and logs the decision. An error while making the model list is answered 500 in both modes and never forwarded | That the cause is visible to the caller; it is in the function's log |
 | Pricing read, metric, or filter failure | Logs/signals and preserves chat, in both modes: a failed price read estimates the request at $0 | Complete accounting for the affected request |
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |
 | Block canary | Real Cognito auth (the canary client's `ADMIN_USER_PASSWORD_AUTH`, signed with the function's role) + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |

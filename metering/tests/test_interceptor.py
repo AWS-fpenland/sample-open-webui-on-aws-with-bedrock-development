@@ -614,9 +614,8 @@ def test_observe_forwards_on_an_unhandled_error_and_logs_the_decision(fail):
     {"http": {"gatewayRequest": {"path": None, "headers": "not-a-map", "body": None}}},
     {"http": {"gatewayRequest": {"path": "/v1/chat/completions", "headers": "not-a-map", "body": None}}},
     {"http": {"gatewayRequest": {"path": "/v1/chat/completions", "headers": {1: "x"}, "body": None}}},
-    {"http": {"gatewayRequest": {"path": "/v1/models", "headers": {1: "x"}, "body": None}}},
 ], ids=["no event", "no path and headers that are not a map", "headers are not a map",
-        "a header name is not a string", "the models listing with a header name that is not a string"])
+        "a header name is not a string"])
 def test_an_event_that_cannot_be_read_is_refused_in_enforce_and_forwarded_in_observe(event):
     """Nothing mocked: _handle itself raises on these."""
     mod = load_interceptor(FakeDdb())
@@ -645,20 +644,29 @@ def test_when_even_the_last_resort_fails_enforce_still_refuses():
     assert r == {"interceptorOutputVersion": "1.0", "http": {}}
 
 
-@pytest.mark.parametrize("path, reason, status", [
-    ("/v1/embeddings", "path", 404), ("/v1/models", "internal", 500),
-], ids=["a path in no lane", "the models listing"])
-def test_an_unhandled_error_off_the_lanes_is_refused_in_enforce_and_forwarded_in_observe(path, reason, status):
+def test_an_unhandled_error_on_a_path_in_no_lane_is_refused_in_enforce_and_forwarded_in_observe():
     mod = load_interceptor(FakeDdb())
-    ev = gw_event(path, {"model": "x", "input": "y"}, mint_jwt())
+    ev = gw_event("/v1/embeddings", {"model": "x", "input": "y"}, mint_jwt())
     with mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom")):
         r = mod.lambda_handler(ev, None)
-    assert _status(r) == status and "transformedGatewayRequest" not in r["http"]
-    assert _deny_reasons(mod) == [("ENFORCE", reason)]
+    assert _status(r) == 404 and "transformedGatewayRequest" not in r["http"]
+    assert _deny_reasons(mod) == [("ENFORCE", "path")]
     mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
     with mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom")):
         assert _forwarded_untouched(mod.lambda_handler(ev, None), ev)
-    assert _deny_reasons(mod) == [("OBSERVE", reason)]
+    assert _deny_reasons(mod) == [("OBSERVE", "path")]
+
+
+@pytest.mark.parametrize("mode", ["ENFORCE", "OBSERVE"])
+@pytest.mark.parametrize("path", ["/v1/models", "/v1/models/?a=b", "/openai/v1/Models"])
+def test_the_models_listing_is_not_forwarded_when_its_answer_cannot_be_made(path, mode):
+    mod = load_interceptor(FakeDdb(), enforce=mode)
+    for ev in (gw_event(path, {"model": "x"}, mint_jwt()), gw_event(path, None, None)):
+        with mock.patch.object(mod, "_models_response", side_effect=RuntimeError("boom")):
+            r = mod.lambda_handler(ev, None)
+        assert set(r["http"]) == {"transformedGatewayResponse"} and _status(r) == 500
+        assert _resp_body(r)["error"]["code"] == "internal_error"
+    assert _deny_reasons(mod) == [(mode, "internal")] * 2
 
 
 @pytest.mark.parametrize("mode", ["ENFORCE", "OBSERVE"])
@@ -1617,18 +1625,19 @@ def test_a_path_is_a_lane_or_the_models_listing_by_how_it_ends(form, listing, la
 
 
 def _every_path():
-    lanes = [_path_form(form, LANE_CASES[lane][0]) for lane in LANE_CASES for form in PATH_FORMS]
-    return lanes + MODELS_LISTING + NO_LANE
+    """(path, the lane it is expected on or None, whether it is expected to be the listing)"""
+    lanes = [(_path_form(form, LANE_CASES[lane][0]), lane, False) for lane in LANE_CASES for form in PATH_FORMS]
+    return lanes + [(p, None, True) for p in MODELS_LISTING] + [(p, None, False) for p in NO_LANE]
 
 
-@pytest.mark.parametrize("path", _every_path(), ids=repr)
-def test_in_enforce_only_a_metered_lane_request_is_forwarded(path):
+@pytest.mark.parametrize("path, lane, listing", _every_path(), ids=repr)
+def test_in_enforce_only_a_metered_lane_request_is_forwarded(path, lane, listing):
     """Every path is in a lane, is the models listing, or is refused; and of
     the three only the lane, once metered, hands the gateway a request."""
     ddb = FakeDdb()
     mod = load_interceptor(ddb)
     r = mod.lambda_handler(_event_with_path(path, mint_jwt()), None)
-    lane, listing = mod._lane(path), mod._is_models(path)
+    assert (mod._lane(path), mod._is_models(path)) == (lane, listing)
     if lane:
         assert set(r["http"]) == {"transformedGatewayRequest"}
         est, = _rows(ddb, "EST#")
