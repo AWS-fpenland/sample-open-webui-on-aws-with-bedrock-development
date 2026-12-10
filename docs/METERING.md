@@ -20,7 +20,10 @@ Enable it with `./deploy.sh --metering`. It is off by default.
 > This module is a **governance sample**, not an exact billing system or an
 > unconditional cost ceiling. In ENFORCE mode (the deploy default) an inference
 > request that cannot be metered is refused, so the metering table and the
-> user pool's signing-key URL must be reachable before traffic arrives.
+> user pool's signing-key URL must be reachable before traffic arrives. With
+> the module on, the gateway's inference endpoint serves the three metered
+> paths and the model list; in ENFORCE a request on any other path is refused
+> ([what that changes for a deployment already in use](#a-path-outside-the-metered-lanes)).
 > OBSERVE mode is the availability-first setting: it never refuses. Read the
 > enforcement contract and failure posture below before relying on a quota.
 
@@ -167,9 +170,11 @@ for every Open WebUI release and all three lanes.
 On the three inference paths (`/chat/completions`, `/responses`, `/messages`),
 ENFORCE mode forwards a request only after the steps above, with its estimate
 written; the one exception is the store-degradation grace in the limits table.
-One that cannot be metered is refused with an OpenAI-shaped JSON error. Only
-`quota`, `rate` and `contention` are answered 429; the other answers do not
-say what failed. The cause is the `Reason`
+One that cannot be metered is refused with an OpenAI-shaped JSON error, and
+so is a request on a path that is none of the three and is not the model list
+(`path` below). Only `quota`, `rate` and `contention` are answered 429; of the
+other answers only `path`, `body` and `output_tokens` say what was wrong with
+the request. The cause is the `Reason`
 dimension of the `Metering/DenyDecisions` metric (with `Mode`) and the `reason`
 field of the interceptor's decision log line.
 
@@ -185,12 +190,64 @@ field of the interceptor's decision log line.
 | `key_fetch` | The signing keys were needed and could not be read from `JWKS_URL` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `no_table` | The interceptor has no `TABLE` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `store` | The read of the quota state, or the admission write, fails for a cause that is not one of its own conditions or a conflict with another write, and the container's grace for that user is spent | 503 `metering_unavailable`, `Retry-After: 60` |
+| `path` | The path names none of the three inference paths and is not the model list. Decided before the token, the body or the table is read | 404 `unsupported_path` (an MCP request: a JSON-RPC error, see below) |
 | `body` | The body is absent or is not a JSON object | 400 `invalid_request_body` |
 | `output_tokens` | The lane's output-token field is present and is not a positive integer (negative, zero, a fraction, text, a boolean, a list) | 400 `invalid_output_tokens` |
 | `internal` | Any other error in the interceptor (a stored policy value or a request field it cannot use, for example), or an event it cannot read | 500 `internal_error`, one fixed body with no error text |
 
-The model list and every other path are served as before in both modes: they
-need none of the above and are never refused.
+The model list (a path ending in `/models`) is answered by the interceptor
+itself in both modes: it needs none of the above, is never refused for a
+quota or a missing token, and is not forwarded to a target. If the interceptor
+fails while making the list, the answer is the 500 of `internal` in both
+modes.
+
+#### A path outside the metered lanes
+
+A path is read the same way for all of this: without its query string and
+fragment, without trailing slashes, in any letter case, by how it ends. What
+ends in `/chat/completions`, `/responses` or `/messages` is metered; what ends
+in `/models` is the model list; everything else is `path`, an event that
+carries no path included. The rule is written
+from what the module meters, not from a list of other paths: a request it has
+no estimate, counter or price for is not sent to a model under ENFORCE.
+
+**An MCP request.** The interceptor is the gateway's one request interceptor,
+and the sample adds no MCP target to the gateway. If you add one, the gateway
+hands each MCP request (`POST /mcp`) to the interceptor too. It is on no
+metered lane, so it is decided as `path` and counted like any other, with
+`/mcp` as the path of its decision line; the answer is in the form the gateway
+takes for an MCP request:
+
+| Mode | What an MCP request gets |
+|---|---|
+| OBSERVE | Passed on to the gateway's MCP targets unchanged. |
+| ENFORCE | Not passed on. The caller gets a JSON-RPC error response with the request's `id` (HTTP status 200, error code `-32600`, the `unsupported_path` message, and under `error.data` the `type` `invalid_request_error` and the `code` `unsupported_path`). The `id` is `null` for a request that carries none: a notification, or a batch, which gets one error. |
+| Module off (the default) | Passed on unchanged by the base interceptor. |
+
+An interceptor error on an MCP request is answered in the same form: `path`
+as above, or, if that cannot be made either, a JSON-RPC error with code
+`-32603` and the fixed `internal_error` text in ENFORCE, and the request
+passed on in OBSERVE. If the gateway also calls the interceptor for the
+response, the response is passed on unchanged in both modes.
+
+The module does not meter tool calls. A deployment that wants MCP tools while
+ENFORCE is on puts them on a gateway of their own, without this interceptor.
+
+What the sample itself sends is inside that: Open WebUI's two connections
+(`/v1/models`, `/v1/chat/completions`, `/v1/responses`), the Anthropic pipe
+(`/v1/messages`) and the block canary (`/v1/chat/completions`). The model
+refresher and the capture canary do not call the gateway's inference endpoint.
+
+**What changes for a deployment already in use.** A client of
+your own that calls the gateway's inference endpoint on another path now gets 404
+`unsupported_path` in ENFORCE. To see whether you have one before it is
+refused, deploy with `--metering-mode observe` first: OBSERVE forwards those
+requests as they came and counts each on `Metering/DenyDecisions` with `Mode` =
+`OBSERVE` and `Reason` = `path`; the decision log line carries the path as it
+was received, up to 200 characters. A
+count of zero over a period that covers your clients' normal use means ENFORCE
+refuses nothing of theirs for this reason. With the module off (the default)
+nothing changes: the gateway's base interceptor is not touched.
 
 Before ENFORCE takes traffic, the metering table must exist and the interceptor
 must be able to read the user pool's signing keys over HTTPS. The stacks this
@@ -918,7 +975,8 @@ until its manifest is cleaned up.
 | No metering table configured | ENFORCE refuses with 503; OBSERVE forwards and logs the decision | Availability of chat in ENFORCE without the table |
 | Body absent or not a JSON object, or the lane's output-token field not a positive integer | ENFORCE refuses with 400; OBSERVE forwards and logs the decision | Validation of the other fields inside a JSON object |
 | DynamoDB failure on the admission path (the read, or the write for a cause that is not one of its own conditions or a conflict with another write) | Requests pass within the grace budget (per user and per container) without an estimate: as they came after a failed read, as an admitted request is forwarded after a failed write; ENFORCE returns 503 after that container's budget is exhausted; OBSERVE keeps forwarding | Permanent fail-open or one account-wide grace count |
-| Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text; OBSERVE forwards and logs the decision | That the cause is visible to the caller; it is in the function's log |
+| A path that is none of the three inference paths and is not the model list, an MCP request included | ENFORCE refuses with 404 (an MCP request: with a JSON-RPC error, [above](#a-path-outside-the-metered-lanes)) and forwards nothing; OBSERVE forwards the request as it came and logs the decision; both emit `DenyDecisions` with `Reason` = `path` | That OBSERVE refuses anything |
+| Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text (an MCP request: decided as `path`, [above](#a-path-outside-the-metered-lanes)); OBSERVE forwards and logs the decision. An error while making the model list is answered 500 in both modes and never forwarded | That the cause is visible to the caller; it is in the function's log |
 | Pricing read, metric, or filter failure | Logs/signals and preserves chat, in both modes: a failed price read estimates the request at $0 | Complete accounting for the affected request |
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |
 | Block canary | Real Cognito auth (the canary client's `ADMIN_USER_PASSWORD_AUTH`, signed with the function's role) + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |
@@ -937,7 +995,7 @@ one stray answer does not notify, and a missing setting or signing keys out of
 reach refuse every request, so a single person using chat reaches it. What it
 does not see: a store failure while each user stays within the grace budget
 (those requests are forwarded unmetered and counted on `DegradedChecks` with
-`Reason` = `store`, and are refused only past the budget), and the 500 of the
+`Reason` = `store`, and are refused only past the budget), and the answer of the
 last resort, when the interceptor's own error handling fails (counted on
 `DegradedChecks` with `Reason` = `outer`). A store failure within the grace
 budget is not silent when it lasts: the block canary fails within the hour,
@@ -948,8 +1006,8 @@ over its limit, so its request is refused on the read, before any write), and
 a failure that comes and goes; **Module health** shows both on the `store`
 line of degraded checks. A period with no such refusal does
 not breach, and OBSERVE, which refuses nothing, never raises it. The refusals
-that are the caller's (`quota`, `rate`, `contention`, the 401 reasons, `body`,
-`output_tokens`) have no alarm, and neither has `DegradedChecks`.
+that are the caller's (`quota`, `rate`, `contention`, the 401 reasons, `path`,
+`body`, `output_tokens`) have no alarm, and neither has `DegradedChecks`.
 
 `DenyDecisions` (dimensions `Mode` and `Reason`) and `DegradedChecks`
 (dimension `Reason`: `store`, a quota read or admission write that failed;
