@@ -101,7 +101,7 @@ describe('the data layer, as deployed by default', () => {
     }
   });
 
-  test('the upload bucket keeps an object's earlier versions 35 days, whatever its key', () => {
+  test('the upload bucket keeps earlier versions of an object 35 days, whatever its key', () => {
     const bucket = only(data, 'AWS::S3::Bucket');
     expect(bucket.VersioningConfiguration).toEqual({ Status: 'Enabled' });
     const expiring = (bucket.LifecycleConfiguration.Rules as any[]).filter((r) => r.NoncurrentVersionExpiration);
