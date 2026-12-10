@@ -23,6 +23,12 @@ per request (docs/METERING.md, "Enforcement contract"):
                             5. else: clamp per-lane max tokens, force
                                stream_options.include_usage (chat lane), inject
                                the per-team attribution header, forward
+
+A request on a lane is forwarded asking for the standard service tier, the
+one it is counted at, in both modes and on every way out that forwards it: a
+body `service_tier` that names anything else is taken out before step 1
+(_hold_tier), logged and counted (Metering/TierRewrites). It is rewritten,
+never refused.
   anything else           → refused (ENFORCE), forwarded and counted (OBSERVE)
 
 The lane (chat completions, responses, messages) is read from the path once,
@@ -148,6 +154,17 @@ PRICING_CACHE_TTL = int(os.environ.get("PRICING_CACHE_TTL", str(_SHARED_PRICING_
 
 # The three metered lanes, as the EST row's `lane` names them.
 LANES = ("chat/completions", "responses", "messages")
+# The body field that asks for a service tier, the same name on the three
+# lanes, and per lane the values of it that ask for the standard tier. A
+# request without the field is served at standard, so any other value is
+# answered by taking the field out (_hold_tier): that is the one form of
+# "standard" every model on a lane accepts.
+TIER_FIELD = "service_tier"
+STANDARD_TIER = {
+    "chat/completions": ("default",),
+    "responses": ("default",),
+    "messages": ("standard_only",),
+}
 # Tries of the admission transaction for one request: the first, and one more
 # each time another write to the same counter got in between. Before a try
 # that follows a transaction conflict it waits a random time up to
@@ -770,6 +787,33 @@ def _mutate_request(parsed: dict, lane: str, out_tokens: int) -> dict:
     return parsed
 
 
+def _hold_tier(req: dict, lane: str, path) -> tuple[dict, str | None]:
+    """The request as it is forwarded on any way out, and the tier it asked
+    for when that was not standard (else None).
+
+    A JSON-object body that carries TIER_FIELD is re-encoded from what was
+    read here, so the field forwarded is the one this function judged. A
+    value that is not one of the lane's STANDARD_TIER names (another tier, a
+    name not known here, or not a string) is taken out, which asks for
+    standard; each one is logged and counted, in both modes. Any other body
+    is returned untouched: it names no tier, or it is not one a model takes
+    (the `body` refusal answers it)."""
+    parsed, was_b64 = _decode_body(req.get("body"))
+    if not isinstance(parsed, dict) or TIER_FIELD not in parsed:
+        return req, None
+    value = parsed[TIER_FIELD]
+    asked = None
+    if not (isinstance(value, str) and value in STANDARD_TIER[lane]):
+        del parsed[TIER_FIELD]
+        asked = (value if isinstance(value, str) else type(value).__name__)[:40]
+        log.info(json.dumps({
+            "decision": "tier_rewrite", "mode": ENFORCE_MODE, "lane": lane,
+            "asked": asked, "forwarded": "standard", "path": str(path)[:200],
+        }))
+        _metric("TierRewrites", dims={"Mode": ENFORCE_MODE, "Lane": lane})
+    return {**req, "body": _encode_body(parsed, was_b64)}, asked
+
+
 def _project_header(lane: str, claims: dict) -> dict:
     if not PROJECT_MAP:
         return {}
@@ -806,6 +850,10 @@ def _handle(event):
     # Decided on what the path is not, with no list of other paths.
     if lane is None:
         return _refuse("path", req, path)
+
+    # a lane's request asks for the standard tier from here on, whichever
+    # way it leaves (admitted, forwarded by OBSERVE, forwarded in grace)
+    req, tier_asked = _hold_tier(req, lane, path)
 
     # 4. inference: identity → table → body → quota → mutate-and-forward.
     # Each step that cannot be taken is a refusal of its own (_refuse).
@@ -904,6 +952,8 @@ def _handle(event):
         "decision": "allow" if allowed else "deny", "mode": ENFORCE_MODE, "sub": sub, "path": path,
         "est_usd": est_usd, "groups": groups[:5],
     }
+    if tier_asked is not None:
+        entry["tier_asked"] = tier_asked  # with the subject; forwarded as standard
     if not allowed:
         entry["reason"] = "rate" if rate else "quota"
     log.info(json.dumps(entry))
@@ -937,6 +987,11 @@ def _unhandled(event):
             return _refuse("path", req, path)
         _refuse("internal", req, path)  # logged and counted; OBSERVE's forward is not used
         return _refusal_response("internal")
+    if known and ENFORCE_MODE != "ENFORCE":
+        try:  # OBSERVE forwards it: asking for standard, if that much can be done
+            req, _ = _hold_tier(req, _lane(path), path)
+        except Exception:  # noqa: BLE001 - what failed in _handle may fail here; forwarded as it came
+            pass
     return _refuse("internal", req, path if known else "")
 
 
