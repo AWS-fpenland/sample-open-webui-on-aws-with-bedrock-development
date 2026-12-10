@@ -257,8 +257,9 @@ environment has its prefix in the stack's name.
     --output text
   ```
 
-  `InferenceTarget` in the answer: the hand-over is done, with or without
-  `MantleTarget` beside it. Deploy this release. Its update removes
+  `InferenceTarget` in the answer with the status `CREATE_COMPLETE` or
+  `UPDATE_COMPLETE`: the hand-over is done, with or without `MantleTarget`
+  beside it. Deploy this release. Its update removes
   `MantleTarget`, the function behind it, and their roles, and does not
   touch the target: same ID, `READY` throughout.
 

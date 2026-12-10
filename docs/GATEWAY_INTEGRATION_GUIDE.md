@@ -265,8 +265,13 @@ or the role's `bedrock-agentcore` statement.
 - **A deployment that has `InferenceTarget` already** loses the custom
   resource, its provider, the function, and their roles at the first update
   to this release. The target is not touched: it keeps its ID and stays
-  `READY`. The custom resource's delete makes no call, because its target
-  went at the hand-over.
+  `READY`. The custom resource's delete, answered by the hand-over
+  release's function, makes one `DeleteGatewayTarget` call on the earlier
+  target's ID. That target went at the hand-over, so the answer is
+  `ResourceNotFoundException`, which the function takes as done; CloudTrail
+  shows the call. `InferenceTarget` is not called. A stack first created at
+  the hand-over release never had an earlier target, and its delete makes no
+  call.
 - **A deployment that still has the custom resource's target must deploy the
   hand-over release first.** Deployed over it, this release's create of
   `InferenceTarget` finds the name `bedrock` in use (`CREATE_FAILED`,

@@ -51,7 +51,9 @@ const INFERENCE_TARGET_NAME = 'bedrock';
  *    guarantee.
  *  - The bedrock-mantle inference *target* is CloudFormation's own type
  *    (AWS::BedrockAgentCore::GatewayTarget): the deployment's credentials
- *    create, update and delete it, and no function of this stack does.
+ *    create and delete it, and no function of this stack does. With
+ *    enableModelRefresh on, the refresher updates it (UpdateGatewayTarget);
+ *    no other function holds a *GatewayTarget action.
  */
 export class GatewayStack extends cdk.Stack {
   public readonly gatewayUrl: string;
