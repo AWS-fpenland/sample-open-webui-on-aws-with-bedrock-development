@@ -280,7 +280,8 @@ export class DataStack extends cdk.Stack {
       // or fewer, as cache.t3.micro is, the ElastiCache guide says to watch
       // CPUUtilization, and to set the threshold at 90 % of ONE core because
       // Redis runs its commands on one thread: 90 / 2 = 45 %. Fifteen
-      // minutes, so that the daily snapshot's copy does not notify. A node
+      // minutes, so that a daily snapshot's copy, where one is taken, does
+      // not notify. A node
       // type with more vCPUs wants EngineCPUUtilization at 90 instead.
       new cloudwatch.Alarm(this, `CacheCpuAlarm${node}`, {
         alarmName: `${alarmPrefix}-cache-cpu${suffix}`,

@@ -264,9 +264,12 @@ Know these before you change them:
   alone fail the Data stack's update, which rolls back: ElastiCache answers
   "Must specify both SnapshotRetentionLimit and SnapshottingClusterId to
   turn on snapshots". Give it the node as well, `redisSnapshotNode`. The
-  node's id is the replication group's id and `-001`; read both from the
-  deployment (the stack is `OpenWebUI-Data`, or `OpenWebUI-Dev-Data` and
-  `OpenWebUI-Prod-Data` for a named environment):
+  node's id is the replication group's id and `-001`. The commands below
+  print the group's nodes under `MemberClusters` (the stack is
+  `OpenWebUI-Data`, or `OpenWebUI-Dev-Data` and `OpenWebUI-Prod-Data` for a
+  named environment). A node belongs to one deployment: for a named
+  environment use its own key, `devRedisSnapshotNode` or
+  `prodRedisSnapshotNode`.
 
   ```bash
   GROUP=$(aws cloudformation describe-stack-resources --stack-name OpenWebUI-Data \

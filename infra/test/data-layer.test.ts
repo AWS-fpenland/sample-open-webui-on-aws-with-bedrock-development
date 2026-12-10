@@ -193,6 +193,9 @@ describe('what each setting takes (lib/data-settings.ts)', () => {
       redisFailover: false,
     });
     expect(checkedDataSettings({})).toEqual(DATA_SETTING_DEFAULTS);
+    // toEqual takes a missing key for an undefined one: the node is held by itself.
+    expect(checkedDataSettings({}).redisSnapshotNode).toBeUndefined();
+    expect(checkedDataSettings({ redisSnapshotRetentionDays: 5 }).redisSnapshotNode).toBeUndefined();
     expect(checkedDataSettings({
       auroraBackupRetentionDays: '', redisSnapshotRetentionDays: null, redisSnapshotNode: '',
       redisFailover: undefined,
@@ -219,6 +222,7 @@ describe('what each setting takes (lib/data-settings.ts)', () => {
     'abcdefghij_001',
     'abcdefghij 001',
     ' abcdefghij-001',
+    ' ',
     'abcdefghij-001\n',
     `a${'b'.repeat(50)}`,
     'arn:aws:elasticache:us-east-1:123456789012:cluster:abcdefghij-001',
