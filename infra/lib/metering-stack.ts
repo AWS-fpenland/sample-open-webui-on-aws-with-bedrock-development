@@ -126,8 +126,8 @@ export class MeteringStack extends cdk.Stack {
       // docs/METERING.md, "The table outlives the stack".
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       deletionProtection: true,
-      // Any second of the last 35 days can be restored, the longest window
-      // the service keeps.
+      // A restore can reach back 35 days, the longest window the service
+      // keeps.
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true, recoveryPeriodInDays: 35 },
     });
     // Sweeper lookup: OPEN estimates older than the max stream duration.

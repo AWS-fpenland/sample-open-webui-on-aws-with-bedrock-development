@@ -97,7 +97,7 @@ describe('what the metering stack must not lose', () => {
     expect(table.DeletionPolicy).toBe('Retain');
     expect(table.UpdateReplacePolicy).toBe('Retain');
     expect(table.Properties.DeletionProtectionEnabled).toBe(true);
-    // Any second of the last 35 days can be restored.
+    // A restore can reach back 35 days.
     expect(table.Properties.PointInTimeRecoverySpecification).toEqual({
       PointInTimeRecoveryEnabled: true,
       RecoveryPeriodInDays: 35,

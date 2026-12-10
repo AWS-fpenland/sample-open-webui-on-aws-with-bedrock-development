@@ -254,13 +254,16 @@ replace them, and each has a second guard:
 
 | Store | Stack | What keeps it |
 |---|---|---|
-| Aurora cluster | Data | Automated backups (the setting above), deletion protection, encrypted storage. |
+| Aurora cluster | Data | Automated backups (the setting above), deletion protection (off with `--environment dev`), encrypted storage. |
 | Upload bucket | Data | Versioning: an overwritten or deleted object's earlier versions stay 35 days, then expire. |
 | Cognito user pool | Auth | Deletion protection. The feature plan is Essentials, written in the template. |
 | Metering table (with `--metering`) | Metering | Point-in-time recovery over 35 days, deletion protection ([The table outlives the stack](METERING.md#the-table-outlives-the-stack)). |
 
 A deployment made before these were set gets them on its next deploy, as
-updates in place: no store is replaced. To delete a pool or a table you
+updates in place: no store is replaced. A pool that was on the Lite feature
+plan moves to Essentials with that deploy, which is priced per active user
+([Cognito pricing](https://aws.amazon.com/cognito/pricing/)); a pool this
+sample created is on Essentials already. To delete a pool or a table you
 first turn its deletion protection off yourself.
 
 Know these before you change the settings:
