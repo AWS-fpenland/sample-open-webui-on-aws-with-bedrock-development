@@ -12,6 +12,8 @@ import { GatewayStack } from '../lib/gateway-stack';
 import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
 import { absent, checkedDataSettings } from '../lib/data-settings';
+import { checkedAuthSettings } from '../lib/auth-settings';
+import { checkedAdminApiSettings } from '../lib/admin-api-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
@@ -193,7 +195,13 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
 });
 dataStack.addDependency(networkStack);
 
-// Auth Stack
+// Auth Stack. `passwordMinLength` and `mfa` (lib/auth-settings.ts) are this
+// deployment's own, read like the data layer's settings; neither given, the
+// pool is what it was.
+const authSettings = checkedAuthSettings(
+  { passwordMinLength: getDataSetting('passwordMinLength'), mfa: getDataSetting('mfa') },
+  { metering: meteringEnabled },
+);
 const authStack = new AuthStack(app, `${prefix}Auth`, {
   env,
   callbackUrls: effectiveAppUrl
@@ -205,6 +213,8 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
   cognitoDomainPrefix,
   selfSignUp,
   appClientIdentityProviders,
+  passwordMinLength: authSettings.passwordMinLength,
+  mfa: authSettings.mfa,
   environmentPrefix: envConfig?.environment,
 });
 
@@ -230,6 +240,12 @@ if (!effectiveAppUrl) {
 // metering bus/table.
 let meteringStack: MeteringStack | undefined;
 if (meteringEnabled) {
+  // The admin API's request limits (lib/admin-api-settings.ts), this
+  // deployment's own like the settings above.
+  const adminApiSettings = checkedAdminApiSettings({
+    adminApiRateLimit: getDataSetting('adminApiRateLimit'),
+    adminApiBurstLimit: getDataSetting('adminApiBurstLimit'),
+  });
   meteringStack = new MeteringStack(app, `${prefix}Metering`, {
     env,
     userPool: authStack.userPool,
@@ -239,6 +255,8 @@ if (meteringEnabled) {
     gatewayInferenceUrl: gatewayStack.gatewayInferenceUrl,
     userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
     environmentPrefix: envConfig?.environment,
+    adminApiRateLimit: adminApiSettings.adminApiRateLimit,
+    adminApiBurstLimit: adminApiSettings.adminApiBurstLimit,
   });
   meteringStack.addDependency(gatewayStack);
 }
