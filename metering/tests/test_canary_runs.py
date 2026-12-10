@@ -319,6 +319,18 @@ def test_block_canary_still_reports_a_gateway_that_admits_on_its_second_run(monk
     assert metrics == ["BlockCanaryOK", "BlockCanaryFailure"]
 
 
+def test_a_block_canary_the_gateway_refuses_for_its_groups_reports_once_and_is_not_a_failed_run(monkeypatch):
+    """The gateway's group check answers 403: a verdict, so Lambda does not try the run again."""
+    canary, table, metrics = _load(monkeypatch, "block")
+    monkeypatch.setattr(
+        canary, "_chat", lambda token, url: (403, {"error": {"code": "insufficient_scope"}})
+    )
+
+    canary.handler({}, None)
+
+    assert metrics == ["BlockCanaryFailure"]
+
+
 def test_capture_canary_reports_ok_on_its_second_run(monkeypatch):
     canary, table, metrics = _load(monkeypatch, "capture")
     window = canary.time.strftime("%Y-%m", canary.time.gmtime())

@@ -18,6 +18,8 @@ export const METERING_CANARY_GROUP = 'metering-canary';
 
 /** What the gateway takes as a claim match value. */
 const GROUP_NAME = /^[A-Za-z0-9_.:\/-]+$/;
+/** The pattern as CloudFormation's reference and the README write it. */
+const GROUP_NAME_SHOWN = '^[A-Za-z0-9_.:/-]+$';
 
 /** Open WebUI roles that open the application to an account in no group. */
 const ROLES_WITH_ACCESS = ['user', 'admin'];
@@ -40,8 +42,9 @@ export function checkedGatewaySettings(raw: { gatewayGroupCheck?: unknown }): Ga
 /**
  * The groups the gateway permits: `OAUTH_ALLOWED_ROLES` of
  * config/app-settings.json, split on commas as Open WebUI splits it, and the
- * canary's group when metering is on. One source: the list the application
- * takes a role from is the list the gateway lets through.
+ * canary's group when metering is on. The gateway takes no list of its own:
+ * the Compute stack's value is held equal to this file's by
+ * test/deploy-by-cloudformation.test.ts and test/sign-in-surface.test.ts.
  */
 export function permittedGroups(metering: boolean, settings: AppSettings = loadAppSettings()): string[] {
   const roles = settings.setByStack?.OAUTH_ALLOWED_ROLES;
@@ -56,7 +59,7 @@ export function permittedGroups(metering: boolean, settings: AppSettings = loadA
     if (!GROUP_NAME.test(name)) {
       throw new Error(
         `config/app-settings.json: OAUTH_ALLOWED_ROLES names the group ${JSON.stringify(name)}, `
-        + `which the gateway's group check cannot match: a name must fit ${GROUP_NAME.source}. `
+        + `which the gateway's group check cannot match: a name must fit ${GROUP_NAME_SHOWN}. `
         + 'Rename the group, or turn the check off (gatewayGroupCheck=off).',
       );
     }

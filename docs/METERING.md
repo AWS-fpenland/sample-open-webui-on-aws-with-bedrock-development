@@ -1049,7 +1049,7 @@ with the canary app client. The gateway's group check lets that group through
 it is not one of the application's role groups and not a cost-center group of
 `config/metering-groups.json`, so the canary users have no role in the
 application and attribute to `unassigned`. Do not take the users out of the
-group or delete it: the block canary's next run puts its user back, and
+group or delete it: each canary's next run puts its user back, and
 without the group the run fails before it signs in. The canary functions'
 roles hold `cognito-idp:AdminAddUserToGroup` on the pool for this; Cognito has
 no narrower resource for it than the pool.

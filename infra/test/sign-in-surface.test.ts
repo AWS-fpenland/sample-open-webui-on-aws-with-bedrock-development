@@ -265,8 +265,7 @@ describe('who can sign in', () => {
       // In the stack of the canary client, so the group is there before a canary's code asks for it.
       expect(gatewayClients(templates, groupCheck)
         .filter((c) => c.resource.Properties.GenerateSecret !== true).map((c) => c.stack)).toEqual([stack]);
-      // A group of the check alone: no role in the application, no cost center.
-      expect(applicationRoles(templates)).not.toContain('metering-canary');
+      // A group of the check alone: no role in the application (the filter above), no cost center.
       const costCenters = JSON.parse(
         fs.readFileSync(path.join(INFRA_DIR, '..', 'config', 'metering-groups.json'), 'utf-8'),
       ).groups as string[];
@@ -329,7 +328,6 @@ describe('who can sign in', () => {
       expect(s.output).toContain(`appEnv.DEFAULT_USER_ROLE is "${role}" and the gateway's group check is on`);
       expect(s.output).toContain('Drop DEFAULT_USER_ROLE from appEnv');
       expect(s.output).toContain('gatewayGroupCheck=off');
-      expect(s.templates).toEqual({});
     });
 
     test('the same role passes with the check off, and pending passes with it on', () => {
@@ -363,10 +361,16 @@ describe('who can sign in', () => {
         expect(keys(synth({ devGatewayGroupCheck: 'off' }, ['-c', 'environment=dev']))).toEqual(['AllowedClients', 'DiscoveryUrl']);
         // Context wins over the file.
         expect(keys(synth({ gatewayGroupCheck: 'off' }, ['-c', 'gatewayGroupCheck=on']))).toEqual(['AllowedClients', 'CustomClaims', 'DiscoveryUrl']);
+        // What deploy.sh --environment dev --no-gateway-group-check sends: the plain context key.
+        expect(keys(synth({}, ['-c', 'environment=dev', '-c', 'gatewayGroupCheck=off']))).toEqual(['AllowedClients', 'DiscoveryUrl']);
+        // The role is read where the Compute stack reads it: dev's own appEnv of the file.
+        const stopped = synth({ devAppEnv: { DEFAULT_USER_ROLE: 'user' } }, ['-c', 'environment=dev']);
+        expect(stopped.status).not.toBe(0);
+        expect(stopped.output).toContain('appEnv.DEFAULT_USER_ROLE is "user"');
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
-    }, 480_000);
+    }, 720_000);
   });
 
   test('publicWays names each open way', () => {

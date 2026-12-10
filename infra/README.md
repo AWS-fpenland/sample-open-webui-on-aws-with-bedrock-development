@@ -122,12 +122,19 @@ Provenance differs for a custom registry. See the
   task storage.
 - Redis TLS and the Redis WebSocket manager share Socket.IO state across tasks.
 - Cognito group claims drive Open WebUI role/group synchronization.
-- The gateway validates the user's JWT; its execution role invokes Mantle.
+- The gateway validates the user's JWT and, with `gatewayGroupCheck` on,
+  refuses a token whose `cognito:groups` holds none of `OAUTH_ALLOWED_ROLES`
+  (with metering, also the canaries' group `metering-canary`); its execution
+  role invokes Mantle.
 - Every app client the gateway trusts is one only the deployment can sign in
   through: the application client needs its secret, and the metering canary
   client offers only `ADMIN_USER_PASSWORD_AUTH` (an IAM-authorized call) with
   Managed Login off. `test/sign-in-surface.test.ts` holds this on the
   synthesized templates.
+- The two canary functions' roles hold `cognito-idp:AdminAddUserToGroup` on
+  the pool, to put their own user in `metering-canary` at each run. Cognito
+  has no narrower resource: the roles can put any user of the pool in any
+  group.
 - Metering wiring is conditional. With `metering=off`, no Metering stack or
   metering runtime assets/environment are synthesized.
 

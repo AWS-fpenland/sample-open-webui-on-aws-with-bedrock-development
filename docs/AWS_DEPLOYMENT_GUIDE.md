@@ -427,8 +427,8 @@ sign-up link. The pool creates `admin`, `user`, `power-users`, and
 The gateway checks the groups too. Its authorizer refuses a token whose
 `cognito:groups` claim holds none of the application's role groups
 (`OAUTH_ALLOWED_ROLES` in
-[`config/app-settings.json`](../config/app-settings.json): the same list, read
-from the same place), with HTTP 403 and `insufficient_scope`. The
+[`config/app-settings.json`](../config/app-settings.json): the list the
+application takes a role from), with HTTP 403 and `insufficient_scope`. The
 application's role and the gateway's check are two things. The role is what
 the application keeps in its database; the check reads the groups in the
 token of each model request. So an account that has a role in the application
@@ -1101,7 +1101,7 @@ the same way:
 
 ```bash
 ./deploy.sh --profile YOUR_PROFILE --region us-east-1
-# retain --metering, --self-signup, --waf and --environment when the deployment uses them
+# retain --metering, --self-signup, --waf, --no-gateway-group-check and --environment when the deployment uses them
 ```
 
 `cdk deploy` registers the new task definition and rolls the service. There is
@@ -1213,11 +1213,14 @@ refreshed. Do not depend on account creation order.
    answers a token in no permitted group with HTTP 403, `insufficient_scope`
    in the body and in `WWW-Authenticate`
    (`Bearer error="insufficient_scope", error_description="Authorization denied"`),
-   before any model is listed. The account can be an administrator in the
-   application and still be that case
+   so the two gateway connections list nothing. The Claude models can still
+   be listed, because the pipe reads the catalog with the task role, and each
+   request to one fails with the same 403. The account can be an
+   administrator in the application and still be that case
    ([Review registration and groups](#4-review-registration-and-groups)). Add
    it to a permitted group; its models come back when its access token is
-   refreshed, 60 minutes at most, or at a new sign-in.
+   refreshed, 60 minutes at most, or at a new sign-in (verify the refresh on
+   the Open WebUI version you run, as that section says).
 2. Check the seeder output in `/ecs/open-webui` logs.
 3. Confirm `gw`, `gwr`, and the global Claude pipe are present.
 4. Confirm the capability snapshot matches the target region/account.

@@ -63,7 +63,7 @@ describe('the permitted groups', () => {
   ])('%s stops the synthesis and the message says which name and why', (_case, roles, name) => {
     expect(() => permittedGroups(false, settings(roles))).toThrow(
       `OAUTH_ALLOWED_ROLES names the group ${JSON.stringify(name)}, which the gateway's group check cannot match: `
-      + 'a name must fit ^[A-Za-z0-9_.:\\/-]+$. Rename the group, or turn the check off (gatewayGroupCheck=off).',
+      + 'a name must fit ^[A-Za-z0-9_.:/-]+$. Rename the group, or turn the check off (gatewayGroupCheck=off).',
     );
   });
 

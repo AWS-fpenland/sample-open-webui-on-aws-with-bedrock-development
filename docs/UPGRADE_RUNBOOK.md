@@ -234,7 +234,7 @@ command/feature flags.
 ```bash
 OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui@sha256:PREVIOUS_DIGEST
 ./deploy.sh --profile YOUR_PROFILE --region us-east-1
-# include --metering, --self-signup and --waf when applicable
+# include --metering, --self-signup, --waf and --no-gateway-group-check when applicable
 ```
 
 Then repeat the validation checklist. If the prior application cannot use the
@@ -312,7 +312,9 @@ account of the deployment is such an account if nobody put it in `admin`.
 permitted group.**
 
 - With metering on, the interceptor's log has each caller's groups: every
-  request it decides writes one line with `sub` and `groups`. In CloudWatch
+  inference request it lets through or holds to its budget writes one line
+  with `sub` and `groups` (a model listing writes none, and the line of a
+  request refused before the budget has no `groups`). In CloudWatch
   Logs Insights, on the log group
   `/aws/lambda/open-webui-gw-metering-interceptor`
   (`/aws/lambda/dev-open-webui-gw-metering-interceptor`, `…/prod-…` for a
@@ -321,7 +323,7 @@ permitted group.**
 
   ```
   fields @timestamp, @message
-  | filter @message like /"decision"/
+  | filter @message like /"decision"/ and @message like /"groups"/
   | parse @message /"sub": "(?<caller>[^"]+)"/
   | parse @message /"groups": \[(?<groups>[^\]]*)\]/
   | stats count(*) as requests, max(@timestamp) as last_request, latest(groups) as latest_groups by caller
@@ -361,9 +363,8 @@ canary's user in the group. A block-canary run that starts between the two
 updates is refused by the gateway (403), reports `BlockCanaryFailure`, and
 the alarm `…-metering-block-canary` goes to `ALARM` for that hour's period.
 The canary runs once an hour, so at most one scheduled run falls between the
-two updates of a deploy that goes through (its retries, one and three
-minutes later, report again if the Metering stack's update has not finished
-by then). If the deploy stops between the two stacks, every hourly run fails
+two updates of a deploy that goes through; a refused run reports once and is
+not tried again. If the deploy stops between the two stacks, every hourly run fails
 until the Metering stack is updated. The capture canary does not call the
 gateway and is not affected. The first block-canary run after the Metering
 stack's update reports `BlockCanaryOK`.
@@ -376,7 +377,12 @@ check on.
 
 Rolling back to a release without the setting takes the rule off the gateway
 again; the group `metering-canary` is deleted with it and the earlier canary
-code does not ask for it.
+code does not ask for it. The same order gives the rollback a window of its
+own: the Gateway stack deletes the group before the Metering stack brings the
+earlier code back, and a run of either canary between the two cannot join the
+group, fails before it signs in and reports `BlockCanaryFailure` or
+`CaptureCanaryFailure` (Lambda tries a failed run twice more, one and three
+minutes later). The next run after the Metering stack's update reports OK.
 
 ## Capability refresh is a separate change
 
