@@ -161,7 +161,9 @@ def _set_policy(sub: str, hard_usd: str, synthetic: bool = False):
     model call behind them (the capture canary's): the debit function reads it
     there and settles such an event without dollars. It is written at every
     run, before the event is sent, because an edit through the admin API
-    replaces the row and with it the mark.
+    replaces the row and with it the mark. Without it the mark is removed:
+    the block and served canaries' requests are real, whatever user they are
+    given.
     """
     names = {"#state": "state", "#note": "note"}
     values = {
@@ -171,10 +173,10 @@ def _set_policy(sub: str, hard_usd: str, synthetic: bool = False):
         ":policy": {"S": "POLICY"},
         ":now": {"N": str(int(time.time()))},
     }
+    names["#synthetic"] = "synthetic"
     mark = ""
     if synthetic:
         mark = ", #synthetic = :yes"
-        names["#synthetic"] = "synthetic"
         values[":yes"] = {"BOOL": True}
     ddb.update_item(
         TableName=TABLE,
@@ -183,7 +185,7 @@ def _set_policy(sub: str, hard_usd: str, synthetic: bool = False):
             "SET hard_limit_usd = :limit, soft_limit_usd = :limit, rpm_limit = :rpm, #note = :note, "
             # estimates-GSI stamp: the console's policy list queries state=POLICY
             f"#state = :policy, created_at = if_not_exists(created_at, :now){mark} "
-            "REMOVE override_until, updated_by, updated_at"
+            "REMOVE override_until, updated_by, updated_at" + ("" if synthetic else ", #synthetic")
         ),
         ExpressionAttributeNames=names,
         ExpressionAttributeValues=values,

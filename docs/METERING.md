@@ -1358,15 +1358,17 @@ cost about $0.00003 an hour, $0.02 a month ([costs](COSTS.md#optional-metering-m
 
 | Canary | What it writes each run | Counted as spend | What the bill holds |
 |---|---|---|---|
-| Block | Its user's policy row and counter (`used_usd` pinned at the limit). The gateway refuses its one request before admission: no estimate, no event, no ledger row | Nothing | Nothing: no model is called |
+| Block | Its user's policy row and counter (`used_usd` set over the limit). In ENFORCE the gateway refuses its one request before admission: no estimate, no event, no ledger row. In OBSERVE the request is admitted and forwarded (the canary reports Failure): an estimate that no event closes, which the sweeper refunds | Nothing in ENFORCE. In OBSERVE what the sweeper does with any unclosed estimate | Nothing in ENFORCE; in OBSERVE one call an hour |
 | Capture | Its user's policy row, with `synthetic` true; one usage event of 1,000 input and 100 output tokens that no model call stands behind. The debit function settles it: the idempotency row, a ledger row (`source` `CANARY`, `synthetic` true, `usd` 0, `usd_list` what the tokens would cost), and the user's counter (`req_count` and the token counts move, `used_usd` does not) | Nothing: not in `SettledUSD` or `SettledCalls`, on no group's counter, not on the ledger side of the reconciliation (reported apart, under `synthetic`); the console shows the row as "canary, not spend" | Nothing: no model is called |
 | Served | Its user's policy row; for each lane an admission estimate, a real call, and the usage event of the reply. The debit function settles the estimate and writes a ledger row (`source` `CANARY`, no `synthetic`) | All of it: `SettledUSD`, `SettledCalls`, the user's counter, the group `unassigned`, the ledger side of the reconciliation | The same calls, at the same token counts ([the served canary](#the-served-canary)) |
 
 **What marks the capture canary's event.** Not a field of the event. At
 every run, before it sends the event, the capture canary writes `synthetic`
 (a Boolean, true) on the policy row of its own user
-(`POLICY#USER#<sub>`). The debit function looks for it only when an event
-says `source` `CANARY` and closes no admission estimate, with one consistent
+(`POLICY#USER#<sub>`); the block and served canaries remove it from theirs,
+so a user that changes hands does not keep it. The debit function looks for it only when an event
+says `source` `CANARY` and finds no open admission estimate of its
+subject and model, with one consistent
 read of that row, and then settles the event without dollars and logs
 `synthetic usage settled for …` with the list price in place of the two
 metrics. A read that fails fails the invocation before anything is written,
@@ -1380,17 +1382,33 @@ account. `source` is theirs to write, which is why it decides nothing by
 itself: an event that says `CANARY` for a subject whose policy row holds no
 mark is counted like any other. The mark is in the metering table. The
 application's role can read items of that table and write none, so it
-cannot mark a user; and what it could gain by it, it has already, since it
-is the application that decides whether a usage event is sent at all. A
-request the gateway admitted is spend whatever the row says: its event
-closes the admission's estimate, and an estimate no event closes is refunded
-by the sweeper, not hidden. Writing the mark takes write access to the
-table, which the module's own functions and the account's administrators
-have, and with it a counter or a limit can be written directly. The admin
-API cannot set the mark: a policy saved through it replaces the row without
-it, and the canary's next run writes it again before its event. To see who
-holds it, scan for policy rows with `synthetic`; a deployment has one, the
-capture canary's user.
+cannot mark a user. What is left to it is an event that says `CANARY` for
+the capture canary's own user: that settles without dollars on that user's
+counter, and hides nothing, because the application already decides whether
+a usage event is sent at all and the spend of a request the gateway admitted
+is on the admission's estimate, not on the event. Such events show in the
+reconciler's report as more `synthetic` rows than the canary's runs (one a
+run, a run Lambda retried included); nothing alarms on that count.
+
+An event that finds an open estimate of its subject and model is spend
+whatever the row says. The mark therefore changes the settle of a marked
+subject only where no estimate is found: no request went through the gateway
+(the capture canary), or the estimate was already refunded by the sweeper or
+closed, could not be read, or is of another model. A user who holds the mark
+and also made real calls would lose the dollars of those; no user but the
+capture canary's holds it, and that user calls nothing.
+
+Writing the mark takes write access to the table's policy rows. IAM gives
+that to the debit function, the sweeper, the rollup, the three canaries, the
+pricing refresher, the admin API and the gateway's interceptor (which writes
+estimates and counters and no policy row), and to the account's
+administrators; whoever has it can write a counter or a limit directly. The
+admin API cannot set the mark: a policy saved through it replaces the row
+without it, and the canary's next run writes it again before its event. An
+event already on its way when the row is replaced or deleted is settled as
+spend, once: counted over, never under. To see who holds the mark, scan for
+policy rows with `synthetic`: the capture canary's user, and any earlier user
+of that canary whose row was left behind (delete such a row).
 
 A capture-canary row settled before this (a release older than the mark) has
 no `synthetic` and stays as it was written: counted, 1,100 tokens of
@@ -1456,7 +1474,7 @@ gives (thousands of tokens for a token type):
 
 Neither key has a metric or an alarm. To read the report, open the
 reconciler's log group and take the last JSON line. The same report counts
-the day's `synthetic` ledger rows (the capture canary's, 24 a day) and their
+the day's `synthetic` ledger rows (the capture canary's, one a run) and their
 tokens under `synthetic`; they are on neither side of the comparison.
 
 The two sides are joined on the model's name. The ledger holds the id the

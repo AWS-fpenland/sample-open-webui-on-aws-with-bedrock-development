@@ -390,6 +390,18 @@ def test_only_the_capture_canary_marks_its_user(monkeypatch):
     assert metrics == ["ServedCanaryOK"] and "synthetic" not in table.items[POLICY_KEY]
 
 
+@pytest.mark.parametrize("mode", ["block", "served"])
+def test_a_canary_whose_requests_are_real_takes_the_mark_off_the_row_it_is_given(monkeypatch, mode):
+    """A user that was the capture canary's (a function given another mode,
+    or another function given that user) holds the mark; real calls must not
+    be settled as made up."""
+    canary, table, metrics = _load(monkeypatch, mode)
+    table.items[POLICY_KEY] = {"pk": {"S": POLICY_KEY[0]}, "sk": {"S": "POLICY"}, "synthetic": {"BOOL": True}}
+    canary._set_policy(SUB, "100")
+    assert "synthetic" not in table.items[POLICY_KEY]
+    assert table.items[POLICY_KEY]["hard_limit_usd"] == {"N": "100"}
+
+
 def test_capture_canary_sets_its_policy_again_and_leaves_its_counter(monkeypatch):
     canary, table, metrics = _load(monkeypatch, "capture")
     window = canary.time.strftime("%Y-%m", canary.time.gmtime())
