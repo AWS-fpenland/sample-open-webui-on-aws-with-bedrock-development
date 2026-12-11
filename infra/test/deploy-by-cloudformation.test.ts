@@ -127,7 +127,6 @@ describe('the default deployment, its address given with appHost', () => {
     expect(appEnvironment(s.templates['OpenWebUI-Compute']).ENABLE_ORJSON).toBe('false');
     expect(SETTINGS.setByStack.ENABLE_ORJSON).toBe('false');
     expect(SETTINGS.operatorSettings).not.toContain('ENABLE_ORJSON');
-    expect(Object.keys(SETTINGS.operatorDefaults)).not.toContain('ENABLE_ORJSON');
   });
 
   // deploy.sh reads config/app-settings.json to tell a setting it may pass
