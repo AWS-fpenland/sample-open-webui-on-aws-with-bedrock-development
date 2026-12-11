@@ -417,6 +417,68 @@ Know these before you change the settings:
   tasks share (WebSocket sessions among it), not chats or files. A snapshot is restored
   into a new cache, never into the running one; the stack does not do that
   for you.
+- **Redis also holds the sign-outs.** Two things in it are not rebuilt when
+  it is lost (read in Open WebUI's source at v0.11.3, v0.12.0 and v0.14.0:
+  `utils/auth.py`, `routers/auths.py`, `routers/users.py`, `socket/main.py`;
+  and `utils/auth.py` at every release between them):
+  - *Sign-out markers.* When a person signs out, the application deletes
+    the browser's cookie and writes a marker for that token in Redis, which
+    expires when the token does. A token is refused while its marker is
+    there, and the marker is nowhere else. At v0.11.3 and v0.11.4 a password
+    change and an OIDC back-channel logout are kept the same way, as one
+    marker for the account. From v0.12.0 those two are written to the
+    database (the account's session stamp) and do not need Redis; the
+    single sign-out still does, at v0.14.0 too.
+  - *A shared note's last edits.* Edits to a note are kept in Redis and
+    saved to the database half a second after them.
+
+  So when Redis loses a marker, a token that was signed out is accepted
+  again until it expires, for whoever still holds a copy of it. A token
+  lasts `JWT_EXPIRES_IN`, four weeks by default
+  ([Review registration and groups](#4-review-registration-and-groups)).
+  What loses a marker, and what each setting does about it:
+  - *One node, the default.* When the node fails, ElastiCache replaces it,
+    and "if no replicas exist, the new primary starts empty"
+    ([Resilience in Amazon ElastiCache](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/disaster-recovery-resiliency.html)).
+    For a replacement it plans, ElastiCache says it makes "a best effort to
+    retain your existing data"
+    ([Managed maintenance](https://aws.amazon.com/elasticache/elasticache-maintenance/)).
+  - *`redisFailover=on`.* The second node has the markers, but not surely
+    the newest: what is written to the primary "is also asynchronously
+    updated" on the replica (the same page), so a sign-out made just before
+    the primary failed can be missing on the node that takes over. How many
+    are missing has not been measured on this sample.
+  - *`redisSnapshotRetentionDays`.* It gives nothing back to a running
+    deployment: a snapshot is restored into a new cache only (above). A
+    cache made from one holds the markers of the day it was taken.
+  - *A full or unreachable node.* The sample names no parameter group, so
+    the group has the default one, whose `maxmemory-policy` is
+    `volatile-lru` (read from `default.redis7`, 2026-12-11): when memory is
+    full, Redis removes keys that have an expiry, and a marker has one. The
+    alarm `owui-open-webui-cache-memory`
+    ([Alarms and notification](#alarms-and-notification)) watches for it.
+    From v0.11.4, when Redis does not answer the check, the application
+    accepts the token and logs "Revocation check failed; accepting token".
+
+  What to do when a sign-out has to hold:
+  - From v0.12.0, an administrator ends all of a person's tokens in the
+    application (Admin Panel → Users → the account → "Sign out all
+    devices"). It replaces the account's session stamp in the database, so
+    no state of Redis undoes it. At v0.11.3 and v0.11.4 use step 2 of
+    "Taking access away"
+    ([Review registration and groups](#4-review-registration-and-groups)):
+    the role is in the database.
+  - A shorter token lifetime shortens the time a lost marker matters. It is
+    a stored setting (the application's admin settings, "JWT
+    Expiration"; `JWT_EXPIRES_IN` is not an operator setting of this sample,
+    so `.env` does not pass it). It applies to tokens issued after the
+    change: a token carries the expiry it was issued with.
+  - Do not replace `WEBUI_SECRET_KEY` to end every token at once. It does
+    end them, but the same key encrypts what the application stores: the
+    values of tool and function valves (the Compute stack sets
+    `ENABLE_VALVE_ENCRYPTION=true`), which then read as empty
+    (`utils/valves.py`), and the OAuth tokens it keeps for each sign-in
+    (`OAUTH_SESSION_TOKEN_ENCRYPTION_KEY` defaults to it).
 - **In place.** None of the four replaces the cluster or the replication
   group. For the cluster's retention period CloudFormation's reference says
   "some interruptions" and the Aurora guide says an outage doesn't occur
