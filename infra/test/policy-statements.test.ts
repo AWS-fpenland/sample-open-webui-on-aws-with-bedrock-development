@@ -25,8 +25,8 @@
 //    `bedrock-mantle:*`.
 //
 //  - The function that copies the console's files may create and read
-//    invalidations of the console's distribution, and no statement of any
-//    stack allows a CloudFront action on `*`.
+//    invalidations of the console's distribution, and no policy of any
+//    stack allows a role a CloudFront action on a resource with a wildcard.
 //
 // Credential-free, the same way as `npm run synth:offline`.
 
@@ -303,10 +303,14 @@ describe('what may invalidate a distribution', () => {
     ...resourcesOfType(template, 'AWS::IAM::Role')
       .flatMap(({ resource }) => (resource.Properties.Policies ?? []) as any[])
       .flatMap((inline) => inline.PolicyDocument.Statement as Statement[]),
-    ...['AWS::IAM::Policy', 'AWS::IAM::ManagedPolicy']
+    ...['AWS::IAM::Policy', 'AWS::IAM::ManagedPolicy', 'AWS::IAM::RolePolicy']
       .flatMap((type) => resourcesOfType(template, type))
       .flatMap(({ resource }) => resource.Properties.PolicyDocument.Statement as Statement[]),
   ];
+  /** The managed policies the stack attaches by ARN, which this file cannot read. */
+  const attached = (template: Template): string[] => resourcesOfType(template, 'AWS::IAM::Role')
+    .flatMap(({ resource }) => (resource.Properties.ManagedPolicyArns ?? []) as unknown[])
+    .map((arn) => JSON.stringify(arn));
 
   describe.each(CONFIGURATIONS)('%s', (name, configuration) => {
     let templates: Record<string, Template>;
@@ -314,11 +318,16 @@ describe('what may invalidate a distribution', () => {
       templates = templatesOf([...OFFLINE_ARGS, ...configuration]);
     }, TIMEOUT);
 
-    test('no statement of any stack allows a CloudFront action on a resource with a wildcard', () => {
+    test('no policy of any stack allows a role a CloudFront action on a resource with a wildcard', () => {
       const wide = Object.entries(templates).flatMap(([stack, template]) => cloudfront(everyStatement(template))
-        .filter((s) => s.Resource === undefined || JSON.stringify(s.Resource).includes('*'))
+        .filter((s) => s.Resource === undefined || /[*?]/.test(JSON.stringify(s.Resource)))
         .map((s) => ({ stack, ...s })));
       expect(wide).toEqual([]);
+      // Nor does a managed policy attached by ARN, which would not be read above.
+      const named = Object.entries(templates).flatMap(([stack, template]) => attached(template)
+        .filter((arn) => /cloudfront|AdministratorAccess|PowerUserAccess/i.test(arn))
+        .map((arn) => `${stack}: ${arn}`));
+      expect(named).toEqual([]);
     });
 
     if (name !== 'metering off') {
