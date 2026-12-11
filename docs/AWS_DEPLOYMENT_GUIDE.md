@@ -191,9 +191,11 @@ application task, by the `pypdf` library, as long as no content extraction
 engine is set. None is set when the sample deploys. This was read in Open
 WebUI's source at v0.11.3 and v0.14.0 (`routers/files.py`,
 `retrieval/loaders/main.py`), for the standard image, and nothing here was
-run. (At v0.14.0 a `-slim` image with no engine set refuses a PDF with HTTP
-503, in the same file; v0.11.3 has no such branch.) The release of the
-library is the one the image pins in `backend/requirements.txt`:
+run. (At v0.14.0 a `-slim` image with no engine set does not parse a PDF:
+the upload is accepted, and the file is stored as failed, with a message
+that the file type needs an external document extractor. v0.11.3 has no such
+branch in `retrieval/loaders/main.py`.) The release of the library is the
+one the image pins in `backend/requirements.txt`:
 
 | Open WebUI | `pypdf` | Advisories api.osv.dev lists for that release on 2026-12-11 |
 |---|---|---|
@@ -220,19 +222,27 @@ library is the one the image pins in `backend/requirements.txt`:
 - **Closing it before that.** In Admin Panel → Settings → Documents, an
   administrator sets Content Extraction Engine and fills in every field that
   engine needs to reach its service. PDFs then go to that service and not to
-  `pypdf`. What each needs before it takes a PDF, in
-  `retrieval/loaders/main.py` at both tags: External its URL and its API key;
-  PaddleOCR-vl its URL and its token; Tika and Docling the server's URL;
-  Datalab Marker and Mistral OCR the API key; Document Intelligence the
-  endpoint; MinerU nothing, while `pdf` is in its list of file extensions.
-  With one of these missing, a PDF goes to `pypdf` as before and nothing
-  says so. Nothing falls back either: when the service does not answer, the
-  upload's processing fails, and MinerU chosen with its address left as it is
-  sends PDFs to an address where nothing listens. The sample deploys no such
-  service: it is one you run or trust, it receives the content of the files,
-  and the task needs a network path to it. The choice is stored in the
-  application's database; the task's environment cannot make it
-  (`CONTENT_EXTRACTION_ENGINE` is not a name `appEnv` takes).
+  `pypdf`. Two things to know of the engines, read in
+  `retrieval/loaders/main.py` and `config.py` at both tags:
+  - **Four come with an address already set**, so they take PDFs as soon as
+    they are chosen, and send them to that address until you replace it:
+    Tika (`http://tika:9998`), Docling (`http://docling:5001`), MinerU
+    (`http://localhost:8000`, while `pdf` is in its list of file extensions)
+    and PaddleOCR-vl (`http://localhost:8080`, once its token is set). The
+    sample deploys nothing under the first two names or on port 8000 of the
+    task, and port 8080 there is Open WebUI itself. Nothing falls back to
+    `pypdf`: while the service does not answer as the engine expects, each
+    uploaded PDF is stored as failed.
+  - **The others take a PDF only when their fields are filled in:** External
+    its URL and its API key, Datalab Marker and Mistral OCR the API key,
+    Document Intelligence the endpoint. With one of these missing, a PDF
+    goes to `pypdf` as before and nothing says so.
+
+  The sample deploys no such service: it is one you run or trust, it
+  receives the content of the files, and the task needs a network path to
+  it. The choice is stored in the application's database; the task's
+  environment cannot make it (`CONTENT_EXTRACTION_ENGINE` is not a name
+  `appEnv` takes).
 
 ### 3. Decide optional features
 
