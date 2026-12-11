@@ -152,7 +152,7 @@ describe('the model refresher and the capability list', () => {
         .filter((s) => !actions(s).some((a) => a.startsWith('lambda:') || a.startsWith('dynamodb:')));
     expect(rest(on)).toEqual(rest(off));
     expect(rest(off).map(actions)).toEqual([
-      ['bedrock-mantle:*'],
+      ['bedrock-mantle:ListModels', 'bedrock-mantle:CreateInference'],
       ['bedrock-agentcore:ListGatewayTargets', 'bedrock-agentcore:GetGatewayTarget', 'bedrock-agentcore:UpdateGatewayTarget'],
       ['sns:Publish'],
     ]);
