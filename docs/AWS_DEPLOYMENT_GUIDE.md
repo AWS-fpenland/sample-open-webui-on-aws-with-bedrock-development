@@ -983,10 +983,11 @@ architecture rather than describing the default as compliant.
   permitted group is answered 403 `insufficient_scope`
   ([Review registration and groups](#4-review-registration-and-groups)). With
   `gatewayGroupCheck=off` the app client alone decides.
-- Each role that calls Mantle is allowed the `bedrock-mantle` actions it
-  calls, on the account's Mantle projects in the Region it calls
+- These four roles are each allowed the `bedrock-mantle` actions they
+  call, on the account's Mantle projects in the Region they call
   (`arn:<partition>:bedrock-mantle:<region>:<account>:project/*`), and none
-  holds `bedrock-mantle:*`:
+  holds `bedrock-mantle:*` (the Fargate task role's Mantle permissions are
+  the next item but one):
 
   | Role | Actions |
   |---|---|
@@ -1003,9 +1004,9 @@ architecture rather than describing the default as compliant.
   action to the role's statement in `infra/lib/gateway-stack.ts` or
   `infra/lib/metering-stack.ts`: a call the role is not allowed is refused
   at run time (403 `access_denied`, naming the action), not at deployment.
-- With the
-  metering module on, the gateway role also denies inference that names a
-  service tier other than standard ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
+- With the metering module on, the gateway role also denies inference that
+  names a service tier other than standard
+  ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
   permissions. It holds no CloudWatch Logs action: the container's output is
   written to the application's log group by the execution role (next item),

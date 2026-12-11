@@ -327,11 +327,13 @@ export class GatewayStack extends cdk.Stack {
         conditions: { StringEquals: { 'aws:SourceAccount': cdk.Aws.ACCOUNT_ID } },
       }),
     });
-    // plain bedrock:* is NOT sufficient for the OpenAI-compatible endpoint.
-    // What the gateway calls for its target: the model list (ListModels) and
-    // inference on every lane (CreateInference), in its own Region. With the
-    // metering module on a request runs in its group's project, so the grant
-    // is on the account's projects and not on `project/default` alone.
+    // The target's connector calls bedrock-mantle as this role, in the
+    // gateway's own Region; plain bedrock:* actions do not authorize those
+    // calls. It makes two: the model list (ListModels: when the target takes
+    // its list of models, and for a GET of /models the interceptor passes on)
+    // and inference on every lane (CreateInference). With the metering module
+    // on a request runs in its group's project, so the grant is on the
+    // account's projects and not on `project/default` alone.
     gatewayRole.addToPolicy(new iam.PolicyStatement({
       actions: ['bedrock-mantle:ListModels', 'bedrock-mantle:CreateInference'],
       resources: [mantleProjects(cdk.Aws.REGION)],

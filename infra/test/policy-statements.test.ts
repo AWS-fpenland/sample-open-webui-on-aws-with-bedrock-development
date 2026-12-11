@@ -232,7 +232,7 @@ describe('what each role may do in bedrock-mantle', () => {
       ]);
     });
 
-    test('no statement of any stack allows every bedrock-mantle action, and none but the task role\'s is on `*`', () => {
+    test('outside the task role, no allow reaches bedrock-mantle through a wildcard, and each is on the projects', () => {
       const compute = templates['OpenWebUI-Compute'];
       const taskRole = statementsOf(compute, roleIdOf(taskDefinition(compute).TaskRoleArn));
       const seen: Statement[] = [];
@@ -244,11 +244,18 @@ describe('what each role may do in bedrock-mantle', () => {
           for (const inline of resource.Properties.Policies ?? []) seen.push(...inline.PolicyDocument.Statement);
         }
       }
-      const allows = mantle(seen);
-      expect(allows.length).toBeGreaterThan(1);
-      expect(allows.filter((s) => s.NotAction !== undefined || list(s.Action).some((a) => /^bedrock-mantle:\*$/i.test(a)))).toEqual([]);
-      const onEverything = allows.filter((s) => JSON.stringify(s.Resource) !== JSON.stringify(PROJECTS));
-      expect(onEverything).toEqual(mantle(taskRole));
+      // A pattern with a wildcard that covers an action of the service: `bedrock-mantle:*`, `*`, `bedrock-mantle:Create*`.
+      const reached = ['ListModels', 'CreateInference', 'CreateProject', 'ArchiveProject', 'TagResource', 'GetProject']
+        .map((a) => `bedrock-mantle:${a}`);
+      const byWildcard = (statements: Statement[]) => statements.filter((s) => s.Effect === 'Allow' && (
+        s.NotAction !== undefined
+        || list(s.Action).some((pattern) => /[*?]/.test(pattern) && reached.some((a) => covers(pattern, a)))
+      ));
+      expect(byWildcard(taskRole)).toHaveLength(1);
+      expect(byWildcard(seen)).toEqual(byWildcard(taskRole));
+      expect(mantle(seen).length).toBeGreaterThan(1);
+      const notOnProjects = mantle(seen).filter((s) => JSON.stringify(s.Resource) !== JSON.stringify(PROJECTS));
+      expect(notOnProjects).toEqual(mantle(taskRole));
     });
 
     if (name !== 'metering off') {

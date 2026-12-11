@@ -321,7 +321,9 @@ contract—including what ENFORCE refuses and what OBSERVE forwards—is owned b
   account's Mantle projects in the gateway's Region
   (`arn:<partition>:bedrock-mantle:<region>:<account>:project/*`), and no
   other. A request runs in the project it names, or in `default`; a policy
-  cannot hold the role to one model here, only to projects. With the metering
+  cannot hold the role to one model here, only to projects. A request the
+  connector would send on as any other Mantle action is refused with 403
+  `access_denied`. With the metering
   module on, the role also denies
   inference that names a service tier other than standard
   ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
