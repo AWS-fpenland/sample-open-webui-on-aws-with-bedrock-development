@@ -19,7 +19,13 @@ The canary manages its own Cognito user at runtime (AdminGetUser →
 AdminCreateUser + AdminSetUserPassword from a Secrets Manager password) and
 discovers the gateway URL from SSM — both written by the gateway stack —
 so no CloudFormation cycle exists between the metering and gateway stacks.
-Canary traffic is tagged source=CANARY and excluded from spend metrics.
+Canary usage events are tagged source=CANARY, and so are their ledger rows.
+The capture canary's event has no model call behind it and is not spend: the
+capture canary marks its own user's policy row (`synthetic`), and the debit
+function settles an event of a subject so marked without dollars and outside
+SettledUSD and SettledCalls (metering/debit/index.py, _is_synthetic). The
+mark is a row of the table, not a field of the event: the application's role
+may put events on the bus and cannot write the table.
 
 Every run that completes reports exactly one of <Mode>CanaryOK or
 <Mode>CanaryFailure; a run that ends in an error reports Failure and fails.
@@ -102,7 +108,7 @@ def _sub(token: str) -> str:
     return claims["sub"]
 
 
-def _set_policy(sub: str, hard_usd: str):
+def _set_policy(sub: str, hard_usd: str, synthetic: bool = False):
     """Set the canary user's policy row to the canary's own values, every run.
 
     The row is this function's: a run does not depend on what an earlier run,
@@ -110,24 +116,38 @@ def _set_policy(sub: str, hard_usd: str):
     what an edit through the admin API adds (a time box, who edited and when)
     is removed, so the row a run leaves is the row a first run creates.
     created_at is written once and kept (the console's policy list shows it).
+
+    With `synthetic` the row also says that this user's usage events have no
+    model call behind them (the capture canary's): the debit function reads it
+    there and settles such an event without dollars. It is written at every
+    run, before the event is sent, because an edit through the admin API
+    replaces the row and with it the mark. Without it the mark is removed:
+    the block canary's request is real, whatever user it is given.
     """
+    names = {"#state": "state", "#note": "note"}
+    values = {
+        ":limit": {"N": hard_usd},
+        ":rpm": {"N": "60"},
+        ":note": {"S": f"metering {MODE} canary policy (managed by the canary Lambda)"},
+        ":policy": {"S": "POLICY"},
+        ":now": {"N": str(int(time.time()))},
+    }
+    names["#synthetic"] = "synthetic"
+    mark = ""
+    if synthetic:
+        mark = ", #synthetic = :yes"
+        values[":yes"] = {"BOOL": True}
     ddb.update_item(
         TableName=TABLE,
         Key={"pk": {"S": f"POLICY#USER#{sub}"}, "sk": {"S": "POLICY"}},
         UpdateExpression=(
             "SET hard_limit_usd = :limit, soft_limit_usd = :limit, rpm_limit = :rpm, #note = :note, "
             # estimates-GSI stamp: the console's policy list queries state=POLICY
-            "#state = :policy, created_at = if_not_exists(created_at, :now) "
-            "REMOVE override_until, updated_by, updated_at"
+            f"#state = :policy, created_at = if_not_exists(created_at, :now){mark} "
+            "REMOVE override_until, updated_by, updated_at" + ("" if synthetic else ", #synthetic")
         ),
-        ExpressionAttributeNames={"#state": "state", "#note": "note"},
-        ExpressionAttributeValues={
-            ":limit": {"N": hard_usd},
-            ":rpm": {"N": "60"},
-            ":note": {"S": f"metering {MODE} canary policy (managed by the canary Lambda)"},
-            ":policy": {"S": "POLICY"},
-            ":now": {"N": str(int(time.time()))},
-        },
+        ExpressionAttributeNames=names,
+        ExpressionAttributeValues=values,
     )
 
 
@@ -229,9 +249,10 @@ def run_block(sub: str, token: str):
 
 
 def run_capture(sub: str, token: str):
-    # The policy is set each run; the counter is the pipeline's to write and
-    # this canary only reads it.
-    _set_policy(sub, "1000")
+    # The policy is set each run, with the mark that this user's usage is
+    # made up (the debit function settles the event below without dollars);
+    # the counter is the pipeline's to write and this canary only reads it.
+    _set_policy(sub, "1000", synthetic=True)
     window = time.strftime("%Y-%m", time.gmtime())
     before = int(_counter(sub, window).get("req_count", {}).get("N", "0"))
     events.put_events(
