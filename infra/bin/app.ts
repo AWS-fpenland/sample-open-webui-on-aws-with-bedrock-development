@@ -15,6 +15,7 @@ import { absent, checkedDataSettings } from '../lib/data-settings';
 import { checkedNetworkSettings } from '../lib/network-settings';
 import { checkDefaultUserRole, checkedGatewaySettings, permittedGroups } from '../lib/gateway-settings';
 import { checkedTerminationProtection, protectStacks } from '../lib/stack-settings';
+import { checkedHealthCheckGraceSeconds, checkedServiceStopped } from '../lib/service-settings';
 import { checkedAuthSettings } from '../lib/auth-settings';
 import { checkedAdminApiSettings } from '../lib/admin-api-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
@@ -305,6 +306,26 @@ const openWebuiImage: string | undefined = getDeploymentConfig('openWebuiImage')
 const fargateCpu = getConfig('fargateCpu');
 const fargateMemory = getConfig('fargateMemory');
 
+// The service's two settings (lib/service-settings.ts).
+//
+// `serviceStopped` is said by one run and never kept: `-c serviceStopped=on`
+// (deploy.sh --stopped) deploys the service with no task, and the next deploy
+// that does not say it starts the service again. In the config file it would
+// stop the service on every later deploy until someone found it, so there it
+// is refused under each of its names.
+for (const key of ['serviceStopped', 'devServiceStopped', 'prodServiceStopped']) {
+  if (!absent(fileConfig[key])) {
+    throw new Error(
+      `${key} is in the deployment's config file. A stop is given for one run only: `
+      + 'remove the key, and pass -c serviceStopped=on (deploy.sh --stopped) to the deploy that stops the service.',
+    );
+  }
+}
+const serviceStopped = checkedServiceStopped(app.node.tryGetContext('serviceStopped'));
+// `healthCheckGraceSeconds` is this deployment's own and read like the data
+// layer's settings.
+const healthCheckGraceSeconds = checkedHealthCheckGraceSeconds(getDataSetting('healthCheckGraceSeconds'));
+
 // Compute Stack
 const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   env,
@@ -331,6 +352,8 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   ecsMinCapacity: envConfig?.ecsMinCapacity,
   ecsMaxCapacity: envConfig?.ecsMaxCapacity,
   enableAutoScaling: envConfig?.enableAutoScaling,
+  serviceStopped,
+  healthCheckGraceSeconds,
   environmentPrefix: envConfig?.environment,
   gatewayInferenceUrl: gatewayStack.gatewayInferenceUrl,
   metering: meteringStack
