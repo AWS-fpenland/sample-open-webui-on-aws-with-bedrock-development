@@ -277,9 +277,14 @@ The file holds one ARN for each running task. Keep it for step 3.
 - `--stopped` (`SERVICE_STOPPED=on`; bare CDK: `-c serviceStopped=on`) sets
   the service's desired count to 0, and the scaling minimum to 0 where the
   service scales. CloudFormation changes the count first and the minimum
-  only once the service has settled, so for those minutes scaling can still
-  put the count back to the old minimum: step 3 reads the count. It holds
-  for that run only and is refused in `infra/deploy.config.json`: the next deploy without
+  only once the service has settled, so for those minutes the count is
+  below the minimum. [Amazon ECS says of that state](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/service-auto-scaling.html):
+  if "an alarm initiates a scale-out activity, Service Auto Scaling scales
+  the desired count up to the minimum capacity value", while "a scale-in
+  activity does not adjust the desired count". A service busy enough to
+  scale out can so be started again in those minutes; an idle one should
+  not be. Step 3 reads the count either way. The stop holds for that run
+  only and is refused in `infra/deploy.config.json`: the next deploy without
   it starts the service again. Do not leave `SERVICE_STOPPED=on` in `.env`.
 - From here a person who opens the application gets an error, HTTP 503 from
   the load balancer, which has no task to send the request to. An open chat
@@ -308,8 +313,8 @@ aws application-autoscaling describe-scalable-targets --service-namespace ecs \
 
 Both must read `0`. A minimum that is not 0 means the deploy did not finish:
 read its error and run step 2 again. A count that is not 0 with the minimum
-at 0 means scaling raised it between the deploy's two changes, and the
-service has started a task of the old release. Another `--stopped` deploy
+at 0 means a scale-out alarm raised it between the deploy's two changes, and
+the service has started a task of the old release. Another `--stopped` deploy
 changes nothing then, because the template is the same. Set the count
 yourself; with the minimum at 0, scaling does not raise it again:
 

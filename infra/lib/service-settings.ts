@@ -30,8 +30,9 @@ const GATE_MINUTES_PAST_GRACE = 5;
  * service with no task: desired count 0 and, where the service scales, a
  * minimum of 0. The scalable target takes the service's name, so
  * CloudFormation updates the service first and the minimum after it has
- * settled; between the two, scaling can put the count back to the old
- * minimum, and the runbook reads the count after the deploy for that reason
+ * settled; between the two the count is below the minimum, and a scale-out
+ * alarm (not a scale-in one) puts it back to the old minimum. The runbook
+ * reads the count after the deploy for that reason
  * (docs/UPGRADE_RUNBOOK.md). It is a statement about one run (`-c serviceStopped=on`;
  * deploy.sh `--stopped`): the next deploy that does not say it starts the
  * service again. bin/app.ts refuses it from deploy.config.json for that
