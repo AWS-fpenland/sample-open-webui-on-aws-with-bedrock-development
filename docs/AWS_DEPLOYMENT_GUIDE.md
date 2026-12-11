@@ -474,10 +474,17 @@ Know these before you change the settings:
     application (Admin Panel → Users → the account → "Sign out all
     devices"). It replaces the account's session stamp in the database, so
     no state of Redis undoes it. It is refused to another administrator
-    for the application's first account. At v0.11.3 and v0.11.4 use step 2 of
-    "Taking access away"
-    ([Review registration and groups](#4-review-registration-and-groups)):
-    the role is in the database.
+    for the application's first account.
+  - At v0.11.3 and v0.11.4 nothing short of deleting the account ends such
+    a token for good. Step 2 of "Taking access away"
+    ([Review registration and groups](#4-review-registration-and-groups))
+    refuses it only while the role stays `pending`: a request is checked
+    against the marker and then against the role the account has now, so
+    once the role is back (the next sign-in in a permitted group, or an
+    administrator setting it) the token is accepted again until it
+    expires. Deleting the account holds, because a later sign-in makes an
+    account with a new id and the token names the old one; the account's
+    chats are deleted with it. Otherwise, move to v0.12.0 or later.
   - A shorter token lifetime shortens the time a lost marker matters. It is
     a stored setting (the application's admin settings, "JWT
     Expiration"; `JWT_EXPIRES_IN` is not an operator setting of this sample,
@@ -493,9 +500,10 @@ Know these before you change the settings:
     `OAUTH_CLIENT_INFO_ENCRYPTION_KEY` default to it, `env.py`). From
     v0.12.0 also each account's MFA secret, unless `MFA_ENCRYPTION_KEY` is
     set (`utils/mfa.py`): with the application's MFA on and a secret
-    stored, it then refuses to start. Later releases key more with it (app keys from v0.13.0, calendar
-    and SSH machine secrets at v0.14.0); this list is what was read, not
-    all there is.
+    stored, it then refuses to start. Later releases key more with it:
+    app keys from v0.12.1 (`utils/apps.py`), SSH machine secrets from
+    v0.13.5 (`utils/machines/ssh.py`), calendar secrets from v0.14.0
+    (`utils/calendar.py`). This list is what was read, not all there is.
 - **In place.** None of the four replaces the cluster or the replication
   group. For the cluster's retention period CloudFormation's reference says
   "some interruptions" and the Aurora guide says an outage doesn't occur
