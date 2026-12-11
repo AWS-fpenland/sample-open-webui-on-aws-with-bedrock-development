@@ -610,8 +610,27 @@ architecture rather than describing the default as compliant.
 - Cognito Managed Login and authorization code flow provide user sessions.
 - AgentCore validates the user's access token; the gateway IAM role invokes
   Mantle.
-- The gateway and project-provisioning roles currently require broad
-  `bedrock-mantle:*` permissions on `*` in this implementation.
+- These four roles are each allowed the `bedrock-mantle` actions they
+  call, on the account's Mantle projects in the Region they call
+  (`arn:<partition>:bedrock-mantle:<region>:<account>:project/*`), and none
+  holds `bedrock-mantle:*` (the Fargate task role's Mantle permissions are
+  the next item):
+
+  | Role | Actions |
+  |---|---|
+  | Gateway execution role | `ListModels`, `CreateInference` |
+  | Model refresher (`enableModelRefresh=true`) | `ListModels`, `CreateInference` |
+  | Pricing refresher (metering module) | `ListModels` |
+  | Projects provisioner (metering module) | `ListProjects`, `ListTagsForResource`, `CreateProject`, `TagResource`, `ArchiveProject` |
+
+  The two tag actions belong to the provisioner's own calls: Mantle evaluates
+  `ListTagsForResource` when projects are listed and `TagResource` when one
+  is created with tags. A deployment made before this change held
+  `bedrock-mantle:*` on `*` in these four roles; an update narrows them in
+  place. If you have added a Mantle call to one of these functions, add its
+  action to the role's statement in `infra/lib/gateway-stack.ts` or
+  `infra/lib/metering-stack.ts`: a call the role is not allowed is refused
+  at run time (403 `access_denied`, naming the action), not at deployment.
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
   permissions and log permissions.
 - AgentCore Policy and Bedrock Guardrails are not deployed by default.
