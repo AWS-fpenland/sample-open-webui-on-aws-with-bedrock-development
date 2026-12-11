@@ -334,8 +334,8 @@ describe('deploy.sh ends at cdk deploy', () => {
     // The stop keeps the pinned image.
     expect(deploys(flag)[0]).toContain(`-c openWebuiImage=${DIGEST}`);
     expect(flag.config.openWebuiImage).toBe(DIGEST);
-    expect(flag.out).toContain('stopped: no task runs after this deploy');
-    expect(flag.out).toContain('The service is stopped');
+    expect(flag.out).toContain('stopped: deployed with no task (desired count 0)');
+    expect(flag.out).toContain('The service is deployed stopped (desired count 0)');
     // It is for one run: not kept in the config file, and in no command the script prints.
     expect(JSON.stringify(flag.config)).not.toMatch(/stopped/i);
     expect(flag.out).not.toMatch(/Redeploy.*--stopped/);

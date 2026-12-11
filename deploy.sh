@@ -586,7 +586,7 @@ echo -e "  Fargate Memory: ${BOLD}${FARGATE_MEMORY} MiB${NC}"
 echo -e "  Self sign-up:   ${BOLD}$SELF_SIGNUP${NC}"
 echo -e "  Web ACL (WAF):  ${BOLD}$WAF${NC}"
 if [[ "$SERVICE_STOPPED" == "on" ]]; then
-  echo -e "  Service:        ${BOLD}${RED}stopped: no task runs after this deploy${NC}"
+  echo -e "  Service:        ${BOLD}${RED}stopped: deployed with no task (desired count 0)${NC}"
 fi
 echo -e "  Group check:    ${BOLD}${GATEWAY_GROUP_CHECK:-on unless infra/deploy.config.json says off}${NC}"
 if [[ "$SKIP_CDK_BOOTSTRAP" == "true" ]]; then BOOTSTRAP_PLAN="never (--skip-bootstrap)"
@@ -946,8 +946,9 @@ if [[ -z "$EFFECTIVE_DOMAIN" && -n "$CF_DOMAIN" && "$APP_HOST" != "$CF_DOMAIN" ]
 fi
 
 if [[ "$SERVICE_STOPPED" == "on" ]]; then
-  warn "The service is stopped: no task runs, and the address below answers with an error."
-  warn "The next deploy without --stopped starts it again (docs/UPGRADE_RUNBOOK.md)."
+  warn "The service is deployed stopped (desired count 0): the address below answers with an error."
+  warn "Read its count and wait for its tasks to end before going on: docs/UPGRADE_RUNBOOK.md,"
+  warn "'A release that forbids mixed versions', step 3. The next deploy without --stopped starts it again."
 fi
 
 echo -e "  ${GREEN}Application URL:${NC}    ${BOLD}$APP_URL${NC}"

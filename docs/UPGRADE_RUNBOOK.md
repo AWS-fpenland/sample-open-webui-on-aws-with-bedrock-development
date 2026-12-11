@@ -186,7 +186,7 @@ Alembic's first `Running upgrade` line to the server's first line. A new
 task has the health check grace period (`healthCheckGraceSeconds`, 180
 seconds by default) to become healthy; past it the service stops the task, in
 the middle of the migration if that is where it is. If the migration's time
-plus 180 seconds is more than the grace, set the grace to that sum before
+plus 240 seconds is more than the grace, set the grace to that sum before
 the upgrade
 ([the grace period](#the-grace-period-covers-the-migration)).
 
@@ -276,8 +276,10 @@ The file holds one ARN for each running task. Keep it for step 3.
   `--stopped` that names another image is refused.
 - `--stopped` (`SERVICE_STOPPED=on`; bare CDK: `-c serviceStopped=on`) sets
   the service's desired count to 0, and the scaling minimum to 0 where the
-  service scales, so that scaling cannot start a task. It holds for that run
-  only and is refused in `infra/deploy.config.json`: the next deploy without
+  service scales. CloudFormation changes the count first and the minimum
+  only once the service has settled, so for those minutes scaling can still
+  put the count back to the old minimum: step 3 reads the count. It holds
+  for that run only and is refused in `infra/deploy.config.json`: the next deploy without
   it starts the service again. Do not leave `SERVICE_STOPPED=on` in `.env`.
 - From here a person who opens the application gets an error, HTTP 503 from
   the load balancer, which has no task to send the request to. An open chat
@@ -288,9 +290,39 @@ The file holds one ARN for each running task. Keep it for step 3.
   stopped service: with metering on, the block, capture and served canaries
   call the gateway and not the application, and keep reporting.
 
-**3. Wait until each recorded task has ended.** The deploy may return
-before the tasks have ended: each one is first taken off the load balancer,
-for the deregistration delay of 300 seconds.
+**3. Check that the service stayed stopped, and wait until each recorded
+task has ended.** First the count, once the deploy has returned. The second
+command prints nothing where the service does not scale (the environment
+`dev`):
+
+```bash
+aws ecs describe-services --cluster open-webui-cluster \
+  --services YOUR_SERVICE_NAME \
+  --profile YOUR_PROFILE --region us-east-1 \
+  --query 'services[0].desiredCount' --output text
+aws application-autoscaling describe-scalable-targets --service-namespace ecs \
+  --resource-ids service/open-webui-cluster/YOUR_SERVICE_NAME \
+  --profile YOUR_PROFILE --region us-east-1 \
+  --query 'ScalableTargets[].MinCapacity' --output text
+```
+
+Both must read `0`. A minimum that is not 0 means the deploy did not finish:
+read its error and run step 2 again. A count that is not 0 with the minimum
+at 0 means scaling raised it between the deploy's two changes, and the
+service has started a task of the old release. Another `--stopped` deploy
+changes nothing then, because the template is the same. Set the count
+yourself; with the minimum at 0, scaling does not raise it again:
+
+```bash
+aws ecs update-service --cluster open-webui-cluster \
+  --service YOUR_SERVICE_NAME --desired-count 0 \
+  --profile YOUR_PROFILE --region us-east-1 \
+  --query 'service.desiredCount' --output text
+```
+
+Then the tasks. The deploy may return before they have ended: each one is
+first taken off the load balancer, for the deregistration delay of 300
+seconds.
 
 ```bash
 aws ecs describe-tasks --cluster open-webui-cluster \
@@ -313,8 +345,9 @@ aws ecs list-tasks --cluster open-webui-cluster \
   --query 'taskArns' --output text
 ```
 
-It must print nothing. If it prints a task, add it to the file and wait for
-it in the same way. This second command alone is not the wait, and neither
+It must print nothing. If it prints a task, read the count again as at the
+top of this step, and set it to 0 if it is not; then add the task to the
+file and wait for it in the same way. This command alone is not the wait, and neither
 is the service's running count: `list-tasks` returns tasks whose desired
 status is `RUNNING` unless asked otherwise, and a task that is being stopped
 no longer has that desired status while its process still runs and writes.
@@ -357,7 +390,8 @@ and the target turned healthy between 134 and 182 seconds after it (the
 metric has one point a minute, so the moment is known no closer). Start-up
 and the load balancer's checks take nearly all of the default. Where the
 migration on the copy of the database (section 4) takes longer than a few
-seconds, set the grace to the migration's time plus 180 seconds, in
+seconds, set the grace to the migration's time plus 240 seconds (the
+measured 182 and a margin), in
 `infra/deploy.config.json` (`devHealthCheckGraceSeconds`,
 `prodHealthCheckGraceSeconds` for a named environment) before the upgrade:
 
@@ -443,8 +477,8 @@ in the release you would go back to: one that only logs the error starts and
 runs on the newer schema, which is the mixed state this path avoids. The
 order is:
 
-1. Stop the service if it runs: `./deploy.sh --stopped`, and wait for the
-   tasks as in
+1. Stop the service if it runs: `./deploy.sh --stopped`, then read the
+   count and wait for the tasks as in
    [A release that forbids mixed versions](#a-release-that-forbids-mixed-versions).
    The stop keeps the pinned image, which after an upgrade is the target.
 2. Restore the database: the snapshot taken with the service stopped, or a
