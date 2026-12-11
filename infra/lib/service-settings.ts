@@ -12,11 +12,13 @@ import { absent } from './data-settings';
 export const DEFAULT_HEALTH_CHECK_GRACE_SECONDS = 180;
 /**
  * Not under the default: a task took between 134 and 182 seconds from RUNNING
- * to a healthy target with no migration to speak of. Not over two hours: the
- * deployment gate's window follows the grace, and a deployment that can take
- * longer than that to show it failed wants another plan.
+ * to a healthy target with no migration to speak of. Not over an hour: the
+ * deployment gate's window follows the grace (65 minutes at the maximum), and
+ * the grace and the window together have to end well inside the time
+ * CloudFormation waits for a service to settle. A migration that takes longer
+ * wants another plan.
  */
-const GRACE_SECONDS = { min: DEFAULT_HEALTH_CHECK_GRACE_SECONDS, max: 7200 };
+const GRACE_SECONDS = { min: DEFAULT_HEALTH_CHECK_GRACE_SECONDS, max: 3600 };
 
 /** The deployment gate's window when the grace is the default, in minutes. */
 const GATE_MINUTES_AT_LEAST = 15;
@@ -29,7 +31,9 @@ const GATE_MINUTES_PAST_GRACE = 5;
  * minimum of 0. It is a statement about one run (`-c serviceStopped=on`;
  * deploy.sh `--stopped`): the next deploy that does not say it starts the
  * service again. bin/app.ts refuses it from deploy.config.json for that
- * reason. A value such as `true` is refused and not read as off.
+ * reason, and under an environment's name (`devServiceStopped`): the one key
+ * is the stop in every environment. A value such as `true` is refused and
+ * not read as off.
  */
 export function checkedServiceStopped(value: unknown): boolean {
   if (absent(value)) return false;

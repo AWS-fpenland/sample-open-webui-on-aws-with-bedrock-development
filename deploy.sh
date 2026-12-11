@@ -789,13 +789,14 @@ if [[ ! "$OWUI_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]; then
   exit 1
 fi
 if [[ "$SERVICE_STOPPED" == "on" && -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
-  # The stop is the step before the new image. With both in one run the new
-  # image would be in the template a failed upgrade rolls back to, and the pin
-  # would move before the old tasks have ended.
+  # The stop is the step before the new image, and changes nothing else: an
+  # image that changed with it would be in the template a failed upgrade
+  # rolls back to, and the pin would move before the old tasks have ended.
   err "--stopped (SERVICE_STOPPED=on) keeps the pinned image, and this run names another:"
   err "  pinned: $PINNED_IMAGE"
   err "  named:  $OWUI_IMAGE"
-  err "Stop the service first, then run the upgrade without --stopped (docs/UPGRADE_RUNBOOK.md)."
+  err "Run the stop without --image, --image-latest and the OPEN_WEBUI_IMAGE line in $ENV_FILE;"
+  err "then run the upgrade with the image and without --stopped (docs/UPGRADE_RUNBOOK.md)."
   exit 1
 fi
 if [[ -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then

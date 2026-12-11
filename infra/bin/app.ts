@@ -321,6 +321,14 @@ for (const key of ['serviceStopped', 'devServiceStopped', 'prodServiceStopped'])
     );
   }
 }
+// The one key stops the service of whichever environment the run names. An
+// environment's own key would be passed over without a word, and the operator
+// would take a running service for a stopped one.
+for (const key of ['devServiceStopped', 'prodServiceStopped']) {
+  if (!absent(app.node.tryGetContext(key))) {
+    throw new Error(`${key} is not a setting: the stop is -c serviceStopped=on in every environment (deploy.sh --stopped).`);
+  }
+}
 const serviceStopped = checkedServiceStopped(app.node.tryGetContext('serviceStopped'));
 // `healthCheckGraceSeconds` is this deployment's own and read like the data
 // layer's settings.

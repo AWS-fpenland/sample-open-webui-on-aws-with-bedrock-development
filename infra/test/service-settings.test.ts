@@ -68,21 +68,21 @@ describe('the settings', () => {
     expect(() => checkedServiceStopped(value)).toThrow(/serviceStopped must be 'on' or 'off'/);
   });
 
-  test('healthCheckGraceSeconds: 180 when not given, a whole number from 180 to 7200 when said', () => {
+  test('healthCheckGraceSeconds: 180 when not given, a whole number from 180 to 3600 when said', () => {
     expect(DEFAULT_HEALTH_CHECK_GRACE_SECONDS).toBe(180);
     expect(checkedHealthCheckGraceSeconds(undefined)).toBe(180);
     expect(checkedHealthCheckGraceSeconds('')).toBe(180);
     expect(checkedHealthCheckGraceSeconds('180')).toBe(180);
     expect(checkedHealthCheckGraceSeconds('900')).toBe(900);
     // The config file gives a number.
-    expect(checkedHealthCheckGraceSeconds(7200)).toBe(7200);
+    expect(checkedHealthCheckGraceSeconds(3600)).toBe(3600);
   });
 
-  test.each(['179', '7201', '0', '-300', '300.5', '5m', '0x100', '1e3', ' 300', 179, 300.5, true, ['300']])(
+  test.each(['179', '3601', '7200', '0', '-300', '300.5', '5m', '0x100', '1e3', ' 300', 179, 300.5, true, ['300']])(
     'healthCheckGraceSeconds %p is refused',
     (value) => {
       expect(() => checkedHealthCheckGraceSeconds(value))
-        .toThrow(/healthCheckGraceSeconds must be a whole number of seconds from 180 to 7200/);
+        .toThrow(/healthCheckGraceSeconds must be a whole number of seconds from 180 to 3600/);
     },
   );
 
@@ -90,7 +90,7 @@ describe('the settings', () => {
     // Up to ten minutes of grace the window is what it was.
     expect([180, 181, 300, 600].map(deploymentGateMinutes)).toEqual([15, 15, 15, 15]);
     // A part of a minute counts as a minute.
-    expect([601, 660, 900, 1800, 7200].map(deploymentGateMinutes)).toEqual([16, 16, 20, 35, 125]);
+    expect([601, 660, 900, 1800, 3600].map(deploymentGateMinutes)).toEqual([16, 16, 20, 35, 65]);
   });
 });
 
@@ -160,7 +160,13 @@ describe('the Compute template', () => {
     expect(dev.status).toBe(0);
     expect(service(dev.templates['OpenWebUI-Dev-Compute']).grace).toBe(1200);
     expect(service(dev.templates['OpenWebUI-Dev-Compute']).gate.EvaluationPeriods).toBe(25);
-  }, 2 * TIMEOUT);
+
+    // The plain key is the deployment without an environment's: dev does not take it.
+    const other = withConfigFile({ healthCheckGraceSeconds: 900 }, ['-c', 'environment=dev']);
+    expect(other.status).toBe(0);
+    expect(service(other.templates['OpenWebUI-Dev-Compute']).grace).toBe(180);
+    expect(service(other.templates['OpenWebUI-Dev-Compute']).gate.EvaluationPeriods).toBe(15);
+  }, 3 * TIMEOUT);
 });
 
 describe('what synthesis refuses', () => {
@@ -182,9 +188,17 @@ describe('what synthesis refuses', () => {
     TIMEOUT,
   );
 
+  // Passed over in silence, it would leave a running service that the operator takes for a stopped one.
+  test('the stop under an environment\'s name: the one key is the stop everywhere', () => {
+    const s = synthesize([...OFFLINE_ARGS, ...NO_METERING, '-c', 'environment=dev', '-c', 'devServiceStopped=on']);
+    expect(s.status).not.toBe(0);
+    expect(s.output).toContain('devServiceStopped is not a setting');
+    expect(s.output).toContain('-c serviceStopped=on');
+  }, TIMEOUT);
+
   test('a grace under the default', () => {
     const s = synthesize([...OFFLINE_ARGS, ...NO_METERING, '-c', 'healthCheckGraceSeconds=60']);
     expect(s.status).not.toBe(0);
-    expect(s.output).toContain('healthCheckGraceSeconds must be a whole number of seconds from 180 to 7200, got "60"');
+    expect(s.output).toContain('healthCheckGraceSeconds must be a whole number of seconds from 180 to 3600, got "60"');
   }, TIMEOUT);
 });
