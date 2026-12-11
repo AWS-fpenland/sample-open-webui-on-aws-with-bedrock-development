@@ -402,6 +402,18 @@ export class ComputeStack extends cdk.Stack {
         // users it refuses sign-in. Fixed here so no operator setting can
         // change it.
         WEBUI_AUTH: 'true',
+        // Open WebUI's own JSON code stays on Python's json module. With
+        // ENABLE_ORJSON on (the image's default from v0.12.0; off at v0.11.3)
+        // the orjson library parses every request body and renders every JSON
+        // response, and every release Open WebUI pins (3.11.9, v0.11.3 to
+        // v0.14.0) is in the range of four advisories that have no fixed
+        // release: PYSEC-2026-4403, PYSEC-2026-4404, PYSEC-2026-4405 and
+        // PYSEC-2026-4406. Fixed here so no operator setting can turn it on.
+        // It goes back to the application's default once an orjson release
+        // fixes all four and the Open WebUI release deployed pins that one.
+        // What it does not cover: docs/AWS_DEPLOYMENT_GUIDE.md, "Select the
+        // upstream image behavior".
+        ENABLE_ORJSON: 'false',
         // Encrypt tool/function valve values at rest (Fernet keyed off
         // WEBUI_SECRET_KEY). Existing plaintext valve rows stay readable
         // (decrypt_valves passes dicts through) and encrypt on next save.
