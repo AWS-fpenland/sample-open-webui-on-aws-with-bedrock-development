@@ -595,8 +595,10 @@ when its redelivery carries the same event time.
 
 That is how an event is settled whose `usage_scope` is `turn` or absent, or
 that has no chat ID or no message ID: an event from Open WebUI before 0.12.5,
-the canary's event, an event of filter 1.1.0 or earlier, a line filter 1.1.0
-dropped and you send again. Its counts are the charge.
+a canary's event, an event of filter 1.1.0 or earlier, a line filter 1.1.0
+dropped and you send again. Its counts are the charge (the capture canary's
+event is settled the same way and charged nothing:
+[what each canary leaves in the books](#what-each-canary-leaves-in-the-books)).
 
 An event with `usage_scope` `message` and a chat and message ID is a running
 sum, and is settled against a record of what has been charged for it,
@@ -1131,7 +1133,7 @@ until its manifest is cleaned up.
 | Pricing read, metric, or filter failure | Logs/signals and preserves chat, in both modes: a failed price read estimates the request at $0 | Complete accounting for the affected request |
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |
 | Block canary | Real Cognito auth (the canary client's `ADMIN_USER_PASSWORD_AUTH`, signed with the function's role) + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |
-| Capture canary | Synthetic EventBridge event reaches debit/counter settlement | Open WebUI filter health, real model usage, or estimate matching |
+| Capture canary | Synthetic EventBridge event reaches debit/counter settlement; the event is settled and is not spend ([the books](#what-each-canary-leaves-in-the-books)) | Open WebUI filter health, real model usage, or estimate matching; that an event is priced or that `SettledUSD` moves |
 | Served canary | A request the gateway admits is answered 200 with a model's reply, on each lane it is given: real Cognito auth, the gateway's authorizer, the interceptor's admission, the gateway role's call to Bedrock ([the served canary](#the-served-canary)) | The application, the pipe or the filter (it calls the gateway directly); a lane it is not given; streaming; a model other than the one it asks; that the reply's content is right |
 | Disable seeded filter | Stops new Open WebUI usage events while chat continues | Capture canary failure—the canary bypasses the filter |
 | Nightly reconciliation | Compares D-2 ledger token totals with the Cost Explorer usage types the stack's own account was billed in the stack's Region, above a volume floor ([what it compares](#what-the-reconciliation-compares)) | Deployment/project-isolated invoice accuracy: two deployments in one account and Region share the comparison |
@@ -1181,7 +1183,9 @@ that user's counter for the month: every run sets the policy's limits again
 and the block canary sets `used_usd` back to its pinned value, so an edit to a
 canary user's policy or counter through the admin API lasts until that
 canary's next run (the capture and served canaries' counters are not written
-by their canaries).
+by their canaries). The capture canary's row also holds `synthetic`, which
+says that this user's events have no model call behind them
+([what each canary leaves in the books](#what-each-canary-leaves-in-the-books)).
 
 Each canary signs in as a user of the pool that it makes itself
 (`metering-block-canary@example.invalid`,
@@ -1350,10 +1354,55 @@ above $2,500 per million tokens, and the counter starts again each month. At
 list price in `us-east-1` (2026-12) the three calls with the models above
 cost about $0.00003 an hour, $0.02 a month ([costs](COSTS.md#optional-metering-module-cost)).
 
+### What each canary leaves in the books
+
+| Canary | What it writes each run | Counted as spend | What the bill holds |
+|---|---|---|---|
+| Block | Its user's policy row and counter (`used_usd` pinned at the limit). The gateway refuses its one request before admission: no estimate, no event, no ledger row | Nothing | Nothing: no model is called |
+| Capture | Its user's policy row, with `synthetic` true; one usage event of 1,000 input and 100 output tokens that no model call stands behind. The debit function settles it: the idempotency row, a ledger row (`source` `CANARY`, `synthetic` true, `usd` 0, `usd_list` what the tokens would cost), and the user's counter (`req_count` and the token counts move, `used_usd` does not) | Nothing: not in `SettledUSD` or `SettledCalls`, on no group's counter, not on the ledger side of the reconciliation (reported apart, under `synthetic`); the console shows the row as "canary, not spend" | Nothing: no model is called |
+| Served | Its user's policy row; for each lane an admission estimate, a real call, and the usage event of the reply. The debit function settles the estimate and writes a ledger row (`source` `CANARY`, no `synthetic`) | All of it: `SettledUSD`, `SettledCalls`, the user's counter, the group `unassigned`, the ledger side of the reconciliation | The same calls, at the same token counts ([the served canary](#the-served-canary)) |
+
+**What marks the capture canary's event.** Not a field of the event. At
+every run, before it sends the event, the capture canary writes `synthetic`
+(a Boolean, true) on the policy row of its own user
+(`POLICY#USER#<sub>`). The debit function looks for it only when an event
+says `source` `CANARY` and closes no admission estimate, with one consistent
+read of that row, and then settles the event without dollars and logs
+`synthetic usage settled for …` with the list price in place of the two
+metrics. A read that fails fails the invocation before anything is written,
+and the event is delivered again.
+
+**Who can put events on the bus, and what the mark gives them.** The bus has
+no resource policy, so it is the principals of the account that IAM allows
+`events:PutEvents` on it: the application's task role (the filter runs in
+the application), the three canary functions, and whoever administers the
+account. `source` is theirs to write, which is why it decides nothing by
+itself: an event that says `CANARY` for a subject whose policy row holds no
+mark is counted like any other. The mark is in the metering table. The
+application's role can read items of that table and write none, so it
+cannot mark a user; and what it could gain by it, it has already, since it
+is the application that decides whether a usage event is sent at all. A
+request the gateway admitted is spend whatever the row says: its event
+closes the admission's estimate, and an estimate no event closes is refunded
+by the sweeper, not hidden. Writing the mark takes write access to the
+table, which the module's own functions and the account's administrators
+have, and with it a counter or a limit can be written directly. The admin
+API cannot set the mark: a policy saved through it replaces the row without
+it, and the canary's next run writes it again before its event. To see who
+holds it, scan for policy rows with `synthetic`; a deployment has one, the
+capture canary's user.
+
+A capture-canary row settled before this (a release older than the mark) has
+no `synthetic` and stays as it was written: counted, 1,100 tokens of
+`CANARY_MODEL` an hour on the ledger side of its day. The reconciliation
+reads a day once, two days later, so those rows end with the second day
+after the release; nothing needs to be deleted. A debit function setting
+that named canary subjects (`CANARY_SUBS`) is gone: nothing could set it.
+
 ### What the reconciliation compares
 
 `ReconciliationDriftPct` is, for day D-2, the difference between the tokens of
-the settled ledger rows and the tokens Cost Explorer reports, as a percentage
+the settled ledger rows that are not `synthetic` and the tokens Cost Explorer reports, as a percentage
 of the billed tokens and without its sign, for each model and for all of them
 (`Model` `ALL`), where at least the volume floor was billed. The
 billed side is every page of one Cost Explorer query, grouped by Region and
@@ -1406,7 +1455,9 @@ gives (thousands of tokens for a token type):
 | `other_region` | Every usage type that holds `-mantle-` under any other Region, by Region, whatever its form | The ledger does not say which Region a request was served in; see the Region item above |
 
 Neither key has a metric or an alarm. To read the report, open the
-reconciler's log group and take the last JSON line.
+reconciler's log group and take the last JSON line. The same report counts
+the day's `synthetic` ledger rows (the capture canary's, 24 a day) and their
+tokens under `synthetic`; they are on neither side of the comparison.
 
 The two sides are joined on the model's name. The ledger holds the id the
 request named, without its routing scope (`global.`, `us.`, …); the bill's
