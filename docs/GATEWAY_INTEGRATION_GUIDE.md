@@ -320,8 +320,10 @@ contract—including what ENFORCE refuses and what OBSERVE forwards—is owned b
   model list (`ListModels`) and inference (`CreateInference`), on the
   account's Mantle projects in the gateway's Region
   (`arn:<partition>:bedrock-mantle:<region>:<account>:project/*`), and no
-  other. A request runs in the project it names, or in `default`; a policy
-  cannot hold the role to one model here, only to projects. A request the
+  other. A request runs in the project it names, or in `default`. The
+  resource of both actions is the project; holding the role to named models
+  would be a condition on `bedrock-mantle:Model`, which this sample does not
+  set and has not tested. A request the
   connector would send on as any other Mantle action is refused with 403
   `access_denied`. With the metering
   module on, the role also denies
