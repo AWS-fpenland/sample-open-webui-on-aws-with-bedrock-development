@@ -153,9 +153,10 @@ describe('the data layer\'s settings', () => {
 });
 
 describe('what each setting takes (lib/data-settings.ts)', () => {
-  test('nothing given is the defaults: 7 days, 1 day, no failover', () => {
+  test('nothing given is the defaults: 7 days, 1 day, no failover, no access control', () => {
     expect(DATA_SETTING_DEFAULTS).toEqual({
       auroraBackupRetentionDays: 7, redisSnapshotRetentionDays: 1, redisFailover: false,
+      redisAccessControl: 'off', redisPasswordSerial: 1,
     });
     expect(checkedDataSettings({})).toEqual(DATA_SETTING_DEFAULTS);
     expect(checkedDataSettings({
