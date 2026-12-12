@@ -612,8 +612,27 @@ architecture rather than describing the default as compliant.
   Mantle.
 - The gateway and project-provisioning roles currently require broad
   `bedrock-mantle:*` permissions on `*` in this implementation.
-- The Fargate task role has scoped bucket/secret access plus Mantle discovery
-  permissions and log permissions.
+- The Fargate task role has scoped bucket/secret access, log permissions and
+  one Mantle action: `bedrock-mantle:ListModels` on the account's Mantle
+  projects in the deployment's Region
+  (`arn:<partition>:bedrock-mantle:<region>:<account>:project/*`). That is
+  the Claude pipe's model list (`GET /v1/models`, signed with the task role,
+  because Open WebUI asks a pipe for its models with no user in the
+  request), the one Mantle call the container makes with this role. An
+  earlier deployment held `bedrock-mantle:Get*`, `bedrock-mantle:List*` and
+  `bedrock-mantle:CallWithBearerToken` on `*` here; an update narrows the
+  statement in place. If you have added a Mantle call to the container, add
+  its action to the role's statement in `infra/lib/compute-stack.ts`: a call
+  the role is not allowed is refused at run time (403 `access_denied`,
+  naming the action), not at deployment. That holds for the Claude pipe's
+  `SIGV4_FALLBACK` valve: it sends inference with the task role, which is
+  `bedrock-mantle:CreateInference`, and the task role is not given it (nor
+  was it before this change), so a chat on that path is refused until you
+  add the action to the task role's statement. The allow names the
+  deployment's Region, which is the pipe's `MANTLE_REGION` valve as
+  deployed: a valve changed to another Region (or emptied outside
+  `us-east-1`, the pipe's own default) lists models there, which this role
+  is refused, and the Claude lane shows a discovery error.
 - AgentCore Policy and Bedrock Guardrails are not deployed by default.
 - Cognito self-sign-up is off unless the deployment passes `--self-signup`.
 - With metering, the canary app client that the gateway also trusts offers only
@@ -893,7 +912,9 @@ it by advertising every catalog model in every lane.
 
 The pipe did not find a usable OAuth session and `SIGV4_FALLBACK` is off. Use
 Cognito sign-in. Enabling fallback switches to a shared Fargate task-role call
-and loses per-user gateway attribution.
+and loses per-user gateway attribution; the task role as deployed is refused
+that call until you add `bedrock-mantle:CreateInference` to it
+([Identity and permissions](#identity-and-permissions)).
 
 ### Application returns 5xx/504
 
