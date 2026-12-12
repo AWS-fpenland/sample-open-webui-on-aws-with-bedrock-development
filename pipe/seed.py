@@ -27,11 +27,17 @@ install, refresh only the pipe `content` and (re)assert the two connections if
 absent — admin edits to valves, model visibility, or connection settings are
 preserved. Idempotent; failure never blocks the app.
 
+The connection lists (`openai.api_base_urls`, `openai.api_keys`,
+`openai.api_configs`) are read, added to and written back in one transaction,
+under a lock every seeder of this sample takes first (CONNECTIONS_LOCK): tasks
+that start together, each with its seeders, add each connection once.
+
 Environment (set by the CDK compute stack):
   GATEWAY_INFERENCE_URL  - gateway …/inference base URL (required to seed connections)
   DATABASE_URL           - composed by the container command
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -45,6 +51,13 @@ PIPE_PATH = os.environ.get("CLAUDE_PIPE_PATH", "/tmp/gateway_anthropic_pipe.py")
 FUNCTION_ID = "gateway_anthropic"
 WAIT_SECONDS = int(os.environ.get("SEED_TIMEOUT", "600"))
 GATEWAY_INFERENCE_URL = os.environ.get("GATEWAY_INFERENCE_URL", "").strip()
+
+# The key of the PostgreSQL advisory lock under which a seeder of this sample
+# reads and writes Open WebUI's connection lists. The same number in every
+# seeder that writes them (pipe/bedrock_gateway_seed.py): the bytes of
+# "owuiconn". An advisory lock and not a lock on the rows, because on a new
+# database the rows are not there yet to be locked.
+CONNECTIONS_LOCK = 8032017555938831982
 
 
 def connect():
@@ -105,11 +118,40 @@ def _cfg_set(cur, key, value):
     )
 
 
+@contextlib.contextmanager
+def connections_transaction(cur):
+    """One transaction for the statements inside, begun by taking the lock.
+
+    The connection is in autocommit, so the transaction is opened and closed
+    here in words. READ COMMITTED: each read inside sees what the seeder that
+    held the lock before this one committed. The lock ends with the
+    transaction, whichever way it ends; a statement that fails undoes the
+    writes before it.
+    """
+    cur.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+    try:
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (CONNECTIONS_LOCK,))
+        yield
+        cur.execute("COMMIT")
+    except BaseException:
+        try:
+            cur.execute("ROLLBACK")
+        except Exception:  # noqa: BLE001  (a connection that is gone has rolled back)
+            pass
+        raise
+
+
 def seed_connections(cur) -> str:
     """(Re)assert the two gateway OpenAI connections in app config, without
     disturbing any other connections the admin has added."""
     if not GATEWAY_INFERENCE_URL:
         return "connections skipped (no GATEWAY_INFERENCE_URL)"
+    with connections_transaction(cur):
+        return _seed_connections(cur)
+
+
+def _seed_connections(cur) -> str:
+    """The read, the append and the write: inside connections_transaction."""
     gw_url = f"{GATEWAY_INFERENCE_URL.rstrip('/')}/v1"
 
     urls = _cfg_get(cur, "openai.api_base_urls", [])

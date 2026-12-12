@@ -19,12 +19,13 @@ import importlib.util
 import json
 import logging
 import pathlib
+import random
 import re
 import sys
 import types
 
 import pytest
-from test_seeders import Database
+from test_seeders import Database, Schedule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GATEWAY_ID = "gw_EXAMPLE1234567890abcd"
@@ -86,8 +87,9 @@ def _base_seeded(monkeypatch):
 
 
 def _stop_config_writes(monkeypatch, module, db, after, once=False):
-    """The module's database gives out after `after` writes to the config
-    table: at each later one, or (`once`) at the next one only."""
+    """The module's database goes away after `after` writes to the config
+    table: at each later one, or (`once`) at the next one only. `stopped`
+    gets what the database holds once the connection is gone."""
     state = {"writes": 0, "stopped": [], "armed": True}
     real_connect = db.connect
 
@@ -103,6 +105,7 @@ def _stop_config_writes(monkeypatch, module, db, after, once=False):
                 if sql.lstrip().startswith("INSERT INTO config"):
                     if state["armed"] and state["writes"] >= after:
                         state["armed"] = not once
+                        conn.lost()
                         state["stopped"].append(copy.deepcopy(db.config))
                         raise ConnectionError("the database went away")
                     state["writes"] += 1
@@ -258,8 +261,9 @@ def test_an_address_that_is_not_a_bedrock_gateway_s_seeds_no_connection(monkeypa
 
 
 def test_the_seeder_waits_for_the_base_seeder_s_connections_before_it_writes_its_own(monkeypatch):
-    """Both seeders read the lists, add to them and write them back. On a new
-    database they start together; this one goes second."""
+    """On a new database both seeders start together. The lock keeps both
+    their connections whoever is first; this one goes second, so that the
+    list reads `gw`, `gwr`, `bgw`."""
     db = Database()
     module, _ = _seeder(monkeypatch, db)
     # One `time` for both modules: the clock is the one put there last.
@@ -283,23 +287,20 @@ def test_the_seeder_waits_for_the_base_seeder_s_connections_before_it_writes_its
 
 
 @pytest.mark.parametrize("written", [1, 2, 3])
-def test_a_base_seeder_stopped_between_two_of_its_writes_is_still_waited_for(monkeypatch, written, caplog):
+def test_a_base_seeder_stopped_between_two_of_its_writes_has_written_none_and_is_still_waited_for(monkeypatch, written, caplog):
     """pipe/seed.py writes the switch, the addresses, the keys and the
-    settings, in that order and each by itself. Until the last of them is
-    there this seeder writes nothing: what it would read is half a state."""
+    settings in one transaction: stopped before its end, none of them is
+    there, and this seeder goes on waiting for `gw` and `gwr`."""
     db = Database()
     base, _ = _seeder(monkeypatch, db, name="seed", BEDROCK_GATEWAY_OPENAI_URL=None, SEED_TIMEOUT="30")
-    _stop_config_writes(monkeypatch, base, db, after=written)
+    state = _stop_config_writes(monkeypatch, base, db, after=written)
     base.main()
-    assert len(db.config) == written and "openai.api_configs" not in db.config
-    if written >= 2:
-        assert db.config["openai.api_base_urls"] == [f"{SAMPLE_GATEWAY}/v1"] * 2
-    before = copy.deepcopy(db.config)
+    assert state["writes"] >= written and db.config == {} and db.locks == {}
 
     module, _ = _seeder(monkeypatch, db, SEED_TIMEOUT="30")
     with caplog.at_level(logging.INFO):
         module.main()
-    assert db.config == before
+    assert db.config == {} and db.locks == {}
     assert "connection_done=False" in caplog.text
 
 
@@ -316,28 +317,114 @@ def test_one_of_the_base_seeder_s_two_connections_is_not_enough(monkeypatch):
 
 
 @pytest.mark.parametrize("written", [0, 1, 2, 3])
-def test_a_run_stopped_between_two_of_its_own_writes_leaves_no_address_without_its_settings_and_the_next_look_completes_it(
-    monkeypatch, written
-):
+def test_a_run_stopped_between_two_of_its_own_writes_has_written_none_and_the_next_look_writes_them_all(monkeypatch, written):
     db = _base_seeded(monkeypatch)
     before = copy.deepcopy(db.config)
     module, _ = _seeder(monkeypatch, db)
     state = _stop_config_writes(monkeypatch, module, db, after=written, once=True)
     module.main()
 
-    # What was in the database when it stopped: every address has its settings.
-    [stopped] = state["stopped"]
-    for idx, url in enumerate(stopped["openai.api_base_urls"]):
-        assert stopped["openai.api_configs"][str(idx)]["prefix_id"] in ("gw", "gwr", "bgw"), (idx, url)
-    if len(stopped["openai.api_base_urls"]) == 3:
-        assert stopped["openai.api_configs"]["2"] == OWN_CONNECTION
-    assert stopped["openai.api_base_urls"][:2] == before["openai.api_base_urls"]
+    # What was in the database when it stopped: what was there before the run.
+    assert state["stopped"] == [before]
     # And after the same run's next look: one connection, whole, a key for each address.
     assert _connections(db)[:2] == list(zip(before["openai.api_base_urls"], before["openai.api_configs"].values()))
     assert _connections(db)[2:] == [(OPENAI_URL, OWN_CONNECTION)]
     assert sorted(db.config["openai.api_configs"]) == ["0", "1", "2"]
     assert db.config["openai.api_keys"] == ["", "", ""]
     assert db.config["openai.enable"] is True
+    assert db.locks == {}
+
+
+def test_an_address_with_no_key_of_its_own_is_given_its_empty_key(monkeypatch):
+    """The lists as a run of this file from before its writes were one
+    transaction could leave them: the connection whole, its key not written."""
+    db = _base_seeded(monkeypatch)
+    module, _ = _seeder(monkeypatch, db)
+    module.main()
+    db.config["openai.api_keys"].pop()
+    before = copy.deepcopy(db.config)
+    module.main()
+    assert db.config == {**before, "openai.api_keys": ["", "", ""]}
+
+
+def test_both_seeders_take_one_lock_and_write_the_lists_under_it(monkeypatch):
+    db = Database()
+    base, _ = _seeder(monkeypatch, db, name="seed", BEDROCK_GATEWAY_OPENAI_URL=None)
+    base.main()
+    assert db.lock_keys == {base.CONNECTIONS_LOCK} and db.locks == {}
+    module, _ = _seeder(monkeypatch, db)
+    module.main()
+    assert module.CONNECTIONS_LOCK == base.CONNECTIONS_LOCK == int.from_bytes(b"owuiconn", "big")
+    assert db.lock_keys == {base.CONNECTIONS_LOCK} and db.locks == {}
+    # (The double refuses a write to the lists by a connection without the lock.)
+    assert db.refused == []
+
+
+# Seeders that start at the same moment on a new database, as the tasks of a
+# first deployment do: each list is the seeders, in the order their threads
+# are named A, B, …
+TOGETHER = {
+    "two tasks of the base sample": ["seed", "seed"],
+    "one task with a Bedrock Gateway": ["seed", "bedrock_gateway_seed"],
+    "a task's gateway seeder and another task's base seeder": ["seed", "bedrock_gateway_seed", "seed"],
+    "two tasks with a Bedrock Gateway": ["seed", "bedrock_gateway_seed", "seed", "bedrock_gateway_seed"],
+}
+
+
+def _orders(names, count=120):
+    """Orders of turns, the same at every run: a seeder gets one to six
+    statements, then another does."""
+    rng = random.Random(239)
+    for _ in range(count):
+        order = []
+        while len(order) < 150:
+            order += [rng.choice(names)] * rng.randint(1, 6)
+        yield order
+
+
+def _run_together(monkeypatch, seeders, order):
+    db = Database()
+    db.admins = ["admin-1"]
+    names = "ABCD"[: len(seeders)]
+    modules = [_seeder(monkeypatch, db, name=name, BEDROCK_GATEWAY_OPENAI_URL=None if name == "seed" else OPENAI_URL)[0] for name in seeders]
+    schedule = Schedule(db, order)
+    schedule.run({name: module.main for name, module in zip(names, modules)})
+    return db, schedule
+
+
+@pytest.mark.parametrize("case", TOGETHER)
+def test_seeders_that_start_together_with_their_reads_and_writes_interleaved_lose_no_connection_and_double_none(monkeypatch, case):
+    seeders = TOGETHER[case]
+    expected = [(f"{SAMPLE_GATEWAY}/v1", "gw"), (f"{SAMPLE_GATEWAY}/v1", "gwr")]
+    if "bedrock_gateway_seed" in seeders:
+        expected.append((OPENAI_URL, "bgw"))
+    waited = 0
+    for number, order in enumerate(_orders("ABCD"[: len(seeders)])):
+        db, schedule = _run_together(monkeypatch, seeders, list(order))
+        where = f"order {number}: {''.join(order[:60])}"
+        assert schedule.errors == [] and db.refused == [], where
+        # Each connection once, each address with its own settings and its own key.
+        assert [(url, conf and conf.get("prefix_id")) for url, conf in _connections(db)] == expected, where
+        assert sorted(db.config["openai.api_configs"]) == [str(i) for i in range(len(expected))], where
+        assert all(conf["auth_type"] == "system_oauth" for _, conf in _connections(db)), where
+        assert db.config["openai.api_keys"] == [""] * len(expected), where
+        assert db.config["openai.enable"] is True and db.locks == {}, where
+        assert set(db.functions) == {"gateway_anthropic" if name == "seed" else "bedrock_gateway_anthropic" for name in seeders}, where
+        waited += schedule.waited_for_the_lock
+    # The orders are not all one seeder after another: in some, a seeder asked for the lock while another held it.
+    assert waited > 0
+
+
+def test_a_seeder_that_asks_for_the_lock_while_another_holds_it_reads_what_that_one_wrote(monkeypatch):
+    """One order by hand: A reads the three lists and stops before its
+    writes; B gets as far as it can; then each in turn."""
+    seeders = ["seed", "seed"]
+    # A's first ten statements: the function table, the function (three), the config table, BEGIN, the lock, three reads.
+    db, schedule = _run_together(monkeypatch, seeders, ["A"] * 10 + ["B"] * 40)
+    assert schedule.errors == [] and db.refused == []
+    assert schedule.waited_for_the_lock == 1
+    assert [conf["prefix_id"] for _, conf in _connections(db)] == ["gw", "gwr"]
+    assert db.config["openai.api_keys"] == ["", ""]
 
 
 def test_keys_fewer_than_addresses_are_filled_so_that_the_new_connection_s_key_is_its_own(monkeypatch):

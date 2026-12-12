@@ -29,6 +29,11 @@ in place. Nothing is removed, here or when the setting is taken out again
 (the guide says what an administrator deletes then). Idempotent; failure
 never blocks the app.
 
+The connection lists are read, added to and written back in one transaction,
+under the lock pipe/seed.py takes for the same lists (CONNECTIONS_LOCK): tasks
+that start together, each with its seeders, add each connection once, and a
+run that stops part-way leaves the lists as they were.
+
 Environment (set by the CDK compute stack):
   BEDROCK_GATEWAY_OPENAI_URL     - https://bedrock-runtime.<region>.amazonaws.com/gateway/<id>/openai/v1
   BEDROCK_GATEWAY_ANTHROPIC_URL  - …/gateway/<id>/anthropic (read by the function, not here)
@@ -36,6 +41,7 @@ Environment (set by the CDK compute stack):
   DATABASE_URL                   - composed by the container command
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -71,6 +77,12 @@ license: MIT-0
 # The shape of a Bedrock Gateway's OpenAI address: with the prefix, what makes
 # a connection this seeder's. The whole string (fullmatch), to its last character.
 GATEWAY_OPENAI_URL = re.compile(r"https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/gateway/gw_[A-Za-z0-9]+/openai/v1")
+
+# The key of the PostgreSQL advisory lock under which a seeder of this sample
+# reads and writes Open WebUI's connection lists: pipe/seed.py's number, which
+# a test holds equal. An advisory lock and not a lock on the rows, because on
+# a new database the rows are not there yet to be locked.
+CONNECTIONS_LOCK = 8032017555938831982
 
 
 def connect():
@@ -136,6 +148,25 @@ def _cfg_set(cur, key, value):
     )
 
 
+@contextlib.contextmanager
+def connections_transaction(cur):
+    """One transaction for the statements inside, begun by taking the lock.
+    As in pipe/seed.py: the connection is in autocommit, so the transaction
+    is opened and closed here in words; READ COMMITTED, so each read inside
+    sees what the seeder that held the lock before this one committed."""
+    cur.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+    try:
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (CONNECTIONS_LOCK,))
+        yield
+        cur.execute("COMMIT")
+    except BaseException:
+        try:
+            cur.execute("ROLLBACK")
+        except Exception:  # noqa: BLE001  (a connection that is gone has rolled back)
+            pass
+        raise
+
+
 def _config_of(configs, idx) -> dict:
     conf = configs.get(str(idx)) if isinstance(configs, dict) else None
     return conf if isinstance(conf, dict) else {}
@@ -144,11 +175,9 @@ def _config_of(configs, idx) -> dict:
 def base_connections_present(cur) -> bool:
     """seed.py has written its two connections, or has none to write.
 
-    seed.py and this file both read the connection lists, add to them and
-    write them back, each in the background and neither under a lock. This
-    file goes second: it adds its connection only once seed.py's are there,
-    and seed.py writes nothing more after that (the key read here last is
-    the one seed.py writes last).
+    Read inside connections_transaction, with the lists this file then
+    adds to. The lock alone keeps both seeders' connections; going second
+    keeps their order in the list: `gw`, `gwr`, then `bgw`.
     """
     if not GATEWAY_INFERENCE_URL:
         return True
@@ -162,7 +191,7 @@ def base_connections_present(cur) -> bool:
 def seed_connection(cur) -> str:
     """Add the gateway's connection, or move it to the gateway now named.
     No other connection is read for more than its address and its prefix,
-    and none is written."""
+    and none is written. Called inside connections_transaction."""
     if not GATEWAY_OPENAI_URL.fullmatch(OPENAI_URL):
         return "connection skipped (BEDROCK_GATEWAY_OPENAI_URL is not a Bedrock Gateway's OpenAI address)"
 
@@ -183,7 +212,8 @@ def seed_connection(cur) -> str:
             )
         if url.rstrip("/") == OPENAI_URL:
             if len(keys) <= idx:
-                # A run that stopped between the address and its key (below).
+                # Fewer keys than addresses, as a run of this file from before
+                # its writes were one transaction could leave them.
                 keys.extend([""] * (idx + 1 - len(keys)))
                 _cfg_set(cur, "openai.api_keys", keys)
             return "connection already present"
@@ -203,13 +233,8 @@ def seed_connection(cur) -> str:
         "auth_type": "system_oauth",
         "tags": [{"name": TAG}],
     }
-    # Four rows and no transaction around them (autocommit, as seed.py runs).
-    # In this order a run that stops between two of them leaves nothing a
-    # later run takes for another's: the settings of an index no address has
-    # yet are written again by the next run, and from the address on the
-    # connection is whole (prefix and system_oauth) and found by the next run,
-    # which gives it its empty key. Never an address without its settings,
-    # which would be a connection with no prefix that sends the stored key.
+    # Four rows, one transaction (the caller's): all of them or none. The
+    # settings still go before the address.
     _cfg_set(cur, "openai.enable", True)
     _cfg_set(cur, "openai.api_configs", configs)
     _cfg_set(cur, "openai.api_base_urls", urls)
@@ -242,11 +267,13 @@ def main():
                     function_done = True
 
                 if not connection_done and table_exists(cur, "config"):
-                    if base_connections_present(cur):
-                        log.info(seed_connection(cur))
-                        connection_done = True
-                    else:
+                    with connections_transaction(cur):
+                        outcome = seed_connection(cur) if base_connections_present(cur) else None
+                    if outcome is None:
                         pause = 2
+                    else:
+                        log.info(outcome)
+                        connection_done = True
 
             conn.close()
             if function_done and connection_done:

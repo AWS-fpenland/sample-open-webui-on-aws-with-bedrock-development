@@ -1037,12 +1037,13 @@ is something else, the seeder leaves it alone, adds none, and says so in the
 log; rename that connection's prefix and start the task again. The seeder
 adds its connection after the base seeder has added `gw` and `gwr`, so on a
 first start its line comes a few seconds later; if they never come, it
-gives up after ten minutes and says so. That wait is for the seeders of one
-task. On a new database where two tasks start at the same moment, the base
-seeder of one can write its lists over what this seeder of the other has
-just added: the `bgw` connection is then missing until the next start of a
-task, which adds it. Should **Connections** ever show the gateway's address
-with no prefix, delete that connection and start a task again. If the connection is in the
+gives up after ten minutes and says so. Each of the sample's seeders reads
+the connection lists, adds to them and writes them in one database
+transaction, under a PostgreSQL advisory lock that all of them take: tasks
+that start at the same moment, on a new database too, add each connection
+once, and a seeder that is stopped part way has written none of its rows.
+The lock is the seeders' own. Open WebUI does not take it when an
+administrator saves **Connections**. If the connection is in the
 log and not in **Connections**, the application may have read its settings
 before the row was written: start the task again (`aws ecs update-service
 --force-new-deployment`).
