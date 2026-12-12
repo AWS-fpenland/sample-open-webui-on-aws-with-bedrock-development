@@ -8,9 +8,9 @@ database. Delivered and run only where the deployment names a gateway
 
 Runs in the background at container start, like seed.py, and upserts:
 
-  1. The function `bedrock_gateway_anthropic`: the Claude pipe's source
-     (pipe/gateway_anthropic_pipe.py) with pipe/bedrock_gateway_anthropic_pipe.py
-     after it. It lists and serves, with the signed-in person's own token,
+  1. The function `bedrock_gateway_anthropic`: a front matter of its own,
+     the Claude pipe's source (pipe/gateway_anthropic_pipe.py) and
+     pipe/bedrock_gateway_anthropic_pipe.py after it. It lists and serves, with the signed-in person's own token,
      what the gateway's Anthropic address gives that person.
 
   2. One native OpenAI connection, prefix "bgw", Chat Completions, to the
@@ -56,6 +56,18 @@ WAIT_SECONDS = int(os.environ.get("SEED_TIMEOUT", "600"))
 OPENAI_URL = os.environ.get("BEDROCK_GATEWAY_OPENAI_URL", "").strip().rstrip("/")
 GATEWAY_INFERENCE_URL = os.environ.get("GATEWAY_INFERENCE_URL", "").strip()
 
+# The function's own front matter, the first lines of its content: Open WebUI
+# reads a front matter only where the content begins with it, so the Claude
+# pipe's (title, id, description), which follows, is read as none.
+FRONT_MATTER = f'''"""
+title: {FUNCTION_NAME}
+id: {FUNCTION_ID}
+description: Anthropic Messages models of an Amazon Bedrock Gateway, listed and called with each person's own sign-in token.
+version: 1.0.0
+license: MIT-0
+"""
+'''
+
 # The shape of a Bedrock Gateway's OpenAI address: with the prefix, what makes
 # a connection this seeder's. The whole string (fullmatch), to its last character.
 GATEWAY_OPENAI_URL = re.compile(r"https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/gateway/gw_[A-Za-z0-9]+/openai/v1")
@@ -80,9 +92,9 @@ def table_exists(cur, name) -> bool:
 
 
 def function_content() -> str:
-    """The Claude pipe's source, then the part that is this function's."""
+    """Its front matter, the Claude pipe's source, then the part that is this function's."""
     with open(BASE_PIPE_PATH) as base, open(PIPE_PATH) as own:
-        return base.read().rstrip("\n") + "\n\n\n" + own.read()
+        return FRONT_MATTER + "\n" + base.read().rstrip("\n") + "\n\n\n" + own.read()
 
 
 def upsert_function(cur, content) -> str:

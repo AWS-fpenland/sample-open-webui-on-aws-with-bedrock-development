@@ -937,12 +937,19 @@ the sample holds no list of them.
 
 **Know these before you turn it on:**
 
-- **These calls go around the metering module.** With `--metering`, the
-  module's interceptor sits in the sample's own gateway. A call through
-  `bgw` or a `Bedrock Gateway: …` model does not pass it: the module's
-  limits, prices, records and canaries do not see it, and a person over
-  their limit there is not stopped here. What limits these calls is the
-  Bedrock Gateway's own policy, which its owner sets.
+- **Leave the setting out of a deployment that has metering on.** With
+  `--metering`, the module's interceptor sits in the sample's own gateway.
+  A call through `bgw` or a `Bedrock Gateway: …` model does not pass it, so
+  the module does not limit or price these calls, and a person over their
+  limit there is not stopped here. What limits them is the Bedrock
+  Gateway's own policy, which its owner sets. The module still records
+  them, because its filter in Open WebUI reports every reply, whatever
+  connection it came through:
+  - each reply is stored as an unpriced record at USD 0;
+  - its tokens and one request are added to the person's counter;
+  - the alarm `open-webui-metering-unpriced-model` goes off within 15
+    minutes of the first such reply, and stays in alarm while the
+    connections are in use.
 - **The gateway's owner can see who called.** Each call carries the
   person's own token. Which of its claims the gateway keeps (the subject,
   a group, an e-mail address) and where its request records go is the
@@ -1015,10 +1022,13 @@ rows stay in Open WebUI's database, as rows of the other seeders do:
 What stops the calls whatever the deployment's state: the gateway's owner
 activates a policy version whose authorizer no longer admits the
 deployment's user pool. The gateway then refuses every token of this
-deployment, within about a minute:
+deployment, though not at once.
 [AWS says](https://docs.aws.amazon.com/bedrock/latest/userguide/gateway-getting-started.html)
 a newly activated version can take up to 60 seconds to be enforced
-everywhere.
+everywhere. Do not read that as a promise: in a trial of the preview, this
+sample's maintainers saw the previous version still decide a request 110
+seconds after a new one was activated. Allow a few minutes, and check with
+a request of your own.
 
 **Which rows are the seeder's.** The function with that id, and a connection
 whose prefix is `bgw` **and** whose address has the shape above. It writes

@@ -19,6 +19,7 @@ import importlib.util
 import json
 import logging
 import pathlib
+import re
 import sys
 import types
 
@@ -156,7 +157,7 @@ def test_the_seeder_adds_one_function_and_one_connection_and_changes_nothing_tha
     assert (row["user_id"], row["name"], row["valves"]) == ("admin-1", "Bedrock Gateway (Anthropic Messages)", {})
     claude_pipe = (ROOT / "pipe" / "gateway_anthropic_pipe.py").read_text()
     own_part = (ROOT / "pipe" / "bedrock_gateway_anthropic_pipe.py").read_text()
-    assert row["content"].startswith(claude_pipe.rstrip("\n") + "\n") and row["content"].endswith(own_part)
+    assert row["content"] == module.FRONT_MATTER + "\n" + claude_pipe.rstrip("\n") + "\n\n\n" + own_part
 
     # The connection: after the two that were there, which are as they were.
     assert _connections(db)[:2] == list(zip(config_before["openai.api_base_urls"], config_before["openai.api_configs"].values()))
@@ -497,6 +498,45 @@ def _forbidden(what):
         raise AssertionError(f"the function used {what}")
 
     return call
+
+
+def _front_matter_as_open_webui_reads_it(content):
+    """extract_frontmatter of open_webui/utils/plugin.py at v0.14.0: a front
+    matter is read only where the content's first line is the three quotes."""
+    found = {}
+    lines = content.splitlines()
+    if len(lines) < 1 or lines[0].strip() != '"""':
+        return {}
+    for line in lines[1:]:
+        if '"""' in line:
+            break
+        match = re.match(r"^\s*([a-z_]+):\s*(.*)\s*$", line, re.IGNORECASE)
+        if match:
+            found[match.group(1).strip()] = match.group(2).strip()
+    return found
+
+
+def test_the_function_s_content_begins_with_a_front_matter_of_its_own(monkeypatch):
+    seeder, _ = _seeder(monkeypatch, Database())
+    content = seeder.function_content()
+    assert _front_matter_as_open_webui_reads_it(content) == {
+        "title": "Bedrock Gateway (Anthropic Messages)",
+        "id": "bedrock_gateway_anthropic",
+        "description": "Anthropic Messages models of an Amazon Bedrock Gateway, listed and called with each person's "
+        "own sign-in token.",
+        "version": "1.0.0",
+        "license": "MIT-0",
+    }
+    # No `requirements`: Open WebUI installs what a front matter asks for.
+    # The Claude pipe's source follows whole, and its own title with it,
+    # which comes after and so is not what Open WebUI reads.
+    base = (ROOT / "pipe" / "gateway_anthropic_pipe.py").read_text()
+    assert "requirements" not in content.split('"""', 2)[1]
+    assert "title: Claude via AgentCore Gateway" in base
+    assert content.index("title: Bedrock Gateway (Anthropic Messages)") < content.index("title: Claude via AgentCore Gateway")
+    assert content.split('"""\n', 2)[2].lstrip("\n").startswith(base.rstrip("\n"))
+    # The name the row is given on a fresh install is the title.
+    assert seeder.FUNCTION_NAME == "Bedrock Gateway (Anthropic Messages)"
 
 
 @pytest.fixture
