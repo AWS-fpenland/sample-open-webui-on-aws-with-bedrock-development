@@ -1566,11 +1566,10 @@ architecture rather than describing the default as compliant.
   permitted group is answered 403 `insufficient_scope`
   ([Review registration and groups](#4-review-registration-and-groups)). With
   `gatewayGroupCheck=off` the app client alone decides.
-- These four roles are each allowed the `bedrock-mantle` actions they
+- These five roles are each allowed the `bedrock-mantle` actions they
   call, on the account's Mantle projects in the Region they call
   (`arn:<partition>:bedrock-mantle:<region>:<account>:project/*`), and none
-  holds `bedrock-mantle:*` (the Fargate task role's Mantle permissions are
-  the next item but one):
+  holds a `bedrock-mantle` action through a wildcard:
 
   | Role | Actions |
   |---|---|
@@ -1578,20 +1577,31 @@ architecture rather than describing the default as compliant.
   | Model refresher (`enableModelRefresh=true`) | `ListModels`, `CreateInference` |
   | Pricing refresher (metering module) | `ListModels` |
   | Projects provisioner (metering module) | `ListProjects`, `ListTagsForResource`, `CreateProject`, `TagResource`, `ArchiveProject` |
+  | Fargate task role | `ListModels` |
 
   The two tag actions belong to the provisioner's own calls: Mantle evaluates
   `ListTagsForResource` when projects are listed and `TagResource` when one
-  is created with tags. A deployment made before this change held
-  `bedrock-mantle:*` on `*` in these four roles; an update narrows them in
-  place. If you have added a Mantle call to one of these functions, add its
-  action to the role's statement in `infra/lib/gateway-stack.ts` or
-  `infra/lib/metering-stack.ts`: a call the role is not allowed is refused
+  is created with tags. The task role's one Mantle call is the Claude
+  pipe's model list (`GET /v1/models`, signed with the task role, because
+  Open WebUI asks a pipe for its models with no user in the request). An
+  earlier deployment held `bedrock-mantle:*` on `*` in the first four roles
+  and `bedrock-mantle:Get*`, `bedrock-mantle:List*` and
+  `bedrock-mantle:CallWithBearerToken` on `*` in the task role; an update
+  narrows them in place. If you have added a Mantle call to one of these
+  functions or to the container, add its action to the role's statement in
+  `infra/lib/gateway-stack.ts`, `infra/lib/metering-stack.ts` or
+  `infra/lib/compute-stack.ts`: a call the role is not allowed is refused
   at run time (403 `access_denied`, naming the action), not at deployment.
+  That holds for the Claude pipe's `SIGV4_FALLBACK` valve: it sends
+  inference with the task role, which is `bedrock-mantle:CreateInference`,
+  and the task role is not given it (nor was it before this change), so a
+  chat on that path is refused until you add the action to the task role's
+  statement.
 - With the metering module on, the gateway role also denies inference that
   names a service tier other than standard
   ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
-- The Fargate task role has scoped bucket/secret access plus Mantle discovery
-  permissions. It holds no CloudWatch Logs action: the container's output is
+- The Fargate task role has scoped bucket/secret access plus the one Mantle
+  action in the table above. It holds no CloudWatch Logs action: the container's output is
   written to the application's log group by the execution role (next item),
   and nothing in the container calls CloudWatch Logs. A deployment made
   before this gets the smaller policy on its next deploy. If you have added
