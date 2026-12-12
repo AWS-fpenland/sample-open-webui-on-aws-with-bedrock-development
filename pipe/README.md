@@ -36,7 +36,7 @@ The gateway seeder waits for schema readiness—not a first-admin login. It:
 lists, add to them and write them in one database transaction, under one
 PostgreSQL advisory transaction lock (`CONNECTIONS_LOCK`, the same number in
 both files). Tasks that start together therefore add each connection once. A
-seeder that writes those lists takes that lock in the same way.
+seeder added later that writes those lists must take that lock in the same way.
 
 Seeder failure is logged but does not intentionally stop application startup.
 Validate the integrations separately from the container health check.

@@ -57,6 +57,7 @@ class Database:
         self.fail_connects = 0
         self.locks = {}  # an advisory lock's key -> the connection that holds it
         self.lock_keys = set()  # every key a lock was asked for with
+        self.config_writes = []  # (thread name, key) of each write to the config table
         self.refused = []  # what the double refused: a seeder's main() catches every exception
         self.schedule = None  # a Schedule, where seeders run as threads
 
@@ -74,6 +75,7 @@ class Connection:
         self.autocommit = False
         self.closed = False
         self.pending = None  # inside a transaction: the config rows it wrote, not yet committed
+        self.lock_timeout = False  # SET LOCAL: for the transaction it is set in
 
     def cursor(self):
         assert self.autocommit, "the seeders rely on autocommit: nothing commits"
@@ -84,6 +86,7 @@ class Connection:
         if commit and self.pending:
             self.db.config.update(self.pending)
         self.pending = None
+        self.lock_timeout = False
         for key in [key for key, holder in self.db.locks.items() if holder is self]:
             del self.db.locks[key]
 
@@ -220,8 +223,12 @@ class Cursor:
         elif text == "BEGIN ISOLATION LEVEL READ COMMITTED":
             assert conn.pending is None, "a transaction inside a transaction"
             conn.pending = {}
+        elif text == "SET LOCAL lock_timeout = '30s'":
+            assert conn.pending is not None, "SET LOCAL outside a transaction sets nothing"
+            conn.lock_timeout = True
         elif text == "SELECT pg_advisory_xact_lock(%s)":
             assert conn.pending is not None, "outside a transaction the lock ends with its own statement"
+            assert conn.lock_timeout, "a wait for the lock with no end"
             db.lock_keys.add(params[0])
             key = params[0]
             if db.locks.get(key, conn) is not conn:
@@ -236,6 +243,7 @@ class Cursor:
         elif text == "ROLLBACK":
             conn.end(commit=False)
         elif text == "SELECT value FROM config WHERE key = %s":
+            assert conn in db.locks.values(), f"{params[0]} read by a connection that holds no lock"
             rows = {**db.config, **(conn.pending or {})}
             self.rows = [(json.loads(json.dumps(rows[params[0]])),)] if params[0] in rows else []
         elif text == (
@@ -243,6 +251,7 @@ class Cursor:
             "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at"
         ):
             assert conn in db.locks.values(), f"{params[0]} written by a connection that holds no lock"
+            db.config_writes.append((threading.current_thread().name, params[0]))
             conn.pending[params[0]] = json.loads(params[1])
         else:
             raise AssertionError(f"a statement the double does not know: {text}")

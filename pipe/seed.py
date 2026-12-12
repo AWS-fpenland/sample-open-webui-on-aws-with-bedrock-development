@@ -29,8 +29,9 @@ preserved. Idempotent; failure never blocks the app.
 
 The connection lists (`openai.api_base_urls`, `openai.api_keys`,
 `openai.api_configs`) are read, added to and written back in one transaction,
-under a lock every seeder of this sample takes first (CONNECTIONS_LOCK): tasks
-that start together, each with its seeders, add each connection once.
+under a lock that each seeder of this sample that writes them takes first
+(CONNECTIONS_LOCK): tasks that start together, each with its seeders, add each
+connection once.
 
 Environment (set by the CDK compute stack):
   GATEWAY_INFERENCE_URL  - gateway …/inference base URL (required to seed connections)
@@ -130,6 +131,8 @@ def connections_transaction(cur):
     """
     cur.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
     try:
+        # A holder whose connection hangs is not waited for without end: the caller looks again.
+        cur.execute("SET LOCAL lock_timeout = '30s'")
         cur.execute("SELECT pg_advisory_xact_lock(%s)", (CONNECTIONS_LOCK,))
         yield
         cur.execute("COMMIT")
@@ -203,24 +206,24 @@ def main():
     conns_done = False
     while time.time() < deadline:
         try:
-            conn = connect()
-            conn.autocommit = True
-            with conn.cursor() as cur:
-                if not table_exists(cur, "function"):
-                    log.info("waiting for migrations (function table)")
-                    conn.close()
-                    time.sleep(10)
-                    continue
+            # Closed whichever way the look ends: a connection left open would keep its lock.
+            with contextlib.closing(connect()) as conn:
+                conn.autocommit = True
+                with conn.cursor() as cur:
+                    if not table_exists(cur, "function"):
+                        log.info("waiting for migrations (function table)")
+                        conn.close()
+                        time.sleep(10)
+                        continue
 
-                if not pipe_done:
-                    log.info(upsert_pipe(cur, content))
-                    pipe_done = True
+                    if not pipe_done:
+                        log.info(upsert_pipe(cur, content))
+                        pipe_done = True
 
-                if not conns_done and table_exists(cur, "config"):
-                    log.info(seed_connections(cur))
-                    conns_done = True
+                    if not conns_done and table_exists(cur, "config"):
+                        log.info(seed_connections(cur))
+                        conns_done = True
 
-            conn.close()
             if pipe_done and conns_done:
                 log.info("seeding complete")
                 return

@@ -1037,13 +1037,16 @@ is something else, the seeder leaves it alone, adds none, and says so in the
 log; rename that connection's prefix and start the task again. The seeder
 adds its connection after the base seeder has added `gw` and `gwr`, so on a
 first start its line comes a few seconds later; if they never come, it
-gives up after ten minutes and says so. Each of the sample's seeders reads
-the connection lists, adds to them and writes them in one database
-transaction, under a PostgreSQL advisory lock that all of them take: tasks
-that start at the same moment, on a new database too, add each connection
-once, and a seeder that is stopped part way has written none of its rows.
-The lock is the seeders' own. Open WebUI does not take it when an
-administrator saves **Connections**. If the connection is in the
+gives up after ten minutes and says so. This seeder and the base seeder
+each read the connection lists, add to them and write them in one database
+transaction, under a PostgreSQL advisory lock that both take: tasks that
+start at the same moment, on a new database too, add each connection once,
+and a seeder that is stopped part way has written none of the connection's
+rows (the next start of a task writes them). The lock is the seeders' own.
+Open WebUI does not take it when an administrator saves **Connections**: do
+not save there while tasks are starting for the first time, and if a
+connection saved or seeded then is not in **Connections** afterwards, save
+it again or start a task again. If the connection is in the
 log and not in **Connections**, the application may have read its settings
 before the row was written: start the task again (`aws ecs update-service
 --force-new-deployment`).

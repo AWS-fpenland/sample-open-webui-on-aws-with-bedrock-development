@@ -156,6 +156,8 @@ def connections_transaction(cur):
     sees what the seeder that held the lock before this one committed."""
     cur.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
     try:
+        # A holder whose connection hangs is not waited for without end: the caller looks again.
+        cur.execute("SET LOCAL lock_timeout = '30s'")
         cur.execute("SELECT pg_advisory_xact_lock(%s)", (CONNECTIONS_LOCK,))
         yield
         cur.execute("COMMIT")
@@ -253,29 +255,29 @@ def main():
     while time.time() < deadline:
         pause = 10
         try:
-            conn = connect()
-            conn.autocommit = True
-            with conn.cursor() as cur:
-                if not table_exists(cur, "function"):
-                    log.info("waiting for migrations (function table)")
-                    conn.close()
-                    time.sleep(pause)
-                    continue
+            # Closed whichever way the look ends: a connection left open would keep its lock.
+            with contextlib.closing(connect()) as conn:
+                conn.autocommit = True
+                with conn.cursor() as cur:
+                    if not table_exists(cur, "function"):
+                        log.info("waiting for migrations (function table)")
+                        conn.close()
+                        time.sleep(pause)
+                        continue
 
-                if not function_done:
-                    log.info(upsert_function(cur, content))
-                    function_done = True
+                    if not function_done:
+                        log.info(upsert_function(cur, content))
+                        function_done = True
 
-                if not connection_done and table_exists(cur, "config"):
-                    with connections_transaction(cur):
-                        outcome = seed_connection(cur) if base_connections_present(cur) else None
-                    if outcome is None:
-                        pause = 2
-                    else:
-                        log.info(outcome)
-                        connection_done = True
+                    if not connection_done and table_exists(cur, "config"):
+                        with connections_transaction(cur):
+                            outcome = seed_connection(cur) if base_connections_present(cur) else None
+                        if outcome is None:
+                            pause = 2
+                        else:
+                            log.info(outcome)
+                            connection_done = True
 
-            conn.close()
             if function_done and connection_done:
                 log.info("seeding complete")
                 return

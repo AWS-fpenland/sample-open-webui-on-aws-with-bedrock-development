@@ -86,11 +86,13 @@ def _base_seeded(monkeypatch):
     return db
 
 
-def _stop_config_writes(monkeypatch, module, db, after, once=False):
+def _stop_config_writes(monkeypatch, module, db, after, once=False, lose=True):
     """The module's database goes away after `after` writes to the config
     table: at each later one, or (`once`) at the next one only. `stopped`
-    gets what the database holds once the connection is gone."""
-    state = {"writes": 0, "stopped": [], "armed": True}
+    gets what the database holds once the connection is gone. With
+    `lose=False` the connection stays and the statement alone fails;
+    `then` gets the statements that connection is sent after it."""
+    state = {"writes": 0, "stopped": [], "armed": True, "then": []}
     real_connect = db.connect
 
     def connect():
@@ -102,12 +104,15 @@ def _stop_config_writes(monkeypatch, module, db, after, once=False):
             real_execute = cur.execute
 
             def execute(sql, params=()):
+                if state["stopped"] and not lose:
+                    state["then"].append((" ".join(sql.split()), conn in db.locks.values()))
                 if sql.lstrip().startswith("INSERT INTO config"):
                     if state["armed"] and state["writes"] >= after:
                         state["armed"] = not once
-                        conn.lost()
+                        if lose:
+                            conn.lost()
                         state["stopped"].append(copy.deepcopy(db.config))
-                        raise ConnectionError("the database went away")
+                        raise ConnectionError("the database went away") if lose else ValueError("the statement failed")
                     state["writes"] += 1
                 return real_execute(sql, params)
 
@@ -363,6 +368,39 @@ def test_both_seeders_take_one_lock_and_write_the_lists_under_it(monkeypatch):
 # Seeders that start at the same moment on a new database, as the tasks of a
 # first deployment do: each list is the seeders, in the order their threads
 # are named A, B, …
+@pytest.mark.parametrize("name", ["seed", "bedrock_gateway_seed"])
+def test_a_statement_that_fails_inside_the_transaction_is_followed_by_a_rollback_and_the_next_look_writes_all(monkeypatch, name):
+    """The connection is still there: the seeder itself ends the
+    transaction, and with it the lock, before anything else."""
+    db = _base_seeded(monkeypatch) if name == "bedrock_gateway_seed" else Database()
+    before = copy.deepcopy(db.config)
+    module, _ = _seeder(monkeypatch, db, name=name, BEDROCK_GATEWAY_OPENAI_URL=None if name == "seed" else OPENAI_URL)
+    state = _stop_config_writes(monkeypatch, module, db, after=2, once=True, lose=False)
+    module.main()
+    assert state["stopped"] == [before]
+    # The first statement after the one that failed, sent while the lock was still held.
+    assert state["then"][0] == ("ROLLBACK", True)
+    assert state["then"][1][1] is False
+    assert [conf["prefix_id"] for _, conf in _connections(db)] == (["gw", "gwr", "bgw"] if name == "bedrock_gateway_seed" else ["gw", "gwr"])
+    assert db.refused == [] and db.locks == {}
+
+
+def test_a_connection_is_closed_when_a_look_fails(monkeypatch):
+    db = Database()
+    base, _ = _seeder(monkeypatch, db, name="seed", BEDROCK_GATEWAY_OPENAI_URL=None)
+    opened = []
+    real_connect = db.connect
+
+    def connect():
+        opened.append(real_connect())
+        return opened[-1]
+
+    monkeypatch.setattr(db, "connect", connect)
+    state = _stop_config_writes(monkeypatch, base, db, after=1, once=True, lose=False)
+    base.main()
+    assert state["stopped"] and len(opened) == 2 and all(conn.closed for conn in opened)
+
+
 TOGETHER = {
     "two tasks of the base sample": ["seed", "seed"],
     "one task with a Bedrock Gateway": ["seed", "bedrock_gateway_seed"],
@@ -425,6 +463,23 @@ def test_a_seeder_that_asks_for_the_lock_while_another_holds_it_reads_what_that_
     assert schedule.waited_for_the_lock == 1
     assert [conf["prefix_id"] for _, conf in _connections(db)] == ["gw", "gwr"]
     assert db.config["openai.api_keys"] == ["", ""]
+    # B found both connections there: every write is A's.
+    assert [name for name, _ in db.config_writes] == ["A"] * 4
+
+
+def test_two_gateway_seeders_with_their_reads_interleaved_add_one_bgw_connection(monkeypatch):
+    """Each of two tasks has its own gateway seeder; the second to hold the
+    lock reads the first one's connection and adds none."""
+    for number, order in enumerate(_orders("AB", count=60)):
+        db = _base_seeded(monkeypatch)
+        modules = [_seeder(monkeypatch, db)[0] for _ in "AB"]
+        schedule = Schedule(db, list(order))
+        schedule.run({name: module.main for name, module in zip("AB", modules)})
+        where = f"order {number}: {''.join(order[:60])}"
+        assert schedule.errors == [] and db.refused == [], where
+        assert [conf["prefix_id"] for _, conf in _connections(db)] == ["gw", "gwr", "bgw"], where
+        assert db.config["openai.api_keys"] == ["", "", ""] and sorted(db.config["openai.api_configs"]) == ["0", "1", "2"], where
+        assert len({name for name, _ in db.config_writes if name in "AB"}) == 1, where
 
 
 def test_keys_fewer_than_addresses_are_filled_so_that_the_new_connection_s_key_is_its_own(monkeypatch):
