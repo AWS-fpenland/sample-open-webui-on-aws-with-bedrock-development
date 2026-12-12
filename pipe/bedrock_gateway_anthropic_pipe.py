@@ -32,7 +32,7 @@ BEDROCK_GATEWAY_FUNCTION = "bedrock_gateway_anthropic"
 BEDROCK_GATEWAY_ANTHROPIC_VERSION = "2023-06-01"
 # https://bedrock-runtime.<region>.amazonaws.com/gateway/<gateway id>/anthropic
 _BEDROCK_GATEWAY_ADDRESS = re.compile(
-    r"^https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/gateway/gw_[A-Za-z0-9]+/anthropic$"
+    r"https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/gateway/gw_[A-Za-z0-9]+/anthropic"
 )
 # Open WebUI gives pipes() no argument. The request it lists models for is a
 # local of the function that calls pipes(), and only that function's.
@@ -48,7 +48,7 @@ _BedrockMantlePipe = Pipe  # noqa: F821  (the class of the source this file foll
 def _bedrock_gateway_address() -> str:
     """The gateway's Anthropic address from the task's environment, or ''."""
     address = os.environ.get("BEDROCK_GATEWAY_ANTHROPIC_URL", "").strip().rstrip("/")  # noqa: F821
-    return address if _BEDROCK_GATEWAY_ADDRESS.match(address) else ""
+    return address if _BEDROCK_GATEWAY_ADDRESS.fullmatch(address) else ""
 
 
 def _list_seconds() -> float:
@@ -155,6 +155,8 @@ class Pipe(_BedrockMantlePipe):
             resp = await session.get(
                 f"{address}/v1/models",
                 headers={"Authorization": f"Bearer {bearer}", "anthropic-version": BEDROCK_GATEWAY_ANTHROPIC_VERSION},
+                # The gateway's host and no other: an answer that points elsewhere is not followed.
+                allow_redirects=False,
             )
             if resp.status != 200:
                 log.warning(  # noqa: F821
@@ -204,7 +206,7 @@ class Pipe(_BedrockMantlePipe):
 
         session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=600, connect=15))  # noqa: F821
         try:
-            resp = await session.post(f"{address}/v1/messages", data=data, headers=headers)
+            resp = await session.post(f"{address}/v1/messages", data=data, headers=headers, allow_redirects=False)
             if resp.status != 200:
                 err = (await resp.text())[:400]
                 raise Exception(f"Bedrock Gateway error {resp.status}: {err}")

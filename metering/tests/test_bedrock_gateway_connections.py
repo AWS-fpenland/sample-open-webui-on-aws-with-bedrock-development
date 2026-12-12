@@ -84,6 +84,39 @@ def _base_seeded(monkeypatch):
     return db
 
 
+def _stop_config_writes(monkeypatch, module, db, after, once=False):
+    """The module's database gives out after `after` writes to the config
+    table: at each later one, or (`once`) at the next one only."""
+    state = {"writes": 0, "stopped": [], "armed": True}
+    real_connect = db.connect
+
+    def connect():
+        conn = real_connect()
+        real_cursor = conn.cursor
+
+        def cursor():
+            cur = real_cursor()
+            real_execute = cur.execute
+
+            def execute(sql, params=()):
+                if sql.lstrip().startswith("INSERT INTO config"):
+                    if state["armed"] and state["writes"] >= after:
+                        state["armed"] = not once
+                        state["stopped"].append(copy.deepcopy(db.config))
+                        raise ConnectionError("the database went away")
+                    state["writes"] += 1
+                return real_execute(sql, params)
+
+            cur.execute = execute
+            return cur
+
+        conn.cursor = cursor
+        return conn
+
+    monkeypatch.setattr(module, "connect", connect)
+    return state
+
+
 def _connections(db):
     urls = db.config.get("openai.api_base_urls", [])
     configs = db.config.get("openai.api_configs", {})
@@ -248,6 +281,99 @@ def test_the_seeder_waits_for_the_base_seeder_s_connections_before_it_writes_its
     assert db.config["openai.api_keys"] == ["", "", ""]
 
 
+@pytest.mark.parametrize("written", [1, 2, 3])
+def test_a_base_seeder_stopped_between_two_of_its_writes_is_still_waited_for(monkeypatch, written, caplog):
+    """pipe/seed.py writes the switch, the addresses, the keys and the
+    settings, in that order and each by itself. Until the last of them is
+    there this seeder writes nothing: what it would read is half a state."""
+    db = Database()
+    base, _ = _seeder(monkeypatch, db, name="seed", BEDROCK_GATEWAY_OPENAI_URL=None, SEED_TIMEOUT="30")
+    _stop_config_writes(monkeypatch, base, db, after=written)
+    base.main()
+    assert len(db.config) == written and "openai.api_configs" not in db.config
+    if written >= 2:
+        assert db.config["openai.api_base_urls"] == [f"{SAMPLE_GATEWAY}/v1"] * 2
+    before = copy.deepcopy(db.config)
+
+    module, _ = _seeder(monkeypatch, db, SEED_TIMEOUT="30")
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert db.config == before
+    assert "connection_done=False" in caplog.text
+
+
+def test_one_of_the_base_seeder_s_two_connections_is_not_enough(monkeypatch):
+    db = _base_seeded(monkeypatch)
+    # `gwr` not there (yet): the lists are not the base seeder's last word.
+    db.config["openai.api_base_urls"].pop()
+    db.config["openai.api_keys"].pop()
+    del db.config["openai.api_configs"]["1"]
+    before = copy.deepcopy(db.config)
+    module, _ = _seeder(monkeypatch, db, SEED_TIMEOUT="30")
+    module.main()
+    assert db.config == before
+
+
+@pytest.mark.parametrize("written", [0, 1, 2, 3])
+def test_a_run_stopped_between_two_of_its_own_writes_leaves_no_address_without_its_settings_and_the_next_look_completes_it(
+    monkeypatch, written
+):
+    db = _base_seeded(monkeypatch)
+    before = copy.deepcopy(db.config)
+    module, _ = _seeder(monkeypatch, db)
+    state = _stop_config_writes(monkeypatch, module, db, after=written, once=True)
+    module.main()
+
+    # What was in the database when it stopped: every address has its settings.
+    [stopped] = state["stopped"]
+    for idx, url in enumerate(stopped["openai.api_base_urls"]):
+        assert stopped["openai.api_configs"][str(idx)]["prefix_id"] in ("gw", "gwr", "bgw"), (idx, url)
+    if len(stopped["openai.api_base_urls"]) == 3:
+        assert stopped["openai.api_configs"]["2"] == OWN_CONNECTION
+    assert stopped["openai.api_base_urls"][:2] == before["openai.api_base_urls"]
+    # And after the same run's next look: one connection, whole, a key for each address.
+    assert _connections(db)[:2] == list(zip(before["openai.api_base_urls"], before["openai.api_configs"].values()))
+    assert _connections(db)[2:] == [(OPENAI_URL, OWN_CONNECTION)]
+    assert sorted(db.config["openai.api_configs"]) == ["0", "1", "2"]
+    assert db.config["openai.api_keys"] == ["", "", ""]
+    assert db.config["openai.enable"] is True
+
+
+def test_keys_fewer_than_addresses_are_filled_so_that_the_new_connection_s_key_is_its_own(monkeypatch):
+    db = _base_seeded(monkeypatch)
+    db.config["openai.api_base_urls"].append("https://llm.example.com/v1")
+    db.config["openai.api_configs"]["2"] = {"enable": True, "prefix_id": "own"}
+    db.config["openai.api_keys"] = ["their-key"]
+    module, _ = _seeder(monkeypatch, db)
+    module.main()
+    assert db.config["openai.api_base_urls"][3] == OPENAI_URL
+    assert db.config["openai.api_keys"] == ["their-key", "", "", ""]
+
+
+def test_a_new_database_with_no_base_connections_to_wait_for_gets_the_switch_too(monkeypatch):
+    db = Database()
+    module, _ = _seeder(monkeypatch, db, GATEWAY_INFERENCE_URL=None)
+    module.main()
+    assert db.config == {
+        "openai.enable": True,
+        "openai.api_base_urls": [OPENAI_URL],
+        "openai.api_keys": [""],
+        "openai.api_configs": {"0": OWN_CONNECTION},
+    }
+
+
+@pytest.mark.parametrize("end", ["\n", "/\n", " x"])
+def test_an_address_is_a_bedrock_gateway_s_to_its_last_character(monkeypatch, end):
+    db = _base_seeded(monkeypatch)
+    db.config["openai.api_base_urls"].append(OTHER_OPENAI_URL + end)
+    db.config["openai.api_keys"].append("their-key")
+    db.config["openai.api_configs"]["2"] = {"enable": True, "prefix_id": "bgw"}
+    before = copy.deepcopy(db.config)
+    module, _ = _seeder(monkeypatch, db)
+    module.main()
+    assert db.config == before
+
+
 def test_where_the_base_seeder_s_connections_never_come_the_seeder_gives_up_and_says_so(monkeypatch, caplog):
     db = Database()
     module, clock = _seeder(monkeypatch, db, SEED_TIMEOUT="30")
@@ -255,6 +381,7 @@ def test_where_the_base_seeder_s_connections_never_come_the_seeder_gives_up_and_
         module.main()
     assert "bedrock_gateway_anthropic" in db.functions and db.config == {}
     assert "gave up after 30s (function_done=True, connection_done=False)" in caplog.text
+    assert 'waits for the base seeder\'s connections "gw" and "gwr"' in caplog.text
 
 
 def test_the_seeder_waits_for_the_tables(monkeypatch):
@@ -301,6 +428,7 @@ class Gateway:
         self.events = []
         self.answer = {"content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 2}}
         self.delay = 0
+        self.fail = None  # an exception the gateway's answer raises
         self.timeouts = []
         self.open = 0
 
@@ -333,8 +461,11 @@ class Gateway:
                 gateway.timeouts.append(timeout)
                 gateway.open += 1
 
-            async def get(self, url, headers=None):
+            async def get(self, url, headers=None, allow_redirects=True):
+                assert allow_redirects is False, "an answer that points to another host is not followed"
                 gateway.requests.append(("GET", url, dict(headers or {}), None))
+                if gateway.fail:
+                    raise gateway.fail
                 if gateway.delay:
                     await asyncio.sleep(gateway.delay)
                 token = (headers or {}).get("Authorization", "").removeprefix("Bearer ")
@@ -342,7 +473,9 @@ class Gateway:
                     return Response(gateway.status if gateway.status != 200 else 401, {"message": "no"})
                 return Response(200, {"data": LISTS[token], "has_more": False})
 
-            async def post(self, url, data=None, headers=None):
+            async def post(self, url, data=None, headers=None, allow_redirects=True):
+                # (The Claude pipe, which one test runs beside the function, calls the sample's own gateway.)
+                assert allow_redirects is False or not url.startswith(BASE), "an answer that points to another host is not followed"
                 gateway.requests.append(("POST", url, dict(headers or {}), json.loads(data)))
                 return Response(gateway.status, gateway.answer, gateway.events)
 
@@ -352,8 +485,15 @@ class Gateway:
         return types.SimpleNamespace(ClientSession=Session, ClientTimeout=lambda **k: k)
 
 
+FORBIDDEN_USED = []
+
+
 def _forbidden(what):
+    """A stand-in for a way to another host or to the task role. The Claude
+    pipe catches what its list raises, so the use is written down too."""
+
     def call(*args, **kwargs):
+        FORBIDDEN_USED.append(what)
         raise AssertionError(f"the function used {what}")
 
     return call
@@ -384,6 +524,7 @@ def function(monkeypatch, tmp_path):
 
     gateway = Gateway()
     monkeypatch.setattr(module, "aiohttp", gateway.aiohttp())
+    FORBIDDEN_USED.clear()
     # Everything the Claude pipe reaches another host with.
     monkeypatch.setattr(module, "requests", types.SimpleNamespace(get=_forbidden("requests"), post=_forbidden("requests")))
     monkeypatch.setattr(module, "boto3", types.SimpleNamespace(Session=_forbidden("boto3"), client=_forbidden("boto3")))
@@ -474,7 +615,38 @@ def test_each_person_s_list_is_the_gateway_s_answer_to_their_own_token_under_asy
         ]
     )
     assert all(h["anthropic-version"] == "2023-06-01" for _, _, h, _ in gateway.requests)
+    assert gateway.timeouts == [{"total": 10}] * 3
     assert gateway.open == 0
+
+
+def test_nothing_of_one_person_s_list_or_token_is_kept_for_the_next(function, tmp_path):
+    """One after another on one instance, where something kept would show."""
+    module, gateway = function
+    pipe = _pipe(module)
+    get_function_models = _open_webui(tmp_path)
+
+    def listed(user):
+        return asyncio.run(get_function_models(StarletteRequest(user), pipe))
+
+    of_a = listed("user-a")
+    assert [m["id"] for m in of_a] == ["example-model-a", "vendor.example-model-b"]
+    # The next person's list is their own, and a person with no token has none.
+    assert [m["id"] for m in listed("user-b")] == ["example-model-c"]
+    assert listed("user-with-a-local-password") == []
+    assert asyncio.run(get_function_models(StarletteRequest(), pipe)) == []
+    assert listed("user-a") == of_a
+    assert [h["Authorization"] for _, _, h, _ in gateway.requests] == ["Bearer token-of-a", "Bearer token-of-b", "Bearer token-of-a"]
+
+    # A chat by a person with no token, after others listed and chatted: refused, nothing sent.
+    _chat(pipe, user="user-b")
+    sent = len(gateway.requests)
+    with pytest.raises(Exception, match="sign in with SSO"):
+        _chat(pipe, user="user-with-a-local-password")
+    with pytest.raises(Exception, match="sign in with SSO"):
+        _chat(pipe, user="user-b", request=None)
+    assert len(gateway.requests) == sent
+    assert gateway.requests[-1][2]["Authorization"] == "Bearer token-of-b"
+    assert FORBIDDEN_USED == []
 
 
 @pytest.mark.parametrize(
@@ -522,8 +694,11 @@ def test_a_request_that_is_not_starlette_s_or_a_call_from_no_listing_at_all_list
 
 @pytest.mark.parametrize(
     "case",
-    ["no session", "no user on the request", "the gateway refuses", "the gateway is slow", "no address", "an address that is not the gateway's"],
-)
+    [
+        "no session", "no user on the request", "the gateway refuses", "the gateway is slow", "the request fails",
+        "no address", "an address that is not the gateway's",
+    ],
+)  # fmt: skip
 def test_no_token_no_user_or_no_answer_is_an_empty_list_and_never_an_entry_that_reports_an_error(function, tmp_path, monkeypatch, caplog, case):
     module, gateway = function
     pipe = _pipe(module)
@@ -541,6 +716,10 @@ def test_no_token_no_user_or_no_answer_is_an_empty_list_and_never_an_entry_that_
         gateway.delay = 5
         monkeypatch.setattr(module, "_LIST_SECONDS", 0.05)
         expected_requests = 1
+    elif case == "the request fails":
+        # An exception whose text holds the header: the log line gets its class and no more.
+        gateway.fail = RuntimeError("could not send Authorization: Bearer token-of-a")
+        expected_requests = 1
     elif case == "no address":
         monkeypatch.delenv("BEDROCK_GATEWAY_ANTHROPIC_URL")
     else:
@@ -550,6 +729,39 @@ def test_no_token_no_user_or_no_answer_is_an_empty_list_and_never_an_entry_that_
         assert asyncio.run(get_function_models(request, pipe)) == []
     assert len(gateway.requests) == expected_requests
     assert not any(token in caplog.text for token in TOKENS.values())
+    if case == "the request fails":
+        assert "bedrock_gateway_anthropic: no models listed (RuntimeError)" in caplog.text
+    assert gateway.open == 0 and FORBIDDEN_USED == []
+
+
+NOT_THE_GATEWAY = [
+    "https://llm.example.com/anthropic",
+    ANTHROPIC_URL.replace("https://", "http://"),
+    ANTHROPIC_URL.replace(".amazonaws.com", ".amazonaws.com.example.com"),
+    ANTHROPIC_URL.replace("bedrock-runtime.us-east-1.amazonaws.com", "bedrock-runtime.other.example"),
+    ANTHROPIC_URL.replace("bedrock-runtime.us-east-1", "bedrock-runtime.us-east-1.other.example"),
+    ANTHROPIC_URL.replace("https://", "https://bedrock-runtime.us-east-1.amazonaws.com@other.example.com/?"),
+    ANTHROPIC_URL.replace("https://", "https://other.example.com/"),
+    f"{ANTHROPIC_URL}/../../other",
+    f"{ANTHROPIC_URL}?to=https://other.example.com",
+    f"{ANTHROPIC_URL}\n/x",
+    f"{BASE}/openai/v1",
+]
+
+
+@pytest.mark.parametrize("address", NOT_THE_GATEWAY)
+def test_an_address_in_the_task_that_is_not_a_bedrock_gateway_s_anthropic_address_gets_no_request_and_no_token(
+    function, tmp_path, monkeypatch, address
+):
+    module, gateway = function
+    pipe = _pipe(module)
+    monkeypatch.setenv("BEDROCK_GATEWAY_ANTHROPIC_URL", address)
+    assert module._bedrock_gateway_address() == ""
+    assert asyncio.run(_open_webui(tmp_path)(StarletteRequest("user-a"), pipe)) == []
+    for stream in (False, True):
+        with pytest.raises(Exception, match="names no Amazon Bedrock Gateway"):
+            _chat(pipe, stream=stream)
+    assert gateway.requests == [] and pipe.bearer_calls == [] and FORBIDDEN_USED == []
 
 
 def test_the_list_takes_no_longer_than_open_webui_gives_its_own_connections(function, monkeypatch):
@@ -604,6 +816,7 @@ def test_a_chat_is_a_messages_request_to_the_gateway_with_the_person_s_token_and
     # The version is the header's; the body's field is the other gateway's.
     assert "anthropic_version" not in sent
     assert sent["messages"] == [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+    assert gateway.timeouts == [{"total": 600, "connect": 15}]
     assert gateway.open == 0
 
 
@@ -681,14 +894,21 @@ def test_no_valve_value_makes_the_function_call_any_host_but_the_gateway_s(funct
         else:
             # As Open WebUI does it: the stored valves through the function's Valves.
             pipe.valves = module.Pipe.Valves(**stored)
-        asyncio.run(get_function_models(StarletteRequest(user), pipe))
+        listed = asyncio.run(get_function_models(StarletteRequest(user), pipe))
+        if user == "user-a":
+            # The gateway's list and nothing else: no entry the Claude pipe's own list would make.
+            assert [m["id"] for m in listed] == ["example-model-a", "vendor.example-model-b"]
+        else:
+            assert listed == []
         for stream in (False, True):
-            try:
+            if user == "user-a":
                 _chat(pipe, stream=stream, user=user)
-            except Exception as e:
-                assert "sign in with SSO" in str(e)
-    # The fixture's stand-ins fail the test at any use of requests, boto3 or a signature.
-    assert gateway.requests, "the signed-in person was served"
+            else:
+                with pytest.raises(Exception, match="sign in with SSO"):
+                    _chat(pipe, stream=stream, user=user)
+    # No use of requests, boto3 or a signature, caught by the Claude pipe or not.
+    assert FORBIDDEN_USED == []
+    assert len(gateway.requests) == 3, "the signed-in person was served, the other sent nothing"
     assert {url for _, url, _, _ in gateway.requests} == {f"{ANTHROPIC_URL}/v1/models", f"{ANTHROPIC_URL}/v1/messages"}
     assert {h["Authorization"] for _, _, h, _ in gateway.requests} == {"Bearer token-of-a"}
 

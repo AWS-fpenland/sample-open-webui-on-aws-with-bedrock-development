@@ -57,8 +57,8 @@ OPENAI_URL = os.environ.get("BEDROCK_GATEWAY_OPENAI_URL", "").strip().rstrip("/"
 GATEWAY_INFERENCE_URL = os.environ.get("GATEWAY_INFERENCE_URL", "").strip()
 
 # The shape of a Bedrock Gateway's OpenAI address: with the prefix, what makes
-# a connection this seeder's.
-GATEWAY_OPENAI_URL = re.compile(r"^https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/gateway/gw_[A-Za-z0-9]+/openai/v1$")
+# a connection this seeder's. The whole string (fullmatch), to its last character.
+GATEWAY_OPENAI_URL = re.compile(r"https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/gateway/gw_[A-Za-z0-9]+/openai/v1")
 
 
 def connect():
@@ -151,7 +151,7 @@ def seed_connection(cur) -> str:
     """Add the gateway's connection, or move it to the gateway now named.
     No other connection is read for more than its address and its prefix,
     and none is written."""
-    if not GATEWAY_OPENAI_URL.match(OPENAI_URL):
+    if not GATEWAY_OPENAI_URL.fullmatch(OPENAI_URL):
         return "connection skipped (BEDROCK_GATEWAY_OPENAI_URL is not a Bedrock Gateway's OpenAI address)"
 
     urls = _cfg_get(cur, "openai.api_base_urls", [])
@@ -161,15 +161,19 @@ def seed_connection(cur) -> str:
     for idx, url in enumerate(urls):
         if _config_of(configs, idx).get("prefix_id") != PREFIX:
             continue
-        if not (isinstance(url, str) and GATEWAY_OPENAI_URL.match(url.rstrip("/"))):
+        if not (isinstance(url, str) and GATEWAY_OPENAI_URL.fullmatch(url.rstrip("/"))):
             # Someone's own connection under the same prefix. A second "bgw"
             # would give two connections the same model ids.
             return (
                 f'connection skipped: a connection with the prefix "{PREFIX}" exists and its address is not a '
-                "Bedrock Gateway's; it is left as it is. Rename its prefix in Admin Settings, Connections, "
+                "Bedrock Gateway's; it is left as it is. Rename its prefix in Admin Panel, Settings, Connections, "
                 "and start the task again"
             )
         if url.rstrip("/") == OPENAI_URL:
+            if len(keys) <= idx:
+                # A run that stopped between the address and its key (below).
+                keys.extend([""] * (idx + 1 - len(keys)))
+                _cfg_set(cur, "openai.api_keys", keys)
             return "connection already present"
         urls[idx] = OPENAI_URL
         _cfg_set(cur, "openai.api_base_urls", urls)
@@ -187,10 +191,17 @@ def seed_connection(cur) -> str:
         "auth_type": "system_oauth",
         "tags": [{"name": TAG}],
     }
+    # Four rows and no transaction around them (autocommit, as seed.py runs).
+    # In this order a run that stops between two of them leaves nothing a
+    # later run takes for another's: the settings of an index no address has
+    # yet are written again by the next run, and from the address on the
+    # connection is whole (prefix and system_oauth) and found by the next run,
+    # which gives it its empty key. Never an address without its settings,
+    # which would be a connection with no prefix that sends the stored key.
     _cfg_set(cur, "openai.enable", True)
+    _cfg_set(cur, "openai.api_configs", configs)
     _cfg_set(cur, "openai.api_base_urls", urls)
     _cfg_set(cur, "openai.api_keys", keys)
-    _cfg_set(cur, "openai.api_configs", configs)
     return f"connection added: {PREFIX}/chat_completions"
 
 
@@ -232,8 +243,14 @@ def main():
         except Exception as e:  # noqa: BLE001
             log.info(f"waiting for database ({e.__class__.__name__}: {e})")
         time.sleep(pause)
+    waited_for = ""
+    if function_done and not connection_done:
+        waited_for = (
+            ' the connection waits for the base seeder\'s connections "gw" and "gwr" (pipe/seed.py, log lines '
+            'that start with "bedrock-gateway-seeder:"), which did not come;'
+        )
     log.warning(
-        f"gave up after {WAIT_SECONDS}s (function_done={function_done}, connection_done={connection_done}); "
+        f"gave up after {WAIT_SECONDS}s (function_done={function_done}, connection_done={connection_done});{waited_for} "
         "see 'Connections for an Amazon Bedrock Gateway' in docs/AWS_DEPLOYMENT_GUIDE.md"
     )
 

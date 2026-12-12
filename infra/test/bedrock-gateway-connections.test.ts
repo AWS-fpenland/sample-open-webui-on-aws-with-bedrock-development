@@ -201,6 +201,13 @@ describe('the templates', () => {
       ]);
       expect((envAfter as any[]).filter((e) => !added.includes(e))).toEqual(envBefore);
       expect(appEnvironment(on()[compute])).toMatchObject(appEnvironment(off()[compute]));
+      // deploy.sh tells a name the stack owns from one an operator may set by
+      // config/app-settings.json: the two are the stack's there.
+      const settings = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'config', 'app-settings.json'), 'utf8'));
+      for (const { Name } of added) {
+        expect(settings.derivedByStack).toContain(Name);
+        expect(settings.operatorSettings).not.toContain(Name);
+      }
     }, TIMEOUT);
 
     test('the setting given: the command is the one it was with one more seeder before the application starts', () => {
