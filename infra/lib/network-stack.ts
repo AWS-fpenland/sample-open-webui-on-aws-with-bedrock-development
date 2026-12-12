@@ -84,7 +84,10 @@ export class NetworkStack extends cdk.Stack {
     // sends inference) on bedrock-mantle.<region>.api.aws, and the task role
     // allows no `bedrock:` action. Neither of those two hosts is served by a
     // Bedrock Runtime endpoint. An operator who adds a
-    // connection to Bedrock Runtime reaches it through a NAT gateway.
+    // connection to Bedrock Runtime reaches it through a NAT gateway, and so
+    // do the opt-in connections for an Amazon Bedrock Gateway
+    // (lib/bedrock-gateway-settings.ts), which call bedrock-runtime with
+    // each person's own token.
 
     // Security group for ECS tasks (shared reference for other stacks)
     this.ecsSecurityGroup = new ec2.SecurityGroup(this, 'EcsTaskSG', {

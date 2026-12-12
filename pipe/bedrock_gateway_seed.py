@@ -1,0 +1,271 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+"""
+Seed the connections for an Amazon Bedrock Gateway into the Open WebUI
+database. Delivered and run only where the deployment names a gateway
+(`bedrockGatewayId`, docs/AWS_DEPLOYMENT_GUIDE.md): the base sample's seeder
+(pipe/seed.py) and what it seeds are not changed by this file.
+
+Runs in the background at container start, like seed.py, and upserts:
+
+  1. The function `bedrock_gateway_anthropic`: a front matter of its own,
+     the Claude pipe's source (pipe/gateway_anthropic_pipe.py) and
+     pipe/bedrock_gateway_anthropic_pipe.py after it. It lists and serves, with the signed-in person's own token,
+     what the gateway's Anthropic address gives that person.
+
+  2. One native OpenAI connection, prefix "bgw", Chat Completions, to the
+     gateway's OpenAI address with auth_type "system_oauth" (each request
+     carries the signed-in person's own OAuth token).
+
+Which rows are this seeder's: the function of that id, and a connection
+whose prefix is "bgw" AND whose address has the shape of a Bedrock Gateway's
+OpenAI address. It writes no other row and no other connection.
+
+Upsert semantics: a fresh install gets the whole row and the whole
+connection; later runs refresh the function's `content` only and leave the
+connection as an administrator has it, with one exception: where the
+deployment now names another gateway, the connection's address is rewritten
+in place. Nothing is removed, here or when the setting is taken out again
+(the guide says what an administrator deletes then). Idempotent; failure
+never blocks the app.
+
+Environment (set by the CDK compute stack):
+  BEDROCK_GATEWAY_OPENAI_URL     - https://bedrock-runtime.<region>.amazonaws.com/gateway/<id>/openai/v1
+  BEDROCK_GATEWAY_ANTHROPIC_URL  - …/gateway/<id>/anthropic (read by the function, not here)
+  GATEWAY_INFERENCE_URL          - the sample's own gateway: seed.py's connections are waited for
+  DATABASE_URL                   - composed by the container command
+"""
+
+import json
+import logging
+import os
+import re
+import time
+import urllib.parse
+
+logging.basicConfig(level=logging.INFO, format="bedrock-gateway-connections-seeder: %(message)s")
+log = logging.getLogger(__name__)
+
+BASE_PIPE_PATH = os.environ.get("BEDROCK_GATEWAY_BASE_PIPE_PATH", "/tmp/bedrock_gateway_base_pipe.py")
+PIPE_PATH = os.environ.get("BEDROCK_GATEWAY_PIPE_PATH", "/tmp/bedrock_gateway_anthropic_pipe.py")
+FUNCTION_ID = "bedrock_gateway_anthropic"
+FUNCTION_NAME = "Bedrock Gateway (Anthropic Messages)"
+PREFIX = "bgw"
+TAG = "Bedrock Gateway"
+WAIT_SECONDS = int(os.environ.get("SEED_TIMEOUT", "600"))
+OPENAI_URL = os.environ.get("BEDROCK_GATEWAY_OPENAI_URL", "").strip().rstrip("/")
+GATEWAY_INFERENCE_URL = os.environ.get("GATEWAY_INFERENCE_URL", "").strip()
+
+# The function's own front matter, the first lines of its content: Open WebUI
+# reads a front matter only where the content begins with it, so the Claude
+# pipe's (title, id, description), which follows, is read as none.
+FRONT_MATTER = f'''"""
+title: {FUNCTION_NAME}
+id: {FUNCTION_ID}
+description: Anthropic Messages models of an Amazon Bedrock Gateway, listed and called with each person's own sign-in token.
+version: 1.0.0
+license: MIT-0
+"""
+'''
+
+# The shape of a Bedrock Gateway's OpenAI address: with the prefix, what makes
+# a connection this seeder's. The whole string (fullmatch), to its last character.
+GATEWAY_OPENAI_URL = re.compile(r"https://bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com/gateway/gw_[A-Za-z0-9]+/openai/v1")
+
+
+def connect():
+    import psycopg2
+
+    parsed = urllib.parse.urlparse(os.environ["DATABASE_URL"])
+    return psycopg2.connect(
+        host=parsed.hostname,
+        port=parsed.port or 5432,
+        user=urllib.parse.unquote(parsed.username or ""),
+        password=urllib.parse.unquote(parsed.password or ""),
+        dbname=parsed.path.lstrip("/"),
+    )
+
+
+def table_exists(cur, name) -> bool:
+    cur.execute("SELECT to_regclass(%s)", (f"public.{name}",))
+    return cur.fetchone()[0] is not None
+
+
+def function_content() -> str:
+    """Its front matter, the Claude pipe's source, then the part that is this function's."""
+    with open(BASE_PIPE_PATH) as base, open(PIPE_PATH) as own:
+        return FRONT_MATTER + "\n" + base.read().rstrip("\n") + "\n\n\n" + own.read()
+
+
+def upsert_function(cur, content) -> str:
+    now = int(time.time())
+    meta = {
+        "description": "Anthropic Messages models of an Amazon Bedrock Gateway, listed and called with each person's own sign-in token.",
+        "manifest": {},
+    }
+    cur.execute("SELECT 1 FROM function WHERE id = %s", (FUNCTION_ID,))
+    if cur.fetchone():
+        cur.execute("UPDATE function SET content = %s, updated_at = %s WHERE id = %s", (content, now, FUNCTION_ID))
+        return "function updated (content only)"
+    # Owner as seed.py chooses it: the first admin, else a placeholder.
+    cur.execute("SELECT id FROM \"user\" WHERE role = 'admin' ORDER BY created_at LIMIT 1")
+    row = cur.fetchone()
+    owner = row[0] if row else "system"
+    cur.execute(
+        """INSERT INTO function (id, user_id, name, type, content, meta, created_at,
+                                 updated_at, valves, is_active, is_global)
+           VALUES (%s, %s, %s, 'pipe', %s, %s, %s, %s, %s, true, true)""",
+        (FUNCTION_ID, owner, FUNCTION_NAME, content, json.dumps(meta), now, now, json.dumps({})),
+    )
+    return f"function inserted (owner={owner})"
+
+
+def _cfg_get(cur, key, default):
+    # Per-key config table (key TEXT PK, value JSON).
+    cur.execute("SELECT value FROM config WHERE key = %s", (key,))
+    row = cur.fetchone()
+    return row[0] if row else default
+
+
+def _cfg_set(cur, key, value):
+    now = int(time.time())
+    cur.execute(
+        """INSERT INTO config (key, value, updated_at) VALUES (%s, %s, %s)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at""",
+        (key, json.dumps(value), now),
+    )
+
+
+def _config_of(configs, idx) -> dict:
+    conf = configs.get(str(idx)) if isinstance(configs, dict) else None
+    return conf if isinstance(conf, dict) else {}
+
+
+def base_connections_present(cur) -> bool:
+    """seed.py has written its two connections, or has none to write.
+
+    seed.py and this file both read the connection lists, add to them and
+    write them back, each in the background and neither under a lock. This
+    file goes second: it adds its connection only once seed.py's are there,
+    and seed.py writes nothing more after that (the key read here last is
+    the one seed.py writes last).
+    """
+    if not GATEWAY_INFERENCE_URL:
+        return True
+    gw_url = f"{GATEWAY_INFERENCE_URL.rstrip('/')}/v1"
+    urls = _cfg_get(cur, "openai.api_base_urls", [])
+    configs = _cfg_get(cur, "openai.api_configs", {})
+    found = {_config_of(configs, idx).get("prefix_id") for idx, url in enumerate(urls) if url == gw_url}
+    return {"gw", "gwr"} <= found
+
+
+def seed_connection(cur) -> str:
+    """Add the gateway's connection, or move it to the gateway now named.
+    No other connection is read for more than its address and its prefix,
+    and none is written."""
+    if not GATEWAY_OPENAI_URL.fullmatch(OPENAI_URL):
+        return "connection skipped (BEDROCK_GATEWAY_OPENAI_URL is not a Bedrock Gateway's OpenAI address)"
+
+    urls = _cfg_get(cur, "openai.api_base_urls", [])
+    keys = _cfg_get(cur, "openai.api_keys", [])
+    configs = _cfg_get(cur, "openai.api_configs", {})
+
+    for idx, url in enumerate(urls):
+        if _config_of(configs, idx).get("prefix_id") != PREFIX:
+            continue
+        if not (isinstance(url, str) and GATEWAY_OPENAI_URL.fullmatch(url.rstrip("/"))):
+            # Someone's own connection under the same prefix. A second "bgw"
+            # would give two connections the same model ids.
+            return (
+                f'connection skipped: a connection with the prefix "{PREFIX}" exists and its address is not a '
+                "Bedrock Gateway's; it is left as it is. Rename its prefix in Admin Panel, Settings, Connections, "
+                "and start the task again"
+            )
+        if url.rstrip("/") == OPENAI_URL:
+            if len(keys) <= idx:
+                # A run that stopped between the address and its key (below).
+                keys.extend([""] * (idx + 1 - len(keys)))
+                _cfg_set(cur, "openai.api_keys", keys)
+            return "connection already present"
+        urls[idx] = OPENAI_URL
+        _cfg_set(cur, "openai.api_base_urls", urls)
+        return "connection moved to the gateway this deployment names now (its other settings are as they were)"
+
+    while len(keys) < len(urls):
+        keys.append("")
+    urls.append(OPENAI_URL)
+    keys.append("")
+    configs[str(len(urls) - 1)] = {
+        "enable": True,
+        "prefix_id": PREFIX,
+        "model_ids": [],
+        "connection_type": "external",
+        "auth_type": "system_oauth",
+        "tags": [{"name": TAG}],
+    }
+    # Four rows and no transaction around them (autocommit, as seed.py runs).
+    # In this order a run that stops between two of them leaves nothing a
+    # later run takes for another's: the settings of an index no address has
+    # yet are written again by the next run, and from the address on the
+    # connection is whole (prefix and system_oauth) and found by the next run,
+    # which gives it its empty key. Never an address without its settings,
+    # which would be a connection with no prefix that sends the stored key.
+    _cfg_set(cur, "openai.enable", True)
+    _cfg_set(cur, "openai.api_configs", configs)
+    _cfg_set(cur, "openai.api_base_urls", urls)
+    _cfg_set(cur, "openai.api_keys", keys)
+    return f"connection added: {PREFIX}/chat_completions"
+
+
+def main():
+    if not OPENAI_URL:
+        log.info("BEDROCK_GATEWAY_OPENAI_URL is not set; nothing to do")
+        return
+    content = function_content()
+    deadline = time.time() + WAIT_SECONDS
+    function_done = False
+    connection_done = False
+    while time.time() < deadline:
+        pause = 10
+        try:
+            conn = connect()
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                if not table_exists(cur, "function"):
+                    log.info("waiting for migrations (function table)")
+                    conn.close()
+                    time.sleep(pause)
+                    continue
+
+                if not function_done:
+                    log.info(upsert_function(cur, content))
+                    function_done = True
+
+                if not connection_done and table_exists(cur, "config"):
+                    if base_connections_present(cur):
+                        log.info(seed_connection(cur))
+                        connection_done = True
+                    else:
+                        pause = 2
+
+            conn.close()
+            if function_done and connection_done:
+                log.info("seeding complete")
+                return
+        except Exception as e:  # noqa: BLE001
+            log.info(f"waiting for database ({e.__class__.__name__}: {e})")
+        time.sleep(pause)
+    waited_for = ""
+    if function_done and not connection_done:
+        waited_for = (
+            ' the connection waits for the base seeder\'s connections "gw" and "gwr" (pipe/seed.py, log lines '
+            'that start with "bedrock-gateway-seeder:"), which did not come;'
+        )
+    log.warning(
+        f"gave up after {WAIT_SECONDS}s (function_done={function_done}, connection_done={connection_done});{waited_for} "
+        "see 'Connections for an Amazon Bedrock Gateway' in docs/AWS_DEPLOYMENT_GUIDE.md"
+    )
+
+
+if __name__ == "__main__":
+    main()

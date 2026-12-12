@@ -13,6 +13,7 @@ import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
 import { absent, checkedDataSettings } from '../lib/data-settings';
 import { checkedNetworkSettings } from '../lib/network-settings';
+import { checkedBedrockGatewaySettings } from '../lib/bedrock-gateway-settings';
 import { checkDefaultUserRole, checkedGatewaySettings, permittedGroups } from '../lib/gateway-settings';
 import { checkedTerminationProtection, protectStacks } from '../lib/stack-settings';
 import { checkedHealthCheckGraceSeconds, checkedServiceStopped } from '../lib/service-settings';
@@ -260,6 +261,18 @@ if (!effectiveAppUrl) {
   );
 }
 
+// Opt-in: connections for an Amazon Bedrock Gateway the operator already has
+// (lib/bedrock-gateway-settings.ts), beside the ones above. `bedrockGatewayId`
+// and `bedrockGatewayRegion` are this deployment's own, read like the data
+// layer's settings. Not given, nothing below names it.
+const bedrockGateway = checkedBedrockGatewaySettings(
+  {
+    bedrockGatewayId: getDataSetting('bedrockGatewayId'),
+    bedrockGatewayRegion: getDataSetting('bedrockGatewayRegion'),
+  },
+  env.region,
+);
+
 // Metering Stack — opt-in; synthesized only when the flag is on. Created
 // before Compute so the compute stack can wire the seeded filter to the
 // metering bus/table.
@@ -376,6 +389,7 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   metering: meteringStack
     ? { busName: meteringStack.bus.eventBusName, tableName: meteringStack.table.tableName }
     : undefined,
+  bedrockGateway,
 });
 computeStack.addDependency(dataStack);
 computeStack.addDependency(authStack);

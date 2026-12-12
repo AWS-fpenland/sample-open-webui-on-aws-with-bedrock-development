@@ -18,6 +18,7 @@ import * as path from 'path';
 import { Construct } from 'constructs';
 import { Asset } from 'aws-cdk-lib/aws-s3-assets';
 import { IMAGE_BY_DIGEST, checkedAppEnv, operatorDefaultsFor } from './app-settings';
+import { BedrockGatewaySettings } from './bedrock-gateway-settings';
 import { appEdge } from './app-edge';
 import { REDIS_APPLICATION_USER } from './data-settings';
 import { alarmNamePrefix } from './alarm-notification';
@@ -139,6 +140,12 @@ export interface ComputeStackProps extends cdk.StackProps {
     /** Metering table name (the filter's read-only soft-warn snapshot). */
     tableName: string;
   };
+  /**
+   * Opt-in connections for an Amazon Bedrock Gateway the operator has
+   * (lib/bedrock-gateway-settings.ts). Absent (the default): nothing of it is
+   * added and the task definition is unchanged.
+   */
+  bedrockGateway?: BedrockGatewaySettings;
 }
 
 export class ComputeStack extends cdk.Stack {
@@ -324,6 +331,31 @@ export class ComputeStack extends cdk.Stack {
       }));
     }
 
+    // Opt-in connections for an Amazon Bedrock Gateway
+    // (docs/AWS_DEPLOYMENT_GUIDE.md): a seeder of their own and the part of
+    // the function that is theirs, delivered the same way. The function is
+    // the Claude pipe above and that part after it, so the pipe is fetched
+    // once more, to a path of this seeder's own. The task role gets no
+    // statement here: it reads the asset bucket already, and the gateway is
+    // called with the signed-in person's token, never with the role. This
+    // branch is absent when the setting is not given.
+    if (props.bedrockGateway) {
+      const bedrockGatewayPipeAsset = new Asset(this, 'BedrockGatewayPipeAsset', {
+        path: path.join(__dirname, '..', '..', 'pipe', 'bedrock_gateway_anthropic_pipe.py'),
+      });
+      const bedrockGatewaySeedAsset = new Asset(this, 'BedrockGatewaySeedAsset', {
+        path: path.join(__dirname, '..', '..', 'pipe', 'bedrock_gateway_seed.py'),
+      });
+      bedrockGatewayPipeAsset.grantRead(taskRole);
+      bedrockGatewaySeedAsset.grantRead(taskRole);
+      pipeBootstrap +=
+        `(python -c "import boto3; s3 = boto3.client('s3'); ` +
+        `s3.download_file('${pipeAsset.s3BucketName}', '${pipeAsset.s3ObjectKey}', '/tmp/bedrock_gateway_base_pipe.py'); ` +
+        `s3.download_file('${bedrockGatewayPipeAsset.s3BucketName}', '${bedrockGatewayPipeAsset.s3ObjectKey}', '/tmp/bedrock_gateway_anthropic_pipe.py'); ` +
+        `s3.download_file('${bedrockGatewaySeedAsset.s3BucketName}', '${bedrockGatewaySeedAsset.s3ObjectKey}', '/tmp/bedrock_gateway_seed.py')" && ` +
+        `(python /tmp/bedrock_gateway_seed.py >/proc/1/fd/1 2>&1 &)) ; `;
+    }
+
     // With a Redis password (props.redisPassword) the two Redis URLs are
     // composed here, as DATABASE_URL is: the password is the task secret
     // REDIS_PASSWORD and no URL that holds it is in the task definition.
@@ -425,6 +457,15 @@ export class ComputeStack extends cdk.Stack {
               METERING_BUS: props.metering.busName,
               METERING_TABLE: props.metering.tableName,
               METERING_REGION: cdk.Aws.REGION,
+            }
+          : {}),
+        // Opt-in Amazon Bedrock Gateway connections: the gateway's two
+        // addresses, read by bedrock_gateway_seed.py and by the function it
+        // seeds. Open WebUI reads neither name. Spread: no value when off.
+        ...(props.bedrockGateway
+          ? {
+              BEDROCK_GATEWAY_OPENAI_URL: props.bedrockGateway.openAiUrl,
+              BEDROCK_GATEWAY_ANTHROPIC_URL: props.bedrockGateway.anthropicUrl,
             }
           : {}),
         // Single-SSO deployment — skip Open WebUI's local login form and go

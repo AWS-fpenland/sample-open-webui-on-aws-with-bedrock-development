@@ -809,7 +809,10 @@ aws pricing get-products --region us-east-1 --service-code AmazonVPC \
 sample created one (`com.amazonaws.<region>.bedrock-runtime`), and nothing
 the sample configures calls that service: inference goes to the AgentCore
 gateway, the pipe lists models on `bedrock-mantle`, neither host is served by
-that endpoint, and the task role allows no `bedrock:` action. A redeploy of a
+that endpoint, and the task role allows no `bedrock:` action. (The one
+exception is opt-in:
+[connections for an Amazon Bedrock Gateway](#connections-for-an-amazon-bedrock-gateway)
+call that service, through the NAT gateways.) A redeploy of a
 deployment that has the endpoint deletes it and its security group, which
 ends its hourly charge. If you connected the application to Bedrock Runtime
 yourself ([Additional providers](#additional-providers)), those calls are cut
@@ -852,6 +855,197 @@ a value the setting does not take stops the synthesis.
   --no-enable-termination-protection --stack-name <stack>`), then delete it.
   To avoid that, add the key only after the first `./deploy.sh` run has
   succeeded, and run it again.
+
+### Connections for an Amazon Bedrock Gateway
+
+Opt-in, off by default. For a deployment whose operator already has an
+[Amazon Bedrock Gateway](https://docs.aws.amazon.com/bedrock/latest/userguide/gateway.html),
+this adds connections for it **beside** the ones the sample seeds (`gw`,
+`gwr` and the Claude pipe, which go through the sample's own AgentCore
+gateway). Nothing present is changed or removed, and without the setting no
+template and no seeded row differs from a deployment that never had it.
+
+Two settings, given like the data layer's: keys of
+`infra/deploy.config.json` (`devBedrockGatewayId`, `prodBedrockGatewayId`
+and the same for the Region, for a deployment made with `--environment`), or
+`-c bedrockGatewayId=…` with bare CDK. There is no `deploy.sh` flag, and a
+value a setting does not take stops the synthesis.
+
+| Setting | Default | Values | What it does |
+|---|---|---|---|
+| `bedrockGatewayId` | not given: off | A gateway's id, `gw_` and letters and digits (`gw_EXAMPLE1234567890abcd`). Not its ARN, not its address. | Turns the connections on, for that gateway. |
+| `bedrockGatewayRegion` | The deployment's Region | The name of a Region of the `aws` partition | The Region the gateway is in, where it is not the deployment's. Refused without `bedrockGatewayId`. |
+
+```json
+{
+  "bedrockGatewayId": "gw_EXAMPLE1234567890abcd"
+}
+```
+
+From the two settings come the two addresses a gateway serves
+([Send requests through a gateway](https://docs.aws.amazon.com/bedrock/latest/userguide/gateway-send-requests.html)),
+and the task gets them as `BEDROCK_GATEWAY_OPENAI_URL` and
+`BEDROCK_GATEWAY_ANTHROPIC_URL`:
+
+```text
+https://bedrock-runtime.<region>.amazonaws.com/gateway/<id>/openai/v1
+https://bedrock-runtime.<region>.amazonaws.com/gateway/<id>/anthropic
+```
+
+**What the deployment gets.** At the next start of the task, a seeder of its
+own (`pipe/bedrock_gateway_seed.py`, log lines that start with
+`bedrock-gateway-connections-seeder:`) adds two things to Open WebUI:
+
+| Added | In Open WebUI | Calls |
+|---|---|---|
+| A connection with the prefix `bgw` and the tag `Bedrock Gateway` | **Admin Panel → Settings → Connections** | `…/openai/v1`: the model list and Chat Completions |
+| The function `bedrock_gateway_anthropic`, whose models are shown as `Bedrock Gateway: …` | **Admin Panel → Functions** | `…/anthropic`: `/v1/models` for the list and `/v1/messages` for a chat |
+
+Both call the gateway with the signed-in person's own access token
+(`Authorization: Bearer`), the token the application already holds from the
+sign-in. Neither uses the task role, and the deployment's roles get no
+permission for a gateway: with the setting given, the only resource that
+differs is the application's task definition, in its command and those two
+environment values. The names of the models are the ones the gateway lists;
+the sample holds no list of them.
+
+**What you bring.** The sample makes no gateway. Before you turn this on:
+
+- The gateway exists, in the Region the settings name, and its active
+  policy admits this deployment's sign-in tokens. AWS describes what that
+  takes in
+  [Authenticate callers to a gateway](https://docs.aws.amazon.com/bedrock/latest/userguide/gateway-authentication.html)
+  (the `CUSTOM_JWT` authorizer); read it there, not here. For this
+  deployment it comes to: the authorizer's discovery URL is the Cognito user
+  pool's, and it names the application's app client under `allowed_clients`
+  (a Cognito access token carries `client_id` and no `aud`); the policy has
+  the resource-based policy that page requires, with the action for the
+  model lists beside the one for calls, or the lists are refused; and the
+  role token callers act as allows the models. Every label the authorizer
+  declares must be a claim every person's access token has, or that person
+  is refused.
+- A gateway whose authorizer takes signed (SigV4) requests or API keys
+  cannot be used: a policy has one authorizer, and nothing here signs a
+  request to a gateway.
+- The gateway is a preview feature of Amazon Bedrock. Its owner creates it,
+  pays for what is called through it, and decides what it serves and to
+  whom; read the service's own pages for what the preview supports and
+  where.
+- The tasks reach `bedrock-runtime.<region>.amazonaws.com` through the NAT
+  gateways, like everything else they send outside the VPC
+  ([Network](#network-nat-gateways-and-vpc-endpoints)).
+
+**Know these before you turn it on:**
+
+- **Leave the setting out of a deployment that has metering on.** With
+  `--metering`, the module's interceptor sits in the sample's own gateway.
+  A call through `bgw` or a `Bedrock Gateway: …` model does not pass it, so
+  the module does not limit or price these calls, and a person over their
+  limit there is not stopped here. What limits them is the Bedrock
+  Gateway's own policy, which its owner sets. The module still records
+  them, because its filter in Open WebUI reports every reply, whatever
+  connection it came through:
+  - each reply is stored as an unpriced record at USD 0;
+  - its tokens and one request are added to the person's counter;
+  - the alarm `open-webui-metering-unpriced-model` goes off within 15
+    minutes of the first such reply, and stays in alarm while the
+    connections are in use.
+- **The gateway's owner can see who called.** Each call carries the
+  person's own token. Which of its claims the gateway keeps (the subject,
+  a group, an e-mail address) and where its request records go is the
+  owner's choice, in the gateway's policy and logging settings; it is not
+  this deployment's.
+- **`gatewayGroupCheck` does not apply.** That check is the sample's own
+  gateway's ([Review registration and groups](#4-review-registration-and-groups)).
+  Who may call the Bedrock Gateway is decided by that gateway's authorizer
+  and policy.
+- **The setting fits a gateway that admits everyone who signs in here.**
+  Where the gateway admits only some of the deployment's people, each list
+  fetched by a person it does not admit takes the `bgw` and
+  `Bedrock Gateway: …` models away from everyone's chats, until an admitted
+  person's list is fetched again (the second limit below).
+- **The list a person sees is the gateway's answer to their own token.**
+  The connection and the function both ask the gateway with the token of
+  the person who opens the model list, and the function asks again at each
+  list: it keeps nothing, so a person's model menu waits for the gateway (10
+  seconds at most). A person with no OAuth session (a local password) gets
+  none of these models. Two limits, read in Open WebUI's code at v0.14.0 and
+  not exercised here:
+  - With **Admin Panel → Settings → Connections → Cache Base Model List** on
+    (`models.base_models_cache`; it is off by default), Open WebUI keeps
+    one list for everyone: the one made for the person who filled the
+    cache.
+  - A chat finds its model in one list for the whole deployment: the sample
+    sets `WEBSOCKET_MANAGER=redis`, and with it Open WebUI keeps that list
+    in Redis and replaces it whole at each list fetch. The last list any
+    person fetched, on any task, decides. So a person can be told the model
+    is not found, until a list that has it is fetched again (a reload of the
+    page), whenever the last list fetched lacked it: where the gateway's
+    policy gives two people different lists, and also where the gateway did
+    not answer one person's list in time, refused it, or that person has no
+    OAuth session. Connections of any kind whose list depends on the person
+    behave the same.
+- **The `Bedrock Gateway: …` names depend on an internal of Open WebUI.**
+  Open WebUI gives a function no request when it asks for its models, so
+  the function takes the request, and with it the person, from the code
+  that calls it (`get_function_models` in `open_webui/functions.py`, as it
+  is at v0.14.0), and from nowhere else. If an Open WebUI upgrade changes
+  that code, the function lists nothing rather than guess, and writes this
+  line to `/ecs/open-webui` at each list:
+
+  ```text
+  bedrock_gateway_anthropic: no models listed: pipes() was called by … in …, not by get_function_models in open_webui/functions.py with its request.
+  ```
+
+  The `bgw` models are not affected: they are listed by Open WebUI's own
+  connection code. Other lines of the function start with
+  `bedrock_gateway_anthropic: no models listed` too and say why: the
+  gateway's status, an exception's name, or that the task has no gateway
+  address (at every list once the setting is off, until the function is
+  deleted). One line is under the Claude pipe's name, whose code finds the
+  token: `gateway_anthropic: no user OAuth token (…)`. None holds a token.
+
+**Changing the gateway.** With another id or Region, the next start of the
+task rewrites the address of the `bgw` connection in place and leaves its
+other settings (enabled, model ids, tags) as an administrator has them. The
+function reads its address from the task at every call.
+
+**Turning it off does not stop the calls.** Without the setting, the next
+deploy takes the seeder and the two environment values out of the task. The
+rows stay in Open WebUI's database, as rows of the other seeders do:
+
+- The `bgw` connection keeps serving, with each person's token, until an
+  administrator deletes it in **Admin Panel → Settings → Connections**.
+- The function `bedrock_gateway_anthropic` stays and lists nothing, because
+  its address is gone; delete it in **Admin Panel → Functions**.
+
+What stops the calls whatever the deployment's state: the gateway's owner
+activates a policy version whose authorizer no longer admits the
+deployment's user pool. The gateway then refuses every token of this
+deployment, though not at once.
+[AWS says](https://docs.aws.amazon.com/bedrock/latest/userguide/gateway-getting-started.html)
+a newly activated version can take up to 60 seconds to be enforced
+everywhere. Do not read that as a promise: in a trial of the preview, this
+sample's maintainers saw the previous version still decide a request 110
+seconds after a new one was activated. Allow a few minutes, and check with
+a request of your own.
+
+**Which rows are the seeder's.** The function with that id, and a connection
+whose prefix is `bgw` **and** whose address has the shape above. It writes
+no other row. If a connection with the prefix `bgw` exists and its address
+is something else, the seeder leaves it alone, adds none, and says so in the
+log; rename that connection's prefix and start the task again. The seeder
+adds its connection after the base seeder has added `gw` and `gwr`, so on a
+first start its line comes a few seconds later; if they never come, it
+gives up after ten minutes and says so. That wait is for the seeders of one
+task. On a new database where two tasks start at the same moment, the base
+seeder of one can write its lists over what this seeder of the other has
+just added: the `bgw` connection is then missing until the next start of a
+task, which adds it. Should **Connections** ever show the gateway's address
+with no prefix, delete that connection and start a task again. If the connection is in the
+log and not in **Connections**, the application may have read its settings
+before the row was written: start the task again (`aws ecs update-service
+--force-new-deployment`).
 
 ### 4. Review registration and groups
 
@@ -1255,7 +1449,10 @@ aws logs tail /ecs/open-webui \
 ```
 
 Confirm it installed/refreshed the Claude pipe and native `gw`/`gwr`
-connections. An application health check alone does not prove the integrations
+connections. With `bedrockGatewayId`, the lines of
+`bedrock-gateway-connections-seeder:` say the same of the `bgw` connection
+and its function
+([Connections for an Amazon Bedrock Gateway](#connections-for-an-amazon-bedrock-gateway)). An application health check alone does not prove the integrations
 seeded.
 
 ### 4. Walk all three lanes
@@ -1809,6 +2006,10 @@ refreshed. Do not depend on account creation order.
 5. Check gateway interceptor logs for model-list flavor/path handling.
 6. For Claude, check direct catalog discovery, task-role permissions, and
    regional `anthropic.*` availability.
+7. For the `bgw` and `Bedrock Gateway: …` models of an opt-in Amazon Bedrock
+   Gateway, read
+   [Connections for an Amazon Bedrock Gateway](#connections-for-an-amazon-bedrock-gateway):
+   the list is the gateway's answer to the person's own token.
 
 ### A listed model fails
 
