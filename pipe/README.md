@@ -63,7 +63,10 @@ attribution.
 ## Metering capture boundary
 
 The metering filter consumes usage Open WebUI persisted on an assistant
-message. Only streamed Chat Completions has `include_usage` forced by the
+message, but for a reply through the opt-in connections for an Amazon
+Bedrock Gateway, which it does not report
+([why](../docs/AWS_DEPLOYMENT_GUIDE.md#connections-for-an-amazon-bedrock-gateway)).
+Only streamed Chat Completions has `include_usage` forced by the
 interceptor; the other lanes depend on provider/upstream normalization. A
 capture failure preserves chat and can leave an OPEN estimate for the sweeper.
 AWS calls run off the event loop; an event that fails is retried in a task of

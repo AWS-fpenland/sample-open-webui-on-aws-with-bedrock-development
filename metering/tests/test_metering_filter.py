@@ -1,8 +1,9 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 """pipe/metering_filter.py: the event the outlet builds from each usage shape
-it reads, that neither hook holds the event loop, the retry, and the logged
-drop. EventBridge and DynamoDB are doubles; nothing here calls AWS."""
+it reads, the replies it sends nothing for (the connections for an Amazon
+Bedrock Gateway), that neither hook holds the event loop, the retry, and the
+logged drop. EventBridge and DynamoDB are doubles; nothing here calls AWS."""
 
 import asyncio
 import importlib.util
@@ -109,9 +110,16 @@ async def _settle(f):
     raise AssertionError("a finished delivery is still held by the filter")
 
 
-def _run_outlet(f, body, user=USER, metadata=None):
+_NOT_GIVEN = object()
+
+
+def _run_outlet(f, body, user=USER, metadata=None, model=_NOT_GIVEN):
+    """`model` is the record Open WebUI hands the filter as `__model__`;
+    without it the outlet is called as a caller that has none calls it."""
+    extra = {} if model is _NOT_GIVEN else {"__model__": model}
+
     async def go():
-        out = await f.outlet(body, __user__=user, __metadata__=metadata)
+        out = await f.outlet(body, __user__=user, __metadata__=metadata, **extra)
         await _settle(f)
         return out
 
@@ -395,6 +403,166 @@ def test_nothing_is_sent_without_nonzero_usage(usage):
     events = Events()
     _run_outlet(_filter(events), _body(usage))
     assert events.calls == []
+
+
+# ── the connections for an Amazon Bedrock Gateway: nothing is sent ──────────
+#
+# A reply through them did not pass the sample's own gateway, so the module's
+# books hold nothing of it. The model names are made up.
+
+BGW = "bgw.example.model-a"  # the connection: prefix, dot, the gateway's name
+BGW_CLAUDE = "bedrock_gateway_anthropic.example.claude-a"  # the function: id, dot, name
+
+
+def _record(model_id, base_model_id=None):
+    """The record of `request.app.state.MODELS` that Open WebUI hands a filter
+    as `__model__` (utils/models.py get_all_models, read at v0.14.0): a
+    workspace model's `info` is its row, with `base_model_id`; a model a
+    connection or a function lists has no such row unless an administrator
+    edited it, and then its `base_model_id` is None."""
+    record = {"id": model_id, "name": model_id, "object": "model"}
+    if base_model_id is not None:
+        record |= {"preset": True, "info": {"id": model_id, "base_model_id": base_model_id, "params": {}}}
+    return record
+
+
+def _lines(caplog):
+    """What the filter logged."""
+    return [r.getMessage() for r in caplog.records if r.name == mf.log.name]
+
+
+def _sent_models(model_id, **outlet):
+    events = Events()
+    body = _body(OPENAI)
+    body["model"] = model_id
+    out = _run_outlet(_filter(events), body, **outlet)
+    assert out is body  # the body goes on unchanged, sent or not
+    return [d["model"] for call in events.calls for d in call]
+
+
+def test_the_two_lanes_are_named_as_the_seeder_writes_them(monkeypatch):
+    """The filter is installed alone and cannot import the seeder: the names
+    are written in both files, and this holds them to each other."""
+    monkeypatch.delenv("BEDROCK_GATEWAY_OPENAI_URL", raising=False)
+    spec = importlib.util.spec_from_file_location("bedrock_gateway_seed_names", ROOT / "pipe" / "bedrock_gateway_seed.py")
+    seeder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(seeder)
+    assert mf.BEDROCK_GATEWAY_CONNECTION_PREFIX == seeder.PREFIX
+    assert mf.BEDROCK_GATEWAY_FUNCTION_ID == seeder.FUNCTION_ID
+    # Open WebUI joins either name to the model's own with a dot.
+    assert mf._AROUND_THE_MODULE == (f"{seeder.PREFIX}.", f"{seeder.FUNCTION_ID}.")
+
+
+@pytest.mark.parametrize("model_id", [BGW, BGW_CLAUDE])
+def test_a_reply_through_a_bedrock_gateway_connection_sends_nothing(model_id, caplog):
+    with caplog.at_level(logging.DEBUG, logger=mf.log.name):
+        assert _sent_models(model_id) == []  # a caller that hands no record
+        assert _sent_models(model_id, model=_record(model_id)) == []
+        assert _sent_models(model_id, model=_record(model_id, base_model_id="")) == []  # an edited model's row
+    assert _lines(caplog) == []  # no line either: not a failure, not a drop
+
+
+@pytest.mark.parametrize("base", [BGW, BGW_CLAUDE])
+def test_a_workspace_model_on_a_bedrock_gateway_model_sends_nothing(base):
+    assert _sent_models("my-assistant", model=_record("my-assistant", base_model_id=base)) == []
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "gw.bedrock/example.model-a",
+        "gwr.bedrock/example.model-a",
+        "gateway_anthropic.anthropic.example-claude-a",
+        "example.model-a",  # no prefix
+        "bgw",  # the names alone, and names that only begin like them
+        "BGW.example.model-a",  # Open WebUI's ids keep their case
+        "bgwx.example.model-a",
+        "bedrock_gateway_anthropic",
+        "bedrock_gateway_anthropic_2.example",
+        "gw.bgw.example.model-a",
+    ],
+)
+def test_every_other_model_is_sent_as_before(model_id):
+    assert _sent_models(model_id) == [model_id]
+    assert _sent_models(model_id, model=_record(model_id)) == [model_id]
+    # a workspace model on it: the event names the workspace model, as before
+    assert _sent_models("my-assistant", model=_record("my-assistant", base_model_id=model_id)) == ["my-assistant"]
+
+
+def test_a_workspace_model_is_judged_by_its_base_model_not_by_its_own_id():
+    """Its id is a name an administrator chose. One that begins like a lane,
+    on a model of the sample's own gateway, is a call the module admitted."""
+    named_like_a_lane = "bgw.my-assistant"
+    record = _record(named_like_a_lane, base_model_id="gw.bedrock/example.model-a")
+    assert _sent_models(named_like_a_lane, model=record) == [named_like_a_lane]
+
+
+def test_a_router_model_is_sent_under_its_own_id_whatever_it_chose():
+    """Open WebUI (v0.14.0, utils/middleware.py) hands the outlet the router's
+    id and record, and takes the id of the model the router chose out of the
+    metadata before: nothing the filter is given names it. The guide says so."""
+    router = {"id": "my-router", "name": "My router", "owned_by": "router", "router": True, "info": {"meta": {}}}
+    assert _sent_models("my-router", model=router) == ["my-router"]
+
+
+def test_a_workspace_model_without_its_record_is_sent_as_before():
+    """Nothing but the record names the base model. Open WebUI hands it on
+    every call of an outlet (v0.14.0); a caller that does not is answered as
+    the filter answered before."""
+    assert _sent_models("my-assistant") == ["my-assistant"]
+    assert _sent_models("my-assistant", model=None) == ["my-assistant"]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [None, {}, {"id": "x"}, {"info": None}, {"info": "text"}, {"info": {}}, {"info": {"base_model_id": None}},
+     {"info": {"base_model_id": 7}}, {"info": {"base_model_id": ["bgw.a"]}}, "bgw.a", 7, ["bgw.a"]],
+)  # fmt: skip
+def test_a_record_the_skip_cannot_read_raises_nothing_and_decides_nothing(record, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert _sent_models("gw.model-a", model=record) == ["gw.model-a"]
+        assert _sent_models(BGW, model=record) == []
+    assert _lines(caplog) == []  # the outlet's own catch was not what held it
+
+
+@pytest.mark.parametrize("record", [_NOT_GIVEN, None, _record("gw.model-a")])
+def test_a_body_without_a_model_raises_nothing(record, caplog):
+    def sent(message_model=None, **body_model):
+        events = Events()
+        body = _body(OPENAI, **({"model": message_model} if message_model else {}))
+        del body["model"]
+        body |= body_model
+        _run_outlet(_filter(events), body, model=record)
+        return [d["model"] for call in events.calls for d in call]
+
+    with caplog.at_level(logging.WARNING):
+        assert sent() == ["unknown"]
+        assert sent(model=None) == ["unknown"]
+        assert sent(model=7) == [7]  # not a string: not a lane, and sent as it was before
+        # the id the event would carry is the one the lane is read from
+        assert sent(message_model="gw.model-a") == ["gw.model-a"]
+        assert sent(message_model=BGW) == []
+    assert _lines(caplog) == []
+
+
+def test_a_reply_that_is_skipped_reads_no_usage(caplog):
+    """The skip comes before the counts: a usage the outlet could not read
+    is no warning for a reply the module does not record."""
+    events = Events()
+    body = _body({"prompt_tokens": "many"})
+    body["model"] = BGW
+    with caplog.at_level(logging.WARNING):
+        _run_outlet(_filter(events), body)
+    assert events.calls == [] and _lines(caplog) == []
+
+
+def test_the_outlet_takes_the_model_record_by_the_name_open_webui_gives_it():
+    """Open WebUI passes a filter only the parameters its signature names
+    (utils/filter.py get_filter_params, read at v0.14.0)."""
+    import inspect
+
+    assert "__model__" in inspect.signature(mf.Filter.outlet).parameters
+    assert "__model__" not in inspect.signature(mf.Filter.inlet).parameters  # the warning is for every model
 
 
 def test_nothing_is_sent_without_a_bus():

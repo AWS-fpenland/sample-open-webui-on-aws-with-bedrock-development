@@ -4,7 +4,7 @@
 title: Usage Metering
 id: metering
 description: Captures per-message token usage to the metering EventBridge bus and shows soft-quota warnings. Part of the opt-in metering module (docs/METERING.md); enforcement lives at the gateway, not here.
-version: 1.3.0
+version: 1.4.0
 license: MIT-0
 """
 
@@ -36,6 +36,12 @@ license: MIT-0
 #     and `cache_write_tokens` (written to one) are parts of it, each priced
 #     by the debit function at its own rate. A usage that reports them beside
 #     the input (the Anthropic names) is sent with them added to it.
+#     One exception to "every model": a reply through the opt-in connections
+#     for an Amazon Bedrock Gateway (BEDROCK_GATEWAY_CONNECTION_PREFIX,
+#     BEDROCK_GATEWAY_FUNCTION_ID below). Those calls do not pass the sample's
+#     own gateway, so the module neither admits nor prices them, and the
+#     outlet sends nothing for them: no event, so no ledger row, no counter
+#     change and no metric.
 #
 #   inlet() — the SOFT-WARN UX. Reads a cached quota snapshot from DynamoDB
 #     (own counter row only) and emits a toast at >= the warn threshold.
@@ -46,7 +52,7 @@ license: MIT-0
 # Failure contract: metering must never break chat. Every code path swallows
 # its own exceptions and logs one line.
 
-__filter_version__ = "1.3.0"
+__filter_version__ = "1.4.0"
 
 import asyncio
 import json
@@ -160,6 +166,35 @@ def _input_counts(usage: dict) -> tuple[int, int, int]:
         written = max(0, int(usage.get("cache_creation_input_tokens") or 0))
         whole += read + written
     return whole, read, written
+
+
+# The opt-in connections for an Amazon Bedrock Gateway
+# (docs/AWS_DEPLOYMENT_GUIDE.md, "Connections for an Amazon Bedrock Gateway").
+# The two names are pipe/bedrock_gateway_seed.py's PREFIX and FUNCTION_ID; this
+# file is installed alone and cannot import them, so a test holds the two
+# files to the same names. Open WebUI's id for a model is the connection's
+# prefix or the function's id, a dot, then the model's own name.
+BEDROCK_GATEWAY_CONNECTION_PREFIX = "bgw"
+BEDROCK_GATEWAY_FUNCTION_ID = "bedrock_gateway_anthropic"
+_AROUND_THE_MODULE = (f"{BEDROCK_GATEWAY_CONNECTION_PREFIX}.", f"{BEDROCK_GATEWAY_FUNCTION_ID}.")
+
+
+def _base_model_id(model) -> str:
+    """The base model of a workspace model, from the record Open WebUI hands
+    a filter as `__model__` (`info.base_model_id`, the row of the workspace
+    model). "" for a model that has none and for anything that is no such
+    record. Raises nothing."""
+    info = model.get("info") if isinstance(model, dict) else None
+    base = info.get("base_model_id") if isinstance(info, dict) else None
+    return base if isinstance(base, str) else ""
+
+
+def _around_the_module(model_id, model=None) -> bool:
+    """True for a reply that came through one of the Bedrock Gateway
+    connections. A workspace model is judged by its base model alone: its own
+    id is a name an administrator chose. Raises nothing."""
+    lane_of = _base_model_id(model) or model_id
+    return isinstance(lane_of, str) and lane_of.startswith(_AROUND_THE_MODULE)
 
 
 class _DeadlinePassed(Exception):
@@ -394,7 +429,13 @@ class Filter:
     # outlet — the capture point; forwards usage events, never raises
     # ------------------------------------------------------------------ #
 
-    async def outlet(self, body: dict, __user__: dict | None = None, __metadata__: dict | None = None) -> dict:
+    async def outlet(
+        self,
+        body: dict,
+        __user__: dict | None = None,
+        __metadata__: dict | None = None,
+        __model__: dict | None = None,
+    ) -> dict:
         try:
             bus = self.valves.METERING_BUS
             if not bus or boto3 is None:
@@ -413,12 +454,16 @@ class Filter:
                 usage = msg.get("usage") or {}
                 if not usage:
                     continue
+                model_id = body.get("model") or msg.get("model") or "unknown"
+                # A reply the module never admitted is none of its books' (top of the file).
+                if _around_the_module(model_id, __model__):
+                    continue
                 whole, read, written = _input_counts(usage)
                 detail = {
                     "sub": self._oauth_sub(user),
                     "user_id": user.get("id") or "unknown",
                     "groups": group_names,
-                    "model": body.get("model") or msg.get("model") or "unknown",
+                    "model": model_id,
                     # Lane the request took at the gateway. Open WebUI's chat
                     # turn is always the chat-completions lane; the debit Lambda
                     # will override this with the authoritative lane from the
