@@ -937,19 +937,24 @@ the sample holds no list of them.
 
 **Know these before you turn it on:**
 
-- **Leave the setting out of a deployment that has metering on.** With
-  `--metering`, the module's interceptor sits in the sample's own gateway.
-  A call through `bgw` or a `Bedrock Gateway: …` model does not pass it, so
-  the module does not limit or price these calls, and a person over their
-  limit there is not stopped here. What limits them is the Bedrock
-  Gateway's own policy, which its owner sets. The module still records
-  them, because its filter in Open WebUI reports every reply, whatever
-  connection it came through:
-  - each reply is stored as an unpriced record at USD 0;
-  - its tokens and one request are added to the person's counter;
-  - the alarm `open-webui-metering-unpriced-model` goes off within 15
-    minutes of the first such reply, and stays in alarm while the
-    connections are in use.
+- **The metering module does not limit, price or record these calls.**
+  With `--metering`, the module's interceptor sits in the sample's own
+  gateway. A call through `bgw` or a `Bedrock Gateway: …` model does not
+  pass it, so a person over their limit there is not stopped here, and the
+  module's filter in Open WebUI sends nothing for the reply: no record in
+  the ledger, no change to the person's counter, no metric. A workspace
+  model whose base model is one of these is treated the same. The module's
+  totals, exports and limits are therefore those of the sample's own
+  gateway alone. What limits and counts these calls is the Bedrock
+  Gateway's own policy and records, which its owner sets.
+  A deployment whose tasks still run the filter of before this (1.3.0 or
+  earlier; [the seeder's log line](METERING.md#usage-capture-and-settlement)
+  has the hash of the file a task installed) reports each such reply: an
+  unpriced record at USD 0, its tokens and one request on the person's
+  counter, and the alarm `open-webui-metering-unpriced-model` within 15
+  minutes of the first one and for as long as the connections are used.
+  Deploying the Compute stack with this filter, which replaces the tasks,
+  ends it; the records already written stay as they are.
 - **The gateway's owner can see who called.** Each call carries the
   person's own token. Which of its claims the gateway keeps (the subject,
   a group, an e-mail address) and where its request records go is the

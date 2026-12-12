@@ -403,7 +403,12 @@ WebUI filter with two fail-soft hooks:
 
 - **inlet:** reads the user's counter for a rate-limited soft-limit warning;
 - **outlet:** reads normalized usage persisted on the latest assistant message
-  and emits one EventBridge usage event.
+  and emits one EventBridge usage event. From filter 1.4.0 it emits none for
+  a reply through the opt-in
+  [connections for an Amazon Bedrock Gateway](AWS_DEPLOYMENT_GUIDE.md#connections-for-an-amazon-bedrock-gateway)
+  (a model id that begins `bgw.` or `bedrock_gateway_anthropic.`, or a
+  workspace model on one): those calls do not pass the interceptor, and the
+  module holds nothing of them.
 
 Neither hook holds Open WebUI's event loop: each AWS call runs in a worker
 thread of the filter's own (four for events, two for the counter read, apart
@@ -1650,7 +1655,10 @@ so the ledger row lands on that day. A line of filter 1.2.0 or later carries its
 with its cache writes, [priced as such](#how-each-token-count-is-priced)): a `message` sum
 whose message has since been continued and settled is already inside that
 later charge, and adds nothing. A line of filter 1.1.0 has no `usage_scope`
-and is settled whole. As with a redrive, in the default
+and is settled whole. A line whose `model` begins `bgw.` or
+`bedrock_gateway_anthropic.` was written by a filter before 1.4.0 for a
+reply through a Bedrock Gateway connection, which the module does not
+record: leave it out, or it is settled as an unpriced record. As with a redrive, in the default
 `refund` mode the sweeper has refunded the reservation and the replayed usage
 is the only debit; in `settle` mode the sweeper has already debited the
 estimate, so compare the swept rows of the period first.
