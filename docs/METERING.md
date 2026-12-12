@@ -1656,9 +1656,10 @@ with its cache writes, [priced as such](#how-each-token-count-is-priced)): a `me
 whose message has since been continued and settled is already inside that
 later charge, and adds nothing. A line of filter 1.1.0 has no `usage_scope`
 and is settled whole. A line whose `model` begins `bgw.` or
-`bedrock_gateway_anthropic.` was written by a filter before 1.4.0 for a
-reply through a Bedrock Gateway connection, which the module does not
-record: leave it out, or it is settled as an unpriced record. As with a redrive, in the default
+`bedrock_gateway_anthropic.`, or is the id of a workspace model on such a
+model, was written by a filter before 1.4.0 for a reply through a Bedrock
+Gateway connection, which the module does not record: leave it out, or it
+is settled as an unpriced record. As with a redrive, in the default
 `refund` mode the sweeper has refunded the reservation and the replayed usage
 is the only debit; in `settle` mode the sweeper has already debited the
 estimate, so compare the swept rows of the period first.

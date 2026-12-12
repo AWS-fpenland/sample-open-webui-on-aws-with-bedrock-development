@@ -475,6 +475,7 @@ def test_a_workspace_model_on_a_bedrock_gateway_model_sends_nothing(base):
         "gateway_anthropic.anthropic.example-claude-a",
         "example.model-a",  # no prefix
         "bgw",  # the names alone, and names that only begin like them
+        "BGW.example.model-a",  # Open WebUI's ids keep their case
         "bgwx.example.model-a",
         "bedrock_gateway_anthropic",
         "bedrock_gateway_anthropic_2.example",
@@ -494,6 +495,14 @@ def test_a_workspace_model_is_judged_by_its_base_model_not_by_its_own_id():
     named_like_a_lane = "bgw.my-assistant"
     record = _record(named_like_a_lane, base_model_id="gw.bedrock/example.model-a")
     assert _sent_models(named_like_a_lane, model=record) == [named_like_a_lane]
+
+
+def test_a_router_model_is_sent_under_its_own_id_whatever_it_chose():
+    """Open WebUI (v0.14.0, utils/middleware.py) hands the outlet the router's
+    id and record, and takes the id of the model the router chose out of the
+    metadata before: nothing the filter is given names it. The guide says so."""
+    router = {"id": "my-router", "name": "My router", "owned_by": "router", "router": True, "info": {"meta": {}}}
+    assert _sent_models("my-router", model=router) == ["my-router"]
 
 
 def test_a_workspace_model_without_its_record_is_sent_as_before():

@@ -946,7 +946,15 @@ the sample holds no list of them.
   model whose base model is one of these is treated the same. The module's
   totals, exports and limits are therefore those of the sample's own
   gateway alone. What limits and counts these calls is the Bedrock
-  Gateway's own policy and records, which its owner sets.
+  Gateway's own policy and records, which its owner sets. The module's
+  warning that a person is near their limit can still appear in such a
+  chat: it speaks of that person's use of the sample's own gateway.
+  One case is still reported, read in Open WebUI's code at v0.14.0 and not
+  exercised here: a router model (**Admin Panel → Settings → Models**) whose
+  routes hold one of these models. Open WebUI names the router, not the
+  model it chose, to the filter, so such a reply is sent under the router's
+  id and stored as an unpriced record. Keep these models out of a router's
+  routes while metering is on.
   A deployment whose tasks still run the filter of before this (1.3.0 or
   earlier; [the seeder's log line](METERING.md#usage-capture-and-settlement)
   has the hash of the file a task installed) reports each such reply: an
