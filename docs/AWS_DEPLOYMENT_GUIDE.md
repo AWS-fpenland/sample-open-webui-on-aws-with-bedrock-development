@@ -952,6 +952,11 @@ the sample holds no list of them.
   gateway's ([Review registration and groups](#4-review-registration-and-groups)).
   Who may call the Bedrock Gateway is decided by that gateway's authorizer
   and policy.
+- **The setting fits a gateway that admits everyone who signs in here.**
+  Where the gateway admits only some of the deployment's people, each list
+  fetched by a person it does not admit takes the `bgw` and
+  `Bedrock Gateway: …` models away from everyone's chats, until an admitted
+  person's list is fetched again (the second limit below).
 - **The list a person sees is the gateway's answer to their own token.**
   The connection and the function both ask the gateway with the token of
   the person who opens the model list, and the function asks again at each
@@ -963,12 +968,14 @@ the sample holds no list of them.
     (`models.base_models_cache`; it is off by default), Open WebUI keeps
     one list for everyone: the one made for the person who filled the
     cache.
-  - A chat finds its model in a list the server process keeps, which is the
-    last one any person fetched. So a person can be told the model is not
-    found, until a list that has it is fetched again (a reload of the page),
-    whenever the last list fetched lacked it: where the gateway's policy
-    gives two people different lists, and also where the gateway did not
-    answer one person's list in time, refused it, or that person has no
+  - A chat finds its model in one list for the whole deployment: the sample
+    sets `WEBSOCKET_MANAGER=redis`, and with it Open WebUI keeps that list
+    in Redis and replaces it whole at each list fetch. The last list any
+    person fetched, on any task, decides. So a person can be told the model
+    is not found, until a list that has it is fetched again (a reload of the
+    page), whenever the last list fetched lacked it: where the gateway's
+    policy gives two people different lists, and also where the gateway did
+    not answer one person's list in time, refused it, or that person has no
     OAuth session. Connections of any kind whose list depends on the person
     behave the same.
 - **The `Bedrock Gateway: …` names depend on an internal of Open WebUI.**
