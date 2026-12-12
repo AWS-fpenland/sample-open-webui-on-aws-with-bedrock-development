@@ -32,7 +32,7 @@
 
 import { useConsolePlaceholder } from './console-placeholder';
 import {
-  ADDRESS_ARGS, IMAGE_ARGS, NO_CONFIG_ARGS, OFFLINE_ARGS, Template, resourcesOfType, synthesize,
+  ADDRESS_ARGS, IMAGE_ARGS, NO_CONFIG_ARGS, OFFLINE_ARGS, Template, appEnvironment, resourcesOfType, synthesize,
 } from './offline';
 
 const TIMEOUT = 240_000;
@@ -241,6 +241,10 @@ describe('what each role may do in bedrock-mantle', () => {
       expect(mantle(statementsOf(compute, roleIdOf(taskDefinition(compute).TaskRoleArn)))).toEqual([
         { Effect: 'Allow', Action: 'bedrock-mantle:ListModels', Resource: PROJECTS },
       ]);
+      // The Region of that allow is the one the pipe lists in: its
+      // MANTLE_REGION valve defaults to this variable.
+      expect(appEnvironment(compute).MANTLE_REGION).toEqual(PROJECTS['Fn::Join'][1][3]);
+      expect(PROJECTS['Fn::Join'][1][3]).toEqual({ Ref: 'AWS::Region' });
     });
 
     test('no allow reaches bedrock-mantle through a wildcard, and each is on the projects', () => {
@@ -253,15 +257,16 @@ describe('what each role may do in bedrock-mantle', () => {
           for (const inline of resource.Properties.Policies ?? []) seen.push(...inline.PolicyDocument.Statement);
         }
       }
-      // A pattern with a wildcard that covers an action of the service: `bedrock-mantle:*`, `*`, `bedrock-mantle:Create*`,
-      // `bedrock-mantle:List*`.
+      // A pattern with a wildcard that names the service (`bedrock-mantle:*`, `bedrock-mantle:List*`,
+      // `bedrock-mantle:Delete*`) or that covers one of its actions from outside (`*`, `bedrock-*:Create*`).
       const reached = [
         'ListModels', 'CreateInference', 'CreateProject', 'ArchiveProject', 'TagResource', 'GetProject',
         'CallWithBearerToken',
       ].map((a) => `bedrock-mantle:${a}`);
       const byWildcard = seen.filter((s) => s.Effect === 'Allow' && (
         s.NotAction !== undefined
-        || list(s.Action).some((pattern) => /[*?]/.test(pattern) && reached.some((a) => covers(pattern, a)))
+        || list(s.Action).some((pattern) => /[*?]/.test(pattern)
+          && (/^bedrock-mantle:/i.test(pattern) || reached.some((a) => covers(pattern, a))))
       ));
       expect(byWildcard).toEqual([]);
       // The task role's and the gateway role's, whatever the configuration.

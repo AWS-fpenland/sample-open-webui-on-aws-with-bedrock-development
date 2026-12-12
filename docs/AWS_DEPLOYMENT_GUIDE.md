@@ -1596,14 +1596,18 @@ architecture rather than describing the default as compliant.
   inference with the task role, which is `bedrock-mantle:CreateInference`,
   and the task role is not given it (nor was it before this change), so a
   chat on that path is refused until you add the action to the task role's
-  statement.
+  statement. The allow names the deployment's Region, which is the pipe's
+  `MANTLE_REGION` valve as deployed: a valve changed to another Region (or
+  emptied outside `us-east-1`, the pipe's own default) lists models there,
+  which this role is refused, and the Claude lane shows a discovery error.
 - With the metering module on, the gateway role also denies inference that
   names a service tier other than standard
   ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
 - The Fargate task role has scoped bucket/secret access plus the one Mantle
-  action in the table above. It holds no CloudWatch Logs action: the container's output is
-  written to the application's log group by the execution role (next item),
-  and nothing in the container calls CloudWatch Logs. A deployment made
+  action in the table above. It holds no CloudWatch Logs action: the
+  container's output is written to the application's log group by the
+  execution role (next item), and nothing in the container calls CloudWatch
+  Logs. A deployment made
   before this gets the smaller policy on its next deploy. If you have added
   something to the container that writes to CloudWatch Logs with the task
   role, grant that role the actions it needs, on its log group, before you
@@ -2054,7 +2058,9 @@ refresh on (see "No models appear", point 1).
 
 The pipe did not find a usable OAuth session and `SIGV4_FALLBACK` is off. Use
 Cognito sign-in. Enabling fallback switches to a shared Fargate task-role call
-and loses per-user gateway attribution.
+and loses per-user gateway attribution; the task role as deployed is refused
+that call until you add `bedrock-mantle:CreateInference` to it
+([Identity and permissions](#identity-and-permissions)).
 
 ### Application returns 5xx/504
 
