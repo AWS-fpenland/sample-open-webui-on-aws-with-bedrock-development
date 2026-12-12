@@ -15,6 +15,8 @@ source.
 | [`seed.py`](seed.py) | Always | Waits for required schema tables, then idempotently installs the Claude pipe and native `gw`/`gwr` connections. Uses owner `system` when no admin exists. |
 | [`metering_filter.py`](metering_filter.py) | `--metering` | Global inlet/outlet filter: soft-limit snapshot and fail-soft emission of persisted normalized usage to EventBridge. |
 | [`metering_seed.py`](metering_seed.py) | `--metering` | Idempotently installs/refreshes the metering filter while preserving operator valve state. |
+| [`bedrock_gateway_anthropic_pipe.py`](bedrock_gateway_anthropic_pipe.py) | `bedrockGatewayId` | The part of the function `bedrock_gateway_anthropic` that is its own; the seeder installs the Claude pipe's source with this file after it. Lists and serves an Amazon Bedrock Gateway's Anthropic address with the signed-in person's token; never the task role. |
+| [`bedrock_gateway_seed.py`](bedrock_gateway_seed.py) | `bedrockGatewayId` | Idempotently installs that function and the native `bgw` connection, after `seed.py`'s connections are there. Touches no other row. See [the deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md#connections-for-an-amazon-bedrock-gateway). |
 
 ## Container-start behavior
 
