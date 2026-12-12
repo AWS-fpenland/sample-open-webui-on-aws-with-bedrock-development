@@ -598,8 +598,8 @@ aws ecs describe-task-definition --task-definition "$TASK_DEFINITION" \
 
 Go on to `required` when the first command prints one line, `PRIMARY` and
 `COMPLETED` with the two counts equal, and the last prints `REDIS_PASSWORD`.
-Going down, the same check before `attached` → `off` is not needed: at
-`attached` no task definition names the secret.
+Going down, go on from `attached` to `off` when the first command prints
+that one line and the last prints nothing: no task signs in any more.
 
 **Before you turn it on: the engine.** A user group for Redis OSS needs
 engine version 6.0 or later and encryption in transit, and the
@@ -636,7 +636,8 @@ It must print `redis`, a version from `6.2` on, and `True`.
   `secretsmanager:GetSecretValue` on that secret.** The execution role of
   the default CDK bootstrap is; a narrowed one needs the grant, on
   `arn:aws:secretsmanager:<region>:<account>:secret:open-webui/*redis-password-*`,
-  or the Data stack's update fails at the user.
+  or the Data stack's update fails at the user. It reads the secret
+  whenever it creates, changes or deletes the user.
 - The task gets it as the secret `REDIS_PASSWORD`, which the task execution
   role may read. The task definition holds neither Redis URL from
   `optional` on: the container's command composes `REDIS_URL` and
@@ -657,8 +658,10 @@ both passwords, the one before and the new one, which is as many as
 ElastiCache keeps on a user; then the Compute stack moves the tasks to the
 new one. The tasks that still run sign in with the earlier password until
 they are replaced. The earlier password stays valid until you raise the
-number again: raising it twice ends it and deletes its secret. So a
-password that may have leaked takes two raises, and two deploys, to end.
+number again: raising it twice ends it for a new sign-in and deletes its
+secret. So a password that may have leaked takes two raises, and two
+deploys, to end; a connection already signed in with it stays open until
+its task stops (below).
 Raise by one only, and do not lower it: either way the Data stack would
 delete a secret the running tasks' definition names, which CloudFormation
 refuses. Nothing raises the number for you: the password is not rotated on
@@ -672,24 +675,58 @@ user and group ids start with the environment (`open-webui-app`,
 names of the account and Region, so two deployments of the same
 environment name in one account and Region cannot both turn this on.
 
-**What has and has not been tried.** The four values and the serial are
-held by the sample's tests on the synthesized templates: which stack each
-step changes, that the replication group keeps its id and changes in one
-property, and that no template holds a password. CloudFormation documents
-that property (`UserGroupIds`) as updated without interruption, and
-ElastiCache documents that changing a user's passwords leaves its open
-connections and that taking a user out of a group ends that user's
-connections
-([Role-based access control](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Clusters.RBAC.html)):
-at `required`, connections that never signed in are ended, which after
-`optional` are none of the application's. None of the steps has been run
-by this sample on a replication group that serves: how long the group is
-`modifying` at each step, whether open connections stay, and whether the
-step back to `off` detaches the user group are read from the documents
-above, not measured. ElastiCache documents turning access control off by
-the CLI
-(`aws elasticache modify-replication-group --user-group-ids-to-remove`).
-A two-node group (`redisFailover=on`) has not been tried either.
+**What was measured, and what was not.** The sample's tests hold the
+templates: which stack each step changes, that the replication group keeps
+its id and changes in one property, and that no template holds a password.
+What ElastiCache and CloudFormation then do was run on a scratch
+replication group made as this sample makes it (one node, Redis 7.1.0,
+2026-12-11 and 12), by stack updates, with a client that held one
+connection open that never signed in, one signed in as `openwebui`, and
+opened new ones of both kinds every 10 seconds:
+
+| Step | The update took | Connections that never signed in | Connections signed in as `openwebui` |
+|---|---|---|---|
+| `off` → `attached` | 3 min 20 s; the group was `modifying` for 1 min 36 s | Open ones stayed, new ones worked. | Signing in worked from the moment the group was `available` again, 23 s before the update ended. |
+| `optional` → `required` | 2 min 17 s | The open one was closed by Redis 22 s before the update ended; new ones were refused (`NOAUTH`) from then. | Stayed open. |
+| A new password (serial `1` → `2`) | 4 min 2 s | (closed) | Stayed open. Both passwords were taken from 1 min 36 s before the update ended. |
+| The password before dropped (serial `2` → `3`) | 3 min 59 s | (closed) | The earlier password was refused for a new sign-in. **A connection that had signed in with it stayed open.** |
+| `required` → `optional` | 3 min 41 s | New ones worked again. | Stayed open. |
+| `attached` → `off` | 3 min 23 s | Open ones stayed, new ones worked. | **Closed by Redis** when the group was detached; a sign-in as `openwebui` was refused from then (`WRONGPASS`). |
+| `off` → `attached` again, the same names | 4 min 55 s | Stayed. | Signing in worked again. |
+
+In every step the replication group was changed in place and kept its
+id. A new replication group created at `required` also passed, and took
+the password from the start. What follows from the table:
+
+- `attached` can be deployed at any time: it changed nothing for a client
+  that sends no password.
+- Before `required`, every task must sign in (the check above): a
+  connection that had not was closed at once.
+- A raised serial does not end the connections that signed in with the
+  password it drops: they last until the task that holds them stops. To
+  end a password for good, raise the serial twice and then replace the
+  tasks (`aws ecs update-service --force-new-deployment`).
+- Going down, `attached` → `off` closes connections signed in as
+  `openwebui`. After the deploy to `attached` has finished no task signs in,
+  so none of the application's are; do not skip `attached`.
+- CloudFormation detached the user group itself at `off`: no CLI call was
+  needed. The secret, the user and the group were made again under the same
+  names in a later update (tried 8 minutes after the user and the group
+  were deleted and 22 minutes after the secret was; not sooner).
+- CloudFormation read the secret when it created, changed and deleted the
+  user, and about every 5 seconds while a change of passwords was under
+  way: the role it deploys with needs the read each time, not only at the
+  first deploy. An update that changed nothing of the user read no secret.
+- No password was found in the stack's events or in the template
+  CloudFormation stores; both hold the reference as the text
+  `{{resolve:secretsmanager:…}}`. The events written after a password's
+  secret was deleted were not compared with it.
+
+Not measured: Open WebUI itself on any of these steps, among it whether
+its Redis client connects again after Redis closes a connection; a
+two-node group (`redisFailover=on`); a Redis version other than 7.1.0;
+load during a step. The steps were run on the group alone, with the
+client above in the place of the tasks.
 
 ### Network: NAT gateways and VPC endpoints
 
