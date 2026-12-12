@@ -32,6 +32,12 @@ The gateway seeder waits for schema readiness—not a first-admin login. It:
 4. leaves model visibility and pipe valve choices under normal Open WebUI
    administration.
 
+`seed.py` and `bedrock_gateway_seed.py` each read Open WebUI's connection
+lists, add to them and write them in one database transaction, under one
+PostgreSQL advisory transaction lock (`CONNECTIONS_LOCK`, the same number in
+both files). Tasks that start together therefore add each connection once. A
+seeder added later that writes those lists must take that lock in the same way.
+
 Seeder failure is logged but does not intentionally stop application startup.
 Validate the integrations separately from the container health check.
 
