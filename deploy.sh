@@ -623,7 +623,7 @@ deployment_vpc() {
 vpc_bpa_exclusion() {
   local found
   found=$(aws_cmd ec2 describe-vpc-block-public-access-exclusions --max-results 1000 \
-    --query "VpcBlockPublicAccessExclusions[?ends_with(ResourceArn, ':vpc/$1') && InternetGatewayExclusionMode=='allow-bidirectional' && (State=='create-complete' || State=='update-complete')].ExclusionId | [0]" \
+    --query "VpcBlockPublicAccessExclusions[?ends_with(ResourceArn || '', ':vpc/$1') && InternetGatewayExclusionMode=='allow-bidirectional' && (State=='create-complete' || State=='update-complete')].ExclusionId | [0]" \
     --output text 2>/dev/null) || return 1
   found="${found%$'\r'}"
   [[ "$found" =~ ^[A-Za-z0-9-]+$ && "$found" != "None" ]] && echo "$found"
@@ -632,7 +632,7 @@ vpc_bpa_exclusion() {
 check_vpc_block_public_access() {
   local answer mode exclusions_allowed vpc="" exclusion="" exclusions_read=true
   if ! answer="$(vpc_bpa_options)"; then
-    warn "Could not read VPC Block Public Access in $ACCOUNT_ID/$AWS_REGION (ec2:DescribeVpcBlockPublicAccessOptions"
+    warn "Could not read VPC Block Public Access in $ACCOUNT_ID/$AWS_REGION (most often ec2:DescribeVpcBlockPublicAccessOptions"
     warn "is refused, or this AWS CLI does not know the call): going on without the check."
     warn "If it is on, ${STACK_PREFIX}Compute fails at its CloudFront VPC origin: $VPC_BPA_GUIDE."
     return 0
@@ -649,7 +649,14 @@ check_vpc_block_public_access() {
 
   warn "VPC Block Public Access is on in $ACCOUNT_ID/$AWS_REGION (InternetGatewayBlockMode: $mode)."
   if [[ "$NETWORK_ONLY" == "true" ]]; then
-    info "--network-only: this run makes ${STACK_PREFIX}Network alone, which the block does not stop."
+    info "--network-only: this run makes ${STACK_PREFIX}Network alone, which has no CloudFront VPC origin."
+    if [[ "$mode" == "block-bidirectional" ]]; then
+      info "Whether ${STACK_PREFIX}Network deploys under block-bidirectional this sample has not measured."
+    fi
+    if [[ "$exclusions_allowed" == "not-allowed" ]]; then
+      warn "This account may not make exclusions (ExclusionsAllowed: not-allowed), so the VPC this run makes"
+      warn "(with its NAT gateways, billed) cannot be excluded until whoever set that allows it."
+    fi
     return 0
   fi
   if vpc="$(deployment_vpc)"; then
@@ -667,37 +674,47 @@ check_vpc_block_public_access() {
 
   local go_on=false
   [[ "$IGNORE_VPC_BPA" == "true" ]] && go_on=true
-  say() { if [[ "$go_on" == "true" ]]; then warn "$*"; else err "$*"; fi; }
-  say "${STACK_PREFIX}Compute, the last stack, puts a CloudFront VPC origin on the internal load balancer,"
-  say "and CloudFront refuses one in a subnet under the block. CloudFormation then shows:"
-  say "  You can't update an endpoint group that has endpoints in a subnet with Block Public Access enabled"
-  say "Compute rolls back, about half an hour into the deploy, and the other stacks stay up and billed."
+  bpa_say() { if [[ "$go_on" == "true" ]]; then warn "$*"; else err "$*"; fi; }
+  bpa_say "${STACK_PREFIX}Compute, the last stack, puts a CloudFront VPC origin on the internal load balancer,"
+  bpa_say "and CloudFront refuses one in a subnet under the block. CloudFormation then shows:"
+  bpa_say "  You can't update an endpoint group that has endpoints in a subnet with Block Public Access enabled"
+  bpa_say "Compute rolls back, and the stacks made before it stay up and billed."
   if [[ "$exclusions_read" != "true" ]]; then
-    say "Whether the deployment's VPC is excluded could not be read (ec2:DescribeVpcs,"
-    say "ec2:DescribeVpcBlockPublicAccessExclusions)."
+    bpa_say "Whether the deployment's VPC is excluded could not be read (ec2:DescribeVpcs,"
+    bpa_say "ec2:DescribeVpcBlockPublicAccessExclusions)."
   elif [[ -n "$vpc" ]]; then
-    say "The deployment's VPC $vpc holds no finished allow-bidirectional exclusion."
+    bpa_say "The deployment's VPC $vpc holds no finished allow-bidirectional exclusion."
   else
-    say "There is no ${STACK_PREFIX}Network yet, so no VPC an exclusion could name."
+    bpa_say "There is no ${STACK_PREFIX}Network yet, so no VPC an exclusion could name."
   fi
   if [[ "$go_on" == "true" ]]; then
     warn "--ignore-vpc-block-public-access: going on."
     return 0
   fi
+  local as="--region $AWS_REGION"
+  [[ -n "${AWS_PROFILE:-}" ]] && as="--profile $AWS_PROFILE $as"
   err "What you can do:"
-  if [[ "$exclusions_allowed" == "not-allowed" ]]; then
+  if [[ "$exclusions_read" != "true" ]]; then
+    err "  Run this command as an identity that may read them (the two actions above), or, if the VPC"
+    err "  that ${STACK_PREFIX}Network made is already excluded (allow-bidirectional), add"
+    err "  --ignore-vpc-block-public-access. If there is no ${STACK_PREFIX}Network yet: --network-only makes it,"
+    err "  and whoever may do that in this account then excludes its VPC:"
+    err "       aws ec2 create-vpc-block-public-access-exclusion $as \\"
+    err "         --vpc-id <the VPC> --internet-gateway-exclusion-mode allow-bidirectional"
+    err "  Or deploy in an account or Region where the mode is off."
+  elif [[ "$exclusions_allowed" == "not-allowed" ]]; then
     err "  This account may not make exclusions (ExclusionsAllowed: not-allowed, set by its organization)."
     err "  Deploy in an account or Region where the mode is off, or ask whoever set the block."
   else
     if [[ -z "$vpc" ]]; then
       err "  1. Run this command again with --network-only added: it makes ${STACK_PREFIX}Network, the VPC, and stops."
       err "  2. Have the VPC excluded by whoever may do that in this account:"
-      err "       aws ec2 create-vpc-block-public-access-exclusion --region $AWS_REGION \\"
+      err "       aws ec2 create-vpc-block-public-access-exclusion $as \\"
       err "         --vpc-id <the VPC> --internet-gateway-exclusion-mode allow-bidirectional"
       err "  3. Run this command again as it is."
     else
       err "  1. Have the VPC excluded by whoever may do that in this account:"
-      err "       aws ec2 create-vpc-block-public-access-exclusion --region $AWS_REGION \\"
+      err "       aws ec2 create-vpc-block-public-access-exclusion $as \\"
       err "         --vpc-id $vpc --internet-gateway-exclusion-mode allow-bidirectional"
       err "  2. Run this command again as it is, once the exclusion's State is create-complete."
     fi
@@ -725,7 +742,7 @@ echo -e "  Fargate CPU:    ${BOLD}$FARGATE_CPU${NC}"
 echo -e "  Fargate Memory: ${BOLD}${FARGATE_MEMORY} MiB${NC}"
 echo -e "  Self sign-up:   ${BOLD}$SELF_SIGNUP${NC}"
 echo -e "  Web ACL (WAF):  ${BOLD}$WAF${NC}"
-if [[ "$SERVICE_STOPPED" == "on" ]]; then
+if [[ "$SERVICE_STOPPED" == "on" && "$NETWORK_ONLY" != "true" ]]; then
   echo -e "  Service:        ${BOLD}${RED}stopped: deployed with no task (desired count 0)${NC}"
 fi
 echo -e "  Group check:    ${BOLD}${GATEWAY_GROUP_CHECK:-on unless infra/deploy.config.json says off}${NC}"
@@ -1060,7 +1077,7 @@ run_cdk_deploy() {
 
 # --network-only: the one stack that depends on no other, with the same
 # input as a whole deploy (the application is built whole either way), and
-# nothing after it: no address is saved and no second run follows.
+# nothing after it: no second run follows, and no address is read back.
 if [[ "$NETWORK_ONLY" == "true" ]]; then
   run_cdk_deploy "${STACK_PREFIX}Network"
   log "CDK deploy complete: ${STACK_PREFIX}Network"

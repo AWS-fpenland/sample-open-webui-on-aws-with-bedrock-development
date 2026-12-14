@@ -1302,8 +1302,22 @@ describe('deploy.sh reads VPC Block Public Access before it makes anything', () 
       expect(r.status).toBe(1);
       expect(deploys(r)).toEqual([]);
       expect(r.out).toContain('could not be read (ec2:DescribeVpcs,');
+      // What it offers is a way out of this state, not steps that end at the same stop.
+      expect(r.out).toContain('as an identity that may read them');
+      expect(r.out).not.toContain('Run this command again as it is');
       expect(r.out).toContain('--ignore-vpc-block-public-access');
+      const go = run({ config: saved, args: ['--ignore-vpc-block-public-access'], extraEnv: { STUB_VPC_BPA: 'block-bidirectional', ...env } });
+      expect(go.status).toBe(0);
+      expect(deploys(go)).toHaveLength(1);
     }
+  });
+
+  test('--network-only where the account may not make exclusions: goes on and says the VPC cannot be excluded', () => {
+    const r = run({ config: saved, args: ['--network-only'], extraEnv: { STUB_VPC_BPA: 'block-bidirectional', STUB_VPC_BPA_EXCLUSIONS: 'not-allowed' } });
+    expect(r.status).toBe(0);
+    expect(r.out).toContain('ExclusionsAllowed: not-allowed');
+    expect(r.out).toContain('under block-bidirectional this sample has not measured');
+    expect(deploys(r)).toHaveLength(1);
   });
 
   test('--ignore-vpc-block-public-access: says what will fail and goes on', () => {

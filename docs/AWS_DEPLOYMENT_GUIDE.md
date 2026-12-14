@@ -77,8 +77,7 @@ aws ec2 describe-vpc-block-public-access-options \
 - `block-ingress` or `block-bidirectional`: the deployment stops at its last
   stack. `OpenWebUI-Compute` puts a CloudFront VPC origin on the internal load
   balancer, and CloudFront refuses one in a subnet under the block. The stack
-  rolls back, about half an hour into the deploy, and the other stacks stay up
-  and billed
+  rolls back, and the stacks made before it stay up and billed
   ([Troubleshooting](#compute-stack-fails-with-block-public-access-enabled)).
 
 What you can do where it is on:
@@ -1448,7 +1447,7 @@ The supported script:
 8. runs `cdk deploy --all` with the selected feature/sizing contexts and
    prints the stacks' outputs from the file `cdk deploy` wrote. With
    `--network-only` it deploys `OpenWebUI-Network` in place of `--all`, prints
-   the VPC's id and ends: no second run, and no address is saved.
+   the VPC's id and ends: no second run follows.
 
 The script ends there. It makes no call to AWS after `cdk deploy`: the task
 definition, the app client and the service are what CloudFormation deployed.
@@ -2137,8 +2136,8 @@ The distribution fails with it, no ECS service or task is made, and the stack
 rolls back to `ROLLBACK_COMPLETE`. The other stacks are complete and billed.
 [VPC Block Public Access](#vpc-block-public-access) is on in the Region and
 the deployment's VPC is not excluded from it; `deploy.sh` stops before this
-unless it could not read the setting or was run with
-`--ignore-vpc-block-public-access`. Confirm it:
+unless it could not read the setting, read a mode it does not know, or was
+run with `--ignore-vpc-block-public-access`. Confirm it:
 
 ```bash
 aws ec2 describe-vpc-block-public-access-options \
