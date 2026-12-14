@@ -1120,12 +1120,15 @@ the sample holds no list of them.
   Gateway's own policy and records, which its owner sets. The module's
   warning that a person is near their limit can still appear in such a
   chat: it speaks of that person's use of the sample's own gateway.
-  One case is still reported, read in Open WebUI's code at v0.14.0 and not
-  exercised here: a router model (**Admin Panel → Settings → Models**) whose
-  routes hold one of these models. Open WebUI names the router, not the
-  model it chose, to the filter, so such a reply is sent under the router's
-  id and stored as an unpriced record. Keep these models out of a router's
-  routes while metering is on.
+  A router model (**Admin Panel → Settings → Models**) that passes a chat to
+  one of these models is treated the same from filter 1.5.0: the reply is
+  the chosen model's, and nothing is sent for it. This was run on Open
+  WebUI v0.14.0 with stand-ins for the models and the event bus, not in a
+  deployment. Where the filter is not given the
+  router's choice
+  ([Usage capture and settlement](METERING.md#usage-capture-and-settlement)
+  says when), the reply is sent under the router's id and stored as an
+  unpriced record. Filter 1.4.0 sent every reply through a router so.
   A deployment whose tasks still run the filter of before this (1.3.0 or
   earlier; [the seeder's log line](METERING.md#usage-capture-and-settlement)
   has the hash of the file a task installed) reports each such reply: an
