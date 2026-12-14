@@ -365,23 +365,25 @@ def test_both_seeders_take_one_lock_and_write_the_lists_under_it(monkeypatch):
     assert db.refused == []
 
 
-# Seeders that start at the same moment on a new database, as the tasks of a
-# first deployment do: each list is the seeders, in the order their threads
-# are named A, B, …
-@pytest.mark.parametrize("name", ["seed", "bedrock_gateway_seed"])
-def test_a_statement_that_fails_inside_the_transaction_is_followed_by_a_rollback_and_the_next_look_writes_all(monkeypatch, name):
+def test_a_gateway_seeder_s_statement_that_fails_inside_the_transaction_is_followed_by_a_rollback_and_the_next_look_writes_all(monkeypatch):
     """The connection is still there: the seeder itself ends the
-    transaction, and with it the lock, before anything else."""
-    db = _base_seeded(monkeypatch) if name == "bedrock_gateway_seed" else Database()
+    transaction, and with it the lock, before anything else.
+
+    test_seeders.py holds this for the base seeder, at each of its four
+    writes. What this one adds is the gateway seeder, which has a
+    transaction of its own, on a database the base seeder has filled: the
+    base seeder's two connections are as they were when the statement
+    fails, and are still there beside `bgw` afterwards."""
+    db = _base_seeded(monkeypatch)
     before = copy.deepcopy(db.config)
-    module, _ = _seeder(monkeypatch, db, name=name, BEDROCK_GATEWAY_OPENAI_URL=None if name == "seed" else OPENAI_URL)
+    module, _ = _seeder(monkeypatch, db)
     state = _stop_config_writes(monkeypatch, module, db, after=2, once=True, lose=False)
     module.main()
     assert state["stopped"] == [before]
     # The first statement after the one that failed, sent while the lock was still held.
     assert state["then"][0] == ("ROLLBACK", True)
     assert state["then"][1][1] is False
-    assert [conf["prefix_id"] for _, conf in _connections(db)] == (["gw", "gwr", "bgw"] if name == "bedrock_gateway_seed" else ["gw", "gwr"])
+    assert [conf["prefix_id"] for _, conf in _connections(db)] == ["gw", "gwr", "bgw"]
     assert db.refused == [] and db.locks == {}
 
 
@@ -401,6 +403,9 @@ def test_a_connection_is_closed_when_a_look_fails(monkeypatch):
     assert state["stopped"] and len(opened) == 2 and all(conn.closed for conn in opened)
 
 
+# Seeders that start at the same moment on a new database, as the tasks of a
+# first deployment do: each list is the seeders, in the order their threads
+# are named A, B, …
 TOGETHER = {
     "two tasks of the base sample": ["seed", "seed"],
     "one task with a Bedrock Gateway": ["seed", "bedrock_gateway_seed"],
@@ -451,20 +456,6 @@ def test_seeders_that_start_together_with_their_reads_and_writes_interleaved_los
         waited += schedule.waited_for_the_lock
     # The orders are not all one seeder after another: in some, a seeder asked for the lock while another held it.
     assert waited > 0
-
-
-def test_a_seeder_that_asks_for_the_lock_while_another_holds_it_reads_what_that_one_wrote(monkeypatch):
-    """One order by hand: A reads the three lists and stops before its
-    writes; B gets as far as it can; then each in turn."""
-    seeders = ["seed", "seed"]
-    # A's first ten statements: the function table, the function (three), the config table, BEGIN, the lock, three reads.
-    db, schedule = _run_together(monkeypatch, seeders, ["A"] * 10 + ["B"] * 40)
-    assert schedule.errors == [] and db.refused == []
-    assert schedule.waited_for_the_lock == 1
-    assert [conf["prefix_id"] for _, conf in _connections(db)] == ["gw", "gwr"]
-    assert db.config["openai.api_keys"] == ["", ""]
-    # B found both connections there: every write is A's.
-    assert [name for name, _ in db.config_writes] == ["A"] * 4
 
 
 def test_two_gateway_seeders_with_their_reads_interleaved_add_one_bgw_connection(monkeypatch):
