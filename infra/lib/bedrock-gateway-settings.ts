@@ -29,7 +29,7 @@ const REGION_NAME = /^[a-z]{2}(-[a-z]+)+-[0-9]+$/;
 const OTHER_PARTITION = /^(cn-|us-gov-|us-iso|eu-iso|eusc-)/;
 
 export interface BedrockGatewaySettings {
-  /** `…/gateway/<id>/openai/v1`: Chat Completions and the model list. */
+  /** `…/gateway/<id>/openai/v1`: the model list and, for the seeded connection, the Responses API. */
   openAiUrl: string;
   /** `…/gateway/<id>/anthropic`: `/v1/messages` and `/v1/models` under it. */
   anthropicUrl: string;

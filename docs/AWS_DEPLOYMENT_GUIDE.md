@@ -1069,8 +1069,8 @@ own (`pipe/bedrock_gateway_seed.py`, log lines that start with
 
 | Added | In Open WebUI | Calls |
 |---|---|---|
-| A connection with the prefix `bgw` and the tag `Bedrock Gateway` | **Admin Panel → Settings → Connections** | `…/openai/v1`: the model list and Chat Completions |
-| The function `bedrock_gateway_anthropic`, whose models are shown as `Bedrock Gateway: …` | **Admin Panel → Functions** | `…/anthropic`: `/v1/models` for the list and `/v1/messages` for a chat |
+| A connection with the prefix `bgw` and the tag `Bedrock Gateway` | **Admin Panel → Settings → Connections** | `…/openai/v1`: `/models` for the list and `/responses` for a chat (the Responses API) |
+| The function `bedrock_gateway_anthropic`, whose models are shown as `Bedrock Gateway: …` | **Admin Panel → Functions** | `…/anthropic`: `/v1/models` for the list and `/v1/messages` for a chat (Anthropic Messages) |
 
 Both call the gateway with the signed-in person's own access token
 (`Authorization: Bearer`), the token the application already holds from the
@@ -1079,6 +1079,37 @@ permission for a gateway: with the setting given, the only resource that
 differs is the application's task definition, in its command and those two
 environment values. The names of the models are the ones the gateway lists;
 the sample holds no list of them.
+
+**Which lane each uses.** A gateway serves three APIs. The function uses
+Anthropic Messages. The `bgw` connection uses the Responses API (**API
+Type: Responses** in the connection's settings, `api_type: "responses"` in
+the row), and nothing the seeder adds uses Chat Completions. The reason is
+function tools. By default Open WebUI sends its built-in tools to the model
+as function tools with a person's chat (`utils/middleware.py` at v0.14.0:
+unless the model's function calling is set to `legacy` or its built-in
+tools are switched off), and a model can refuse them on Chat Completions
+with a 400 that names the other lane ("Function tools with
+reasoning_effort are not supported for … in /v1/chat/completions. To use
+function tools, use /v1/responses"), which the person reads in place of a
+reply. There is one
+connection and not one for each lane because a gateway's OpenAI address
+gives one model list, so a second connection would show every model twice.
+The sample cannot tell from the list which lane a model takes, and holds no
+list of names that would say. Two things follow:
+
+- A model that the gateway serves on Chat Completions only is refused
+  through `bgw`. If you have one, add a connection of your own to the same
+  address, under another prefix, with **API Type: Chat Completions** and
+  the model's id under **Model IDs**; the seeder does not touch it.
+- The seeder holds `bgw` to the Responses API at every start of a task. A
+  deployment that has the connection from before this (it had no API
+  type, which is Chat Completions) is moved at the next start, with the log line `connection moved to the
+  Responses API (its other settings are as they were)`. Everything else an
+  administrator set on the connection stays: enabled or not, model ids,
+  tags, headers, the key. An API type set back to Chat Completions on
+  `bgw` itself does not stay; Open WebUI's form leaves nothing in the row
+  by which the seeder could tell that choice from the earlier default. Use
+  a connection of your own, as above.
 
 **What you bring.** The sample makes no gateway. Before you turn this on:
 
@@ -1169,6 +1200,44 @@ the sample holds no list of them.
     not answer one person's list in time, refused it, or that person has no
     OAuth session. Connections of any kind whose list depends on the person
     behave the same.
+- **A model in the list can still be refused.** The list says which models
+  the gateway's policy lets a person name. It does not say that a call
+  will be served: the gateway can refuse a listed model for that person, a
+  model can refuse a request on the lane it came by, and a limit of the
+  gateway's policy can be reached. Try each model you mean people to use.
+- **What a person a limit refused reads depends on the path.** A gateway
+  refuses a request over a spend or rate limit with status 429 and a
+  message that names the limit and the gateway's ARN, which holds the AWS
+  account id of the gateway's owner
+  ([What happens when a limit is reached](https://docs.aws.amazon.com/bedrock/latest/userguide/gateway-spend.html)).
+  - **A `Bedrock Gateway: …` model** (the function): the person reads one
+    sentence of the function's, `Your usage limit for this Amazon Bedrock
+    Gateway is reached. It ends at 2026-07-01 00:00 UTC.` The time is when
+    the gateway says the limit admits a request again, in UTC, to the
+    minute; for a wait under two minutes the sentence ends `It ends within
+    two minutes.`, and with no time in the answer `Try again later.` Any
+    other refusal is shown as `Bedrock Gateway error <status>: …` with the
+    first 400 characters of the gateway's message, in which an ARN reads
+    `[ARN]` and twelve digits in a row `[account id]`; where the function
+    cannot be sure that none is left (an ARN written with encoded colons,
+    an answer with no message where one is looked for), the person reads
+    `Bedrock Gateway error <status>.` and no more. The gateway's answer
+    (its first 4,000 characters, and its `x-amzn-gateway-…`, request id
+    and `retry-after` headers) goes to `/ecs/open-webui`, in a line that
+    starts `bedrock_gateway_anthropic: the gateway answered`. That line
+    holds the limit's name and the gateway's ARN, and nothing of the
+    request, so not the person's token.
+  - **A `bgw` model** (the connection): the person reads the gateway's
+    message as it came, with the limit's name and the gateway's ARN. Open
+    WebUI's own connection code shows an answer's `error.message`
+    (`routers/openai.py` and `utils/misc.py` at v0.14.0, read and not
+    exercised here), and the sample has nothing between Open WebUI and the
+    gateway on that path. A filter function is no way to change it either:
+    at v0.14.0 a filter is given the chat's body and nothing of the
+    gateway's reply's status or headers (`utils/filter.py`). If the
+    people of the deployment must not see the account id, switch the `bgw`
+    connection off (**Admin Panel → Settings → Connections**; the seeder
+    leaves it off) and offer the function's models only.
 - **The `Bedrock Gateway: …` names depend on an internal of Open WebUI.**
   Open WebUI gives a function no request when it asks for its models, so
   the function takes the request, and with it the person, from the code
@@ -1191,8 +1260,10 @@ the sample holds no list of them.
 
 **Changing the gateway.** With another id or Region, the next start of the
 task rewrites the address of the `bgw` connection in place and leaves its
-other settings (enabled, model ids, tags) as an administrator has them. The
-function reads its address from the task at every call.
+other settings (enabled, model ids, tags) as an administrator has them,
+but for the API type, which is the Responses API after every start
+([above](#connections-for-an-amazon-bedrock-gateway)). The function reads
+its address from the task at every call.
 
 **Turning it off does not stop the calls.** Without the setting, the next
 deploy takes the seeder and the two environment values out of the task. The

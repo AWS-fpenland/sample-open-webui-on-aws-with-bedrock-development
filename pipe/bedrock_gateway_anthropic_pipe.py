@@ -22,8 +22,16 @@
 #     for a chat. Nothing here signs a request with the task role and no
 #     valve turns that on: without a token there is no list and no answer.
 #   - What it lists. What the gateway answers that person, name for name.
+#   - What a refused person reads. Never the gateway's answer as it came:
+#     that answer can name the gateway by its ARN, with the account id of
+#     the gateway's owner in it. For a limit of the gateway's, a sentence of
+#     this file's; for anything else, the gateway's message with every ARN
+#     and account id replaced, or the status alone where one could be left.
+#     The answer itself goes to the task's log.
 
 import asyncio
+import datetime
+import email.utils
 import re
 import sys
 
@@ -41,6 +49,32 @@ _LISTING_FILE = "open_webui/functions.py"
 # Seconds for the whole list, the token included. Never longer than Open
 # WebUI gives one of its own connections (AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST).
 _LIST_SECONDS = 10
+
+# What a gateway's reply carries when one of its limits, of spend or of
+# requests, refused the request
+# (https://docs.aws.amazon.com/bedrock/latest/userguide/gateway-spend.html,
+# "What happens when a limit is reached"): status 429, one code for both
+# kinds in a header and at the start of the error's message, when the limit
+# can first admit the request again (a time in the message, seconds in
+# Retry-After), and the end of the limit's current window as Unix seconds in
+# a header. The message names the limit and the gateway's ARN.
+_REFUSAL_HEADER = "x-amzn-gateway-refusal"
+_LIMIT_REFUSAL = "gateway_spending_limit_exceeded"
+_RESET_HEADER = "x-amzn-gateway-limit-reset-at"
+_LOGGED_HEADERS = ("x-amzn-gateway-", "x-amzn-requestid", "retry-after")
+_REFUSAL_CODE = re.compile(r"\s*(gateway_[a-z0-9_]+)")
+_RETRY_AFTER_TIME = re.compile(r"retry after (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?Z", re.IGNORECASE)
+# What is never put on the page: an ARN (to the next space or quote, less
+# the punctuation of the sentence around it) and twelve digits in a row,
+# which is what an account id is. And what must not be left once those are
+# replaced: an ARN written another way, or twelve digits of a longer run.
+# A message that still has one is not shown.
+_ARN = re.compile(r"(?<![a-z])arn:[^\s\"<>]*[^\s\"<>.,;:)']", re.IGNORECASE)
+_ACCOUNT_ID = re.compile(r"(?<!\d)\d{12}(?!\d)")
+_LEFT = re.compile(r"(?<![a-z])arn(?::|%3a|\\u003a)|\d{12}", re.IGNORECASE)
+# Characters of the gateway's answer that are logged, and of its message that are shown.
+_LOGGED_CHARACTERS = 4000
+_SHOWN_CHARACTERS = 400
 
 _BedrockMantlePipe = Pipe  # noqa: F821  (the class of the source this file follows)
 
@@ -80,6 +114,121 @@ def _listing_request(caller):
         return request if isinstance(request, Request) else None
     except Exception:
         return None
+
+
+def _bedrock_gateway_answer(text: str):
+    """(message, code) of the gateway's answer: the sentence in it
+    (`error.message` in the shape of the Messages API or of OpenAI's, or
+    `message` as AWS's own errors have it) and OpenAI's `error.code`. An
+    answer that is not JSON is its own message; one that is JSON and holds
+    no such sentence has none."""
+    try:
+        answer = json.loads(text)  # noqa: F821
+    except (ValueError, TypeError, RecursionError):
+        return text.strip(), ""
+    if isinstance(answer, str):
+        return answer.strip(), ""
+    if not isinstance(answer, dict):
+        return "", ""
+    error = answer.get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    found = [error.get("message") if isinstance(error, dict) else error]
+    found += [answer.get(name) for name in ("message", "Message", "detail")]
+    message = next((m.strip() for m in found if isinstance(m, str) and m.strip()), "")
+    return message, code if isinstance(code, str) else ""
+
+
+def _bedrock_gateway_limit_end(headers, message: str, now: float):
+    """When the limit that refused admits a request again, as epoch
+    seconds, or None: the time in the gateway's message first, then its
+    Retry-After (seconds, or a date), then the end of the limit's window. A
+    time that has passed, or is more than 400 days off, is not taken for
+    one. `headers` has its names in lower case."""
+    found = []
+    in_message = _RETRY_AFTER_TIME.search(message)
+    if in_message:
+        try:
+            at = datetime.datetime.strptime(in_message.group(1), "%Y-%m-%dT%H:%M:%S")
+            # A part of a second counts as the whole of it: never before the time given.
+            found.append(at.replace(tzinfo=datetime.timezone.utc).timestamp() + (1 if in_message.group(2) else 0))
+        except ValueError:
+            pass
+    retry_after = str(headers.get("retry-after", "") or "").strip()
+    try:
+        found.append(now + float(retry_after))
+    except ValueError:
+        try:
+            on_date = email.utils.parsedate_to_datetime(retry_after)
+            if on_date.tzinfo is None:
+                on_date = on_date.replace(tzinfo=datetime.timezone.utc)
+            found.append(on_date.timestamp())
+        except (TypeError, ValueError, IndexError, OverflowError):
+            pass
+    try:
+        found.append(float(headers.get(_RESET_HEADER, "")))
+    except (TypeError, ValueError):
+        pass
+    for at in found:
+        if now <= at <= now + 400 * 86400:
+            return at
+    return None
+
+
+def _bedrock_gateway_refusal(status: int, headers, text: str, now: float) -> str:
+    """What a person reads when the gateway did not serve their chat. No
+    ARN and no account id, whatever the gateway's answer holds. `headers`
+    has its names in lower case."""
+    message, code = _bedrock_gateway_answer(text)
+    code = str(headers.get(_REFUSAL_HEADER, "") or "").strip() or code
+    if not code:
+        at_start = _REFUSAL_CODE.match(message)
+        code = at_start.group(1) if at_start else ""
+    if status == 429 and code == _LIMIT_REFUSAL:
+        # One of the gateway's limits (an amount or a number of requests, for
+        # a person, a group or everyone): its owner set it and only they
+        # change it. Not the gateway's or a model's throttle, which are 429
+        # under another code or none. Nothing of the gateway's message is in
+        # the sentence but a time.
+        sentence = "Your usage limit for this Amazon Bedrock Gateway is reached."
+        end = _bedrock_gateway_limit_end(headers, message, now)
+        if end is None:
+            return f"{sentence} Try again later."
+        if end - now < 120:
+            return f"{sentence} It ends within two minutes."
+        # To the minute, and never a minute before the limit ends.
+        minute = datetime.datetime.fromtimestamp(-(-end // 60) * 60, datetime.timezone.utc)
+        return f"{sentence} It ends at {minute:%Y-%m-%d %H:%M} UTC."
+    # Replaced first and cut after, so that no cut makes an ARN one that is not seen.
+    shown = _ACCOUNT_ID.sub("[account id]", _ARN.sub("[ARN]", message))
+    if not shown or _LEFT.search(shown):
+        return f"Bedrock Gateway error {status}."
+    return f"Bedrock Gateway error {status}: {shown[:_SHOWN_CHARACTERS]}"
+
+
+async def _bedrock_gateway_refused(resp) -> str:
+    """The gateway's answer to the log; the sentence for the person back."""
+    try:
+        text = await resp.text()
+    except Exception as e:
+        text = f"(the answer could not be read: {e.__class__.__name__})"
+    # Names in lower case: a header is the same header however it is written.
+    headers = {str(k).lower(): v for k, v in (getattr(resp, "headers", None) or {}).items()}
+    logged = {k: v for k, v in headers.items() if k.startswith(_LOGGED_HEADERS)}
+    # The answer and those of its headers that say which limit and which
+    # request. Nothing of the request this function sent, so not its token.
+    log.warning(  # noqa: F821
+        "%s: the gateway answered %s: %s %s",
+        BEDROCK_GATEWAY_FUNCTION,
+        resp.status,
+        text[:_LOGGED_CHARACTERS],
+        json.dumps(logged, sort_keys=True, default=str),  # noqa: F821
+    )
+    try:
+        return _bedrock_gateway_refusal(resp.status, headers, text, time.time())  # noqa: F821
+    except Exception as e:
+        # Whatever the answer held, not a text of this file's making that could hold a part of it.
+        log.warning("%s: the gateway's answer was not read (%s)", BEDROCK_GATEWAY_FUNCTION, e.__class__.__name__)  # noqa: F821
+        return f"Bedrock Gateway error {resp.status}."
 
 
 class Pipe(_BedrockMantlePipe):
@@ -208,8 +357,7 @@ class Pipe(_BedrockMantlePipe):
         try:
             resp = await session.post(f"{address}/v1/messages", data=data, headers=headers, allow_redirects=False)
             if resp.status != 200:
-                err = (await resp.text())[:400]
-                raise Exception(f"Bedrock Gateway error {resp.status}: {err}")
+                raise Exception(await _bedrock_gateway_refused(resp))
             if not stream:
                 try:
                     return self._openai_response(await resp.json(), model_id)
