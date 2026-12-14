@@ -223,9 +223,10 @@ def _around_the_module(model_id, model=None) -> bool:
 # nothing is imported from it and no table of it is read.
 ROUTER_OWNER = "router"
 ROUTER_CHOICE_KEY = "selected_model_id"
-# Choices kept between an inlet and its outlet. A turn that ends before its
-# outlet leaves one behind; past this many the oldest goes, and a reply whose
-# choice went is sent under the router's id.
+# Choices kept between an inlet and its outlet. A turn whose outlet does not
+# come, or comes with no usage or with no bus to send to, leaves one behind;
+# past this many the oldest goes, and a reply whose choice went is sent under
+# the router's id.
 ROUTER_CHOICES_KEPT = 4096
 
 
@@ -431,7 +432,8 @@ class Filter:
 
     def _keep_router_choice(self, user, meta, model):
         """The model a router chose for this turn, kept for the outlet. Does
-        nothing for a model that is no router. Raises nothing."""
+        nothing where the metadata names no choice, which in Open WebUI
+        v0.14.0 is every turn that is not a router's. Raises nothing."""
         try:
             chosen = meta.get(ROUTER_CHOICE_KEY) if isinstance(meta, dict) else None
             key = _turn_key(user, meta)
@@ -532,7 +534,6 @@ class Filter:
 
             user = __user__ or {}
             meta = __metadata__ or {}
-            choice = self._router_choice(__user__, __metadata__, __model__)
             group_names = await self._group_names(user)
             entries = []
             # outlet receives the FULL message list every turn — only the last
@@ -546,14 +547,11 @@ class Filter:
                     continue
                 model_id = body.get("model") or msg.get("model") or "unknown"
                 record = __model__
+                # Taken out by the outlet that has the reply's usage, not by one before it.
+                choice = self._router_choice(__user__, __metadata__, __model__)
                 if choice:
                     # The model that was called, and the record's one field the lane is read from.
                     model_id, record = choice[0], {"info": {"base_model_id": choice[1]}}
-                elif _is_router(__model__):
-                    log.warning(
-                        "metering_filter: a reply through a router model whose choice the outlet "
-                        "was not given; its usage is sent under the router's id, which has no price"
-                    )
                 # A reply the module never admitted is none of its books' (top of the file).
                 if _around_the_module(model_id, record):
                     continue
@@ -583,6 +581,11 @@ class Filter:
                 }
                 if detail["input_tokens"] == 0 and detail["output_tokens"] == 0:
                     continue
+                if not choice and _is_router(__model__):
+                    log.warning(
+                        "metering_filter: a reply through a router model whose choice the outlet "
+                        "was not given; its usage is sent under the router's id, which has no price"
+                    )
                 detail["usage_scope"] = self._scope()
                 entries.append(
                     {

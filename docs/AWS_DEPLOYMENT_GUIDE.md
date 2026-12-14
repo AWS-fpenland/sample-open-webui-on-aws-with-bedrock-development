@@ -1128,14 +1128,18 @@ the sample holds no list of them.
   router's choice
   ([Usage capture and settlement](METERING.md#usage-capture-and-settlement)
   says when), the reply is sent under the router's id and stored as an
-  unpriced record. Filter 1.4.0 sent every reply through a router so.
-  A deployment whose tasks still run the filter of before this (1.3.0 or
+  unpriced record at USD 0, with its tokens and one request on the
+  person's counter and the alarm `open-webui-metering-unpriced-model`. A
+  call that is not made from a chat is always such a reply: keep these
+  models out of the routes of a router that is called so while metering is
+  on. Filter 1.4.0 sent every reply through a router so.
+  A deployment whose tasks still run a filter before 1.4.0 (1.3.0 or
   earlier; [the seeder's log line](METERING.md#usage-capture-and-settlement)
   has the hash of the file a task installed) reports each such reply: an
   unpriced record at USD 0, its tokens and one request on the person's
   counter, and the alarm `open-webui-metering-unpriced-model` within 15
   minutes of the first one and for as long as the connections are used.
-  Deploying the Compute stack with this filter, which replaces the tasks,
+  Deploying the Compute stack with filter 1.4.0 or later, which replaces the tasks,
   ends it; the records already written stay as they are.
 - **The gateway's owner can see who called.** Each call carries the
   person's own token. Which of its claims the gateway keeps (the subject,

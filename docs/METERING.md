@@ -401,7 +401,9 @@ When metering is enabled, the Compute stack delivers and seeds
 [`pipe/metering_filter.py`](../pipe/metering_filter.py). It is a global Open
 WebUI filter with two fail-soft hooks:
 
-- **inlet:** reads the user's counter for a rate-limited soft-limit warning;
+- **inlet:** reads the user's counter for a rate-limited soft-limit warning
+  and, from filter 1.5.0, keeps a router model's choice for the outlet
+  (below);
 - **outlet:** reads normalized usage persisted on the latest assistant message
   and emits one EventBridge usage event. From filter 1.4.0 it emits none for
   a reply through the opt-in
@@ -421,8 +423,10 @@ WebUI filter with two fail-soft hooks:
   outlet finds no choice, the event is sent under the router's id with one
   warning line (`a reply through a router model whose
   choice the outlet was not given`). That is a call with no message id (one
-  not made from a chat), a turn whose choice was dropped, or an Open WebUI
-  that no longer gives the choice under that name. A router's id has no
+  not made from a chat), a turn whose choice was dropped or whose task
+  stopped before the reply ended, a reply whose usage reaches a task other
+  than the one that took the request, or an Open WebUI that no longer gives
+  the choice under that name. A router's id has no
   price, so such a reply is an unpriced record at USD 0 and raises
   `open-webui-metering-unpriced-model`. A filter before 1.5.0 sent every
   reply through a router so.

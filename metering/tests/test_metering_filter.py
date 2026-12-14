@@ -502,8 +502,10 @@ def test_a_workspace_model_is_judged_by_its_base_model_not_by_its_own_id():
 # Read at Open WebUI v0.14.0. A router (utils/models.py: `owned_by: "router"`)
 # is resolved in utils/middleware.py process_chat_payload before the inlet
 # filters run; outlet_filter_handler hands the outlet the router's id and
-# record. _turn makes the two calls as that release makes them, so a filter
-# that stops reading one of these names fails here. The outlet's metadata is
+# record. _turn makes the two calls as that release was seen to make them, so
+# a filter that stops reading one of these names fails here. A release that
+# renames one is not seen by these tests: docs/UPGRADE_RUNBOOK.md has the
+# line for it. The outlet's metadata is
 # given as a call without a chat gives it, the choice taken out
 # (utils/chat.py generate_chat_completion); a chat from the browser leaves it
 # in, and the filter does not read it there.
@@ -715,7 +717,8 @@ def test_a_model_that_is_no_router_is_sent_as_before_whatever_was_kept(caplog):
         f._router_choices[("user-1", "chat-1", "msg-2")] = (BGW, "")
         assert _turn_models(_record("gw.model-a"), f=f) == ["gw.model-a", "gw.model-a"]
         assert f._router_choices == {}  # taken out all the same
-        for record in (None, {}, {"id": "my-router"}, {"owned_by": "Router"}, {"owned_by": ["router"]}, "router"):
+        for record in (None, {}, {"id": "my-router"}, {"owned_by": "Router"}, {"owned_by": ["router"]}, "router",
+                       {"id": "my-router", "owned_by": "openai", "router": True}):  # fmt: skip
             f._router_choices[("user-1", "chat-1", "msg-2")] = (BGW, "")
             assert _sent_models("gw.model-a", model=record, metadata={"chat_id": "chat-1", "message_id": "msg-2"}) == ["gw.model-a"]
     assert _lines(caplog) == []
@@ -743,7 +746,7 @@ def test_the_record_at_the_inlet_is_read_only_where_it_is_the_chosen_models():
      {"selected_model_id": "gw.a", "message_id": "m", "chat_id": 7},
      {"selected_model_id": "gw.a", "message_id": ["m"], "chat_id": {"a": 1}}],
 )  # fmt: skip
-@pytest.mark.parametrize("user", [None, "text", {}, {"id": 7}, {"id": ["user-1"]}, USER])
+@pytest.mark.parametrize("user", [None, "text", {}, {"id": 7}, {"id": ["user-1"]}, {"id": ""}, USER])
 def test_a_turn_the_filter_cannot_read_raises_nothing_and_keeps_nothing(metadata, user, caplog):
     f = _filter(Events())
     body = _body(OPENAI)
@@ -786,9 +789,92 @@ def test_keeping_a_choice_calls_nothing_and_waits_for_nothing():
     f = _filter(Events())
     f._client = lambda service: (_ for _ in ()).throw(AssertionError("a client was made"))
     f._events = f._ddb = None
-    f.valves.METERING_BUS = ""
-    asyncio.run(_turn(f, ROUTER, _record("gw.model-a")))
+    meta = {"chat_id": "chat-1", "message_id": "msg-2", "selected_model_id": "gw.model-a"}
+    assert f._keep_router_choice(USER, meta, _record("gw.model-a")) is None
+    assert f._router_choice(USER, meta, ROUTER) == ("gw.model-a", "")
     assert not f._event_pool._threads and not f._snapshot_pool._threads
+
+
+def test_an_outlet_without_usage_leaves_the_choice_for_the_one_that_has_it(caplog):
+    """The choice is taken out where an event is built. An outlet that comes
+    with no usage sends nothing and takes nothing; neither does one with no
+    bus to send to."""
+    f = _filter(Events())
+
+    async def go():
+        async def an_outlet_with_no_usage():
+            body = {"model": "my-router", "chat_id": "chat-1", "messages": [{"role": "assistant", "id": "msg-2", "content": "…"}]}
+            meta = {"chat_id": "chat-1", "message_id": "msg-2"}
+            assert await f.outlet(body, __user__=USER, __metadata__=meta, __model__=ROUTER) is body
+            bus, f.valves.METERING_BUS = f.valves.METERING_BUS, ""
+            assert await f.outlet(_body(OPENAI), __user__=USER, __metadata__=meta, __model__=ROUTER) is not None
+            f.valves.METERING_BUS = bus
+            assert list(f._router_choices.values()) == [("gw.model-a", "")]
+
+        await _turn(f, ROUTER, _record("gw.model-a"), between=an_outlet_with_no_usage)
+
+    with caplog.at_level(logging.WARNING, logger=mf.log.name):
+        asyncio.run(go())
+    assert [d["model"] for call in f._events.calls for d in call] == ["gw.model-a"]
+    assert _lines(caplog) == [] and f._router_choices == {}
+
+
+def test_a_router_reply_that_counts_no_token_sends_nothing_and_writes_no_line(caplog):
+    f = _filter(Events())
+    body = _body(OPENAI)
+    body["model"] = "my-router"
+    body["messages"][-1]["usage"] = {"prompt_tokens": 0, "completion_tokens": 0}
+    with caplog.at_level(logging.WARNING, logger=mf.log.name):
+        asyncio.run(f.outlet(body, __user__=USER, __metadata__={"chat_id": "chat-1", "message_id": "msg-2"}, __model__=ROUTER))
+        asyncio.run(_settle(f))
+    assert f._events.calls == [] and _lines(caplog) == []
+
+
+def test_a_router_is_known_by_its_owner_alone():
+    """utils/models.py gives a router `owned_by: "router"`; the flag beside
+    it is not what the filter reads."""
+    no_flag = {"id": "my-router", "owned_by": "router"}
+    assert mf._is_router(no_flag) and mf._is_router(ROUTER)
+    assert not mf._is_router({"id": "my-router", "owned_by": "openai", "router": True})
+    assert _turn_models({**ROUTER, "router": False}, _record("gw.model-a")) == ["gw.model-a"]
+
+
+def test_a_turn_without_a_chat_id_is_kept_under_an_empty_one_and_a_turn_run_again_is_the_newest():
+    f = _filter(Events())
+    for chat_id, message_id in ((None, "msg-1"), ("chat-1", "msg-2"), (None, "msg-1")):
+        meta = {"message_id": message_id, "selected_model_id": "gw.model-a"} | ({"chat_id": chat_id} if chat_id else {})
+        f._keep_router_choice(USER, meta, None)
+    assert list(f._router_choices) == [("user-1", "chat-1", "msg-2"), ("user-1", "", "msg-1")]
+    assert f._router_choice(USER, {"chat_id": "", "message_id": "msg-1"}, ROUTER) == ("gw.model-a", "")
+
+
+@pytest.mark.parametrize("half", ["inlet", "outlet", "both"])
+def test_a_fault_in_the_keeping_reaches_neither_hook(half, monkeypatch, caplog):
+    """Each half has its own catch: the inlet still returns the body and the
+    outlet still sends, under the router's id where the choice was lost."""
+    f = _filter(Events())
+    real = mf._turn_key
+    calls = []
+
+    def faulty(user, meta):
+        calls.append(1)
+        nth = len(calls)  # the inlet's call is the first, the outlet's the second
+        if half == "both" or (half == "inlet") == (nth == 1):
+            raise RuntimeError("no key")
+        return real(user, meta)
+
+    monkeypatch.setattr(mf, "_turn_key", faulty)
+    with caplog.at_level(logging.WARNING, logger=mf.log.name):
+        assert _turn_models(ROUTER, _record("gw.model-a"), f=f) == ["my-router"]
+    lines = _lines(caplog)
+    assert len(calls) == 2 and len([line for line in lines if ROUTER_LINE in line]) == 1
+    assert len([line for line in lines if "(router choice) failed (chat unaffected): RuntimeError" in line]) == (2 if half == "both" else 1)
+
+
+def test_the_two_places_that_name_the_filters_version_agree():
+    source = (ROOT / "pipe" / "metering_filter.py").read_text(encoding="utf-8")
+    assert [line for line in source.splitlines() if line.startswith("version: ")] == [f"version: {mf.__filter_version__}"]
+    assert mf.__filter_version__ == "1.5.0"
 
 
 def test_a_workspace_model_without_its_record_is_sent_as_before():
