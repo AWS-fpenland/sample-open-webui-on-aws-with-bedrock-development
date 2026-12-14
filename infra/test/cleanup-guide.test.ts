@@ -14,7 +14,7 @@
  * empty directory, against a stand-in for `aws` that keeps a set of stacks.
  * The stand-in cancels the deletion of a stack while another stack still reads
  * one of its exports, as CloudFormation does, and which stack reads which is
- * taken from the templates of the real application (one synthesis). `npx`,
+ * taken from the templates of the real application (two syntheses: with metering, and without). `npx`,
  * `npm` and `cdk` are stand-ins that fail: the section may not need them.
  */
 import { spawnSync } from 'child_process';
@@ -419,14 +419,20 @@ describe('the guide\'s Cleanup section', () => {
     expect(operations).toContain('wait');
     const needed = new Set(operations.map((operation) => (operation === 'wait' ? 'describe-stacks' : operation))
       .map((operation) => `cloudformation:${operation.split('-').map((w) => w[0].toUpperCase() + w.slice(1)).join('')}`));
+    // A describe-stacks that names no stack reads them all, and CloudFormation then asks for
+    // ListStacks as well (API reference, DescribeStacks, StackName). The inventory is that call.
+    const unnamed = BLOCKS.flatMap((block) => block.split(/\n(?=\S)/))
+      .filter((command) => /aws cloudformation describe-stacks/.test(command) && !command.includes('--stack-name'));
+    expect(unnamed).toHaveLength(1);
+    needed.add('cloudformation:ListStacks');
     expect([...needed].sort()).toEqual([
       'cloudformation:DeleteStack', 'cloudformation:DescribeStackEvents', 'cloudformation:DescribeStacks',
-      'cloudformation:UpdateTerminationProtection',
+      'cloudformation:ListStacks', 'cloudformation:UpdateTerminationProtection',
     ]);
     // Each is a row of the section's table, and the section names no other permission as needed.
-    const rows = [...SECTION.matchAll(/^\| `([a-z]+:[A-Za-z]+)` \|/gm)].map((m) => m[1]);
-    expect([...rows].sort()).toEqual([...needed].sort());
-    const named = new Set([...SECTION.matchAll(/`([a-z]+:[A-Z][A-Za-z]+)`/g)].map((m) => m[1]));
+    const rows = [...SECTION.matchAll(/^\| `([a-z0-9-]+:[A-Za-z0-9*]+)` \|/gm)].map((m) => m[1]);
+    expect(rows.sort()).toEqual([...needed].sort());
+    const named = new Set([...SECTION.matchAll(/`([a-z0-9-]+:[A-Z*][A-Za-z0-9*]*)`/g)].map((m) => m[1]));
     expect([...named].sort()).toEqual([...needed, 'iam:PassRole'].sort());
     expect(SECTION).toContain('So the profile needs neither `iam:PassRole` nor any permission on the\nresources in the stacks');
     // No command of the section names a role: CloudFormation uses the one the stack was given.
@@ -449,10 +455,20 @@ describe('the guide\'s Cleanup section', () => {
     // And Compute reads the Metering stack: its deletion first is cancelled.
     expect(readers['OpenWebUI-Metering']).toEqual(['OpenWebUI-Compute']);
     expect(Object.keys(withoutMetering)).not.toContain('OpenWebUI-Metering');
+    const importsOf = (t: Template) => [...new Set([...JSON.stringify(t).matchAll(/"Fn::ImportValue":"([^"]+)"/g)].map((m) => m[1]))];
+    expect(importsOf(withMetering['OpenWebUI-Compute']).filter((name) => name.startsWith('OpenWebUI-Metering:')).sort()).toEqual([
+      expect.stringMatching(/^OpenWebUI-Metering:ExportsOutputRefMeteringBus\w+$/),
+      expect.stringMatching(/^OpenWebUI-Metering:ExportsOutputRefMeteringTable\w+$/),
+    ]);
+    // The order the text gives as the one CloudFormation would accept starts with Compute alone
+    // deployed without metering: all it then reads is exported by the stacks as they stand.
+    for (const name of importsOf(withoutMetering['OpenWebUI-Compute'])) expect(exportsOf(withMetering)).toContain(name);
     // When this fails because the stacks no longer hold each other, the warning goes and the
     // section gets the commands that remove the one stack.
     const metering = fs.readFileSync(path.join(REPO, 'docs', 'METERING.md'), 'utf-8');
     const dewire = /\n### De-wire the module\n([\s\S]*?)\n## /.exec(metering)?.[1] ?? '';
+    expect(dewire).toContain('that deploy does not complete');
+    expect(dewire).toContain('cannot be deleted first');
     expect(dewire).toContain('as it is in use by OpenWebUI-Metering');
     expect(dewire).toContain('as it is in use by OpenWebUI-Compute');
     expect(dewire).toContain('the user pool\'s ARN from the Auth stack');

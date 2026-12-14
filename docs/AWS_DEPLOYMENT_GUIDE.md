@@ -2429,12 +2429,13 @@ aws cloudformation describe-stack-events \
   A deploy with the setting `off` does the same, and also rolls out whatever
   else differs between the checkout and the deployment.
 
-The profile needs one CloudFormation permission for each kind of call the
+The profile needs these CloudFormation permissions, one for each kind of call the
 section makes, and nothing else:
 
 | Permission | Which command |
 |---|---|
-| `cloudformation:DescribeStacks` | The inventory, which names no stack and so reads every stack of the Region; the loop's read of each stack; `wait stack-delete-complete`, which polls the same call. |
+| `cloudformation:DescribeStacks` | The inventory; the loop's read of each stack; `wait stack-delete-complete`, which polls the same call. |
+| `cloudformation:ListStacks` | The inventory only: it names no stack, so it reads every stack of the Region, and CloudFormation asks for this permission as well ([DescribeStacks, `StackName`](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DescribeStacks.html)). |
 | `cloudformation:DeleteStack` | The loop. |
 | `cloudformation:DescribeStackEvents` | The read of what CloudFormation could not delete. |
 | `cloudformation:UpdateTerminationProtection` | The protection step, only for a deployment that has it on. |
@@ -2450,9 +2451,9 @@ that operation, whether or not they may pass the role
 So the profile needs neither `iam:PassRole` nor any permission on the
 resources in the stacks, and the commands name no role. Leave the bootstrap
 stack in place until these are gone. A stack that was created with no role
-(`aws cloudformation describe-stacks --stack-name <stack> --query
-'Stacks[0].RoleARN'` answers `None`) is deleted with the profile's own
-permissions instead
+(`aws cloudformation describe-stacks --profile "$PROFILE" --region "$REGION"
+--stack-name <stack> --query 'Stacks[0].RoleARN' --output text` answers
+`None`) is deleted with the profile's own permissions instead
 ([DeleteStack, `RoleARN`](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DeleteStack.html)),
 and the profile then needs the delete permission of every resource in it.
 
