@@ -2100,8 +2100,8 @@ the `…-fault-refusals` alarm notifies when the cause is metering's own (503 or
 
 > [!WARNING]
 > Cleanup is destructive and can still leave retained, billable resources. Run
-> it only in the intended account/region after reviewing CloudFormation change
-> scope, backups, and retained data. Never use placeholders without confirming
+> it only in the intended account/region after reviewing the stack list,
+> backups, and retained data. Never use placeholders without confirming
 > `aws sts get-caller-identity`.
 
 Set and verify the exact profile/region, then inventory the named stacks:
@@ -2133,16 +2133,24 @@ complete one, with or without the Metering stack.
 
 `cdk destroy` is not the way out: the CDK CLI builds the application before it
 deletes anything, and the application refuses to build without the
-deployment's address and image, which a new clone and a deployment that never
-completed do not have.
+deployment's address and image. A new clone has neither, and a deployment
+that never completed has no address.
+
+For a named environment, set `STACK_PREFIX` to `OpenWebUI-Dev-` or
+`OpenWebUI-Prod-` in the first line:
 
 ```bash
-PREFIX=OpenWebUI-   # OpenWebUI-Dev- or OpenWebUI-Prod- for a named environment
+STACK_PREFIX=OpenWebUI-
 for name in Compute Metering Gateway Auth Data Network; do
-  stack="$PREFIX$name"
-  aws cloudformation describe-stacks \
-    --profile "$PROFILE" --region "$REGION" --stack-name "$stack" \
-    --query 'Stacks[0].[StackName,StackStatus,StackStatusReason]' --output text || continue
+  stack="$STACK_PREFIX$name"
+  if ! found=$(aws cloudformation describe-stacks \
+      --profile "$PROFILE" --region "$REGION" --stack-name "$stack" \
+      --query 'Stacks[0].[StackName,StackStatus,StackStatusReason]' \
+      --output text 2>&1); then
+    printf '%s\n' "$found"
+    case "$found" in *"does not exist"*) continue ;; *) break ;; esac
+  fi
+  printf '%s\n' "$found"
   printf 'Type %s to delete it from account %s in %s: ' "$stack" "$ACCOUNT" "$REGION"
   read -r answer
   [ "$answer" = "$stack" ] || break
@@ -2155,12 +2163,15 @@ done
 
 For each stack the loop prints its name, its status and the reason
 CloudFormation gave for it (`None` where it gave none), and deletes it only
-when you type its name. A stack that is not there is passed, with CloudFormation's
-"does not exist". The loop stops at the first answer that is not the stack's
-name and at the first stack that does not delete, so that no stack is deleted
-before one that reads from it. It can be run again at any time: it passes
-what is gone. Do not replace the question with a fixed answer in an
-environment you have not independently verified.
+when you type its name. A stack that is not there is passed, with
+CloudFormation's "does not exist". The loop stops at the first answer that is
+not the stack's name, at a stack it cannot read (credentials, permissions) and
+at the first stack that does not delete, so that no stack is deleted before
+one that reads from it. It can be run again at any time: it passes what is
+gone and waits for a deletion that is still in progress, also one that took
+longer than the hour `wait` allows ("Max attempts exceeded"). Do not replace
+the question with a fixed answer in an environment you have not independently
+verified.
 
 When it stops on a stack, read what CloudFormation could not delete:
 
@@ -2172,26 +2183,30 @@ aws cloudformation describe-stack-events \
 ```
 
 - **`OpenWebUI-Data` on the database's security group** ("has a dependent
-  object"). The database is retained, with deletion protection, and still uses
-  the group, so the stack ends in `DELETE_FAILED` with `OpenWebUI-Network`
-  still standing. Decide what happens to the data first (the list below), then
-  run the loop again.
+  object"). The database is retained when its stack is deleted and still
+  uses the group, so on a deployment that has its database the stack ends in
+  `DELETE_FAILED`, with `OpenWebUI-Network` still standing. Decide what
+  happens to the data first (the list below), then run the loop again.
 - **A stack of your own reads from one of these.** Where a stack outside this
   list imports an export of the stack, CloudFormation cancels the deletion
-  and the stack keeps the status it had, so nothing is listed above and the
-  `wait` does not return (it gives up after an hour). Interrupt it and run
-  the loop again: the stack's line then reads "Delete canceled. Cannot delete
-  export … as it is in use by …", with the name of the stack to remove or
-  change first.
+  and the stack keeps the status it had, so nothing is listed above. The
+  `wait` then ends with an error at once for a stack in `UPDATE_COMPLETE`;
+  for one in `CREATE_COMPLETE` it does not return (it gives up after an
+  hour): interrupt it. Run the loop again: the stack's line then reads
+  "Delete canceled. Cannot delete export … as it is in use by …", with the
+  name of the stack to remove or change first.
 - **A stack with [`terminationProtection`](#stacks-termination-protection)
-  on** refuses the deletion. Turn the protection off first, for each stack,
+  on** refuses the deletion. Turn the protection off first, for every stack
+  of the deployment (a stack that is not there answers "does not exist"),
   which changes nothing else:
 
   ```bash
-  aws cloudformation update-termination-protection \
-      --no-enable-termination-protection \
-      --stack-name "$stack" \
-      --profile "$PROFILE" --region "$REGION"
+  for name in Compute Metering Gateway Auth Data Network; do
+    aws cloudformation update-termination-protection \
+        --no-enable-termination-protection \
+        --stack-name "$STACK_PREFIX$name" \
+        --profile "$PROFILE" --region "$REGION"
+  done
   ```
 
   A deploy with the setting `off` does the same, and also rolls out whatever
