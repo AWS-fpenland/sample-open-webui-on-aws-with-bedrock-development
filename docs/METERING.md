@@ -1721,11 +1721,37 @@ A full deploy without `--metering` restores the base gateway interceptor and
 omits metering assets/environment from the new task definition. It also
 archives the Mantle Projects of the configured groups
 ([Team attribution](#team-attribution)); a later deploy with `--metering`
-creates new ones. The existing
-Metering stack is not automatically destroyed and can keep billing. Resource
-deletion is a separate, destructive operation; follow the deployment guide's
-[cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup) warnings. Deleting the Metering
-stack does not delete the metering table (above).
+creates new ones.
+
+> [!WARNING]
+> On a deployment that has the Metering stack, that deploy does not complete,
+> and the Metering stack cannot be deleted first. The two hold each other
+> through CloudFormation exports:
+>
+> - The Metering stack reads two values that the other stacks export only
+>   with metering on: the user pool's ARN from the Auth stack and the
+>   canaries' app client from the Gateway stack. A deploy without
+>   `--metering` takes both exports away, and CloudFormation refuses the
+>   first of them: the Auth stack's update rolls back with "Delete canceled.
+>   Cannot delete export … as it is in use by OpenWebUI-Metering", and
+>   `cdk deploy` stops there. Nothing has changed, and metering is still on.
+> - The Compute stack reads the event bus and the table from the Metering
+>   stack's exports. A deletion of the Metering stack is cancelled for the
+>   same reason ("… as it is in use by OpenWebUI-Compute"): `delete-stack`
+>   returns with no error and the stack keeps the status it had.
+>
+> The order CloudFormation accepts is the Compute stack alone deployed
+> without metering, then the Metering stack deleted, then the full deploy
+> without `--metering`. `deploy.sh` has no option for the first step, and the
+> sample has not run that order on a deployment: what a request is answered
+> between its steps is not measured. What is tested today is to keep
+> deploying with `--metering` (in [OBSERVE mode](#observe-mode) no request is
+> refused), or to remove the whole deployment with the deployment
+> guide's [cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup), which deletes the
+> Compute stack before the Metering stack.
+
+Deleting the Metering stack does not delete the metering table (above), which
+keeps billing for what it stores.
 
 ## Known limits
 
