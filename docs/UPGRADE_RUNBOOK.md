@@ -115,8 +115,10 @@ explicit attention:
 - OAuth manager/session access used to obtain the user's token;
 - global filter inlet/outlet hooks and persisted assistant-message usage shape;
 - the names the metering filter reads for a router model (`owned_by: "router"`
-  on its record, `selected_model_id` in the metadata the inlet is given, and
-  the inlet and outlet of one turn running in one process);
+  on its record, `model_id` in the metadata the outlet is given naming the
+  model that was called, `selected_model_id` and the chosen model's record
+  given to the inlet, and the inlet and outlet of one turn running in one
+  process);
 - streaming, tool, image, and usage conventions used by the Claude pipe; and
 - Python/boto3 availability used by the runtime bootstrap.
 

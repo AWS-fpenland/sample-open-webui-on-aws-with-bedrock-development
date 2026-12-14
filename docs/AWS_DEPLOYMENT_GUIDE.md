@@ -1124,15 +1124,17 @@ the sample holds no list of them.
   one of these models is treated the same from filter 1.5.0: the reply is
   the chosen model's, and nothing is sent for it. This was run on Open
   WebUI v0.14.0 with stand-ins for the models and the event bus, not in a
-  deployment. Where the filter is not given the
-  router's choice
-  ([Usage capture and settlement](METERING.md#usage-capture-and-settlement)
-  says when), the reply is sent under the router's id and stored as an
-  unpriced record at USD 0, with its tokens and one request on the
-  person's counter and the alarm `open-webui-metering-unpriced-model`. A
-  call that is not made from a chat is always such a reply: keep these
-  models out of the routes of a router that is called so while metering is
-  on. Filter 1.4.0 sent every reply through a router so.
+  deployment. A workspace model on one of these
+  models is known as such only in a chat: in a call through a router that
+  is not made from a chat its reply is sent under the workspace model's id
+  and stored as an unpriced record at USD 0, with its tokens and one
+  request on the person's counter and the alarm
+  `open-webui-metering-unpriced-model`. Keep such a workspace model out of
+  the routes of a router that is called so while metering is on. The same
+  record, under the router's id, is what a reply leaves where Open WebUI
+  does not tell the filter which model was called
+  ([Usage capture and settlement](METERING.md#usage-capture-and-settlement)).
+  Filter 1.4.0 sent every reply through a router so.
   A deployment whose tasks still run a filter before 1.4.0 (1.3.0 or
   earlier; [the seeder's log line](METERING.md#usage-capture-and-settlement)
   has the hash of the file a task installed) reports each such reply: an
