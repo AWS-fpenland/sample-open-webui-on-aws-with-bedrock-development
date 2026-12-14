@@ -2104,8 +2104,7 @@ the `…-fault-refusals` alarm notifies when the cause is metering's own (503 or
 > scope, backups, and retained data. Never use placeholders without confirming
 > `aws sts get-caller-identity`.
 
-Set and verify the exact profile/region, then inventory the named stacks before
-running CDK:
+Set and verify the exact profile/region, then inventory the named stacks:
 
 ```bash
 PROFILE=YOUR_PROFILE
@@ -2121,57 +2120,86 @@ aws cloudformation describe-stacks \
 ```
 
 Stop unless the account, region, and stack list exactly match the deployment you
-intend to remove. From the repository root, prepare a clean clone for synthesis:
+intend to remove.
+
+The stacks are deleted by CloudFormation itself, one at a time, each after the
+stacks that read from it. The commands need the AWS CLI and the stack names
+above, and nothing from a clone of this repository: no
+`infra/deploy.config.json`, no `npm ci`, no build, no address and no image. Run
+them from any directory, with a new clone or with none. They remove a
+deployment whose first deploy never completed (no address was ever written,
+`OpenWebUI-Compute` in `ROLLBACK_COMPLETE` or absent) the same way as a
+complete one, with or without the Metering stack.
+
+`cdk destroy` is not the way out: the CDK CLI builds the application before it
+deletes anything, and the application refuses to build without the
+deployment's address and image, which a new clone and a deployment that never
+completed do not have.
 
 ```bash
-npm --prefix infra ci
-# Only when the deployment has the model refresher on: its packages.
-scripts/vendor-gateway-packages.sh --refresher
-# Required when the stack list includes OpenWebUI-Metering:
-npm --prefix console ci
-npm --prefix console run build
+PREFIX=OpenWebUI-   # OpenWebUI-Dev- or OpenWebUI-Prod- for a named environment
+for name in Compute Metering Gateway Auth Data Network; do
+  stack="$PREFIX$name"
+  aws cloudformation describe-stacks \
+    --profile "$PROFILE" --region "$REGION" --stack-name "$stack" \
+    --query 'Stacks[0].[StackName,StackStatus,StackStatusReason]' --output text || continue
+  printf 'Type %s to delete it from account %s in %s: ' "$stack" "$ACCOUNT" "$REGION"
+  read -r answer
+  [ "$answer" = "$stack" ] || break
+  aws cloudformation delete-stack \
+    --profile "$PROFILE" --region "$REGION" --stack-name "$stack" || break
+  aws cloudformation wait stack-delete-complete \
+    --profile "$PROFILE" --region "$REGION" --stack-name "$stack" || break
+done
 ```
 
-Destroy the base deployment with an explicitly bound CDK environment:
+For each stack the loop prints its name, its status and the reason
+CloudFormation gave for it (`None` where it gave none), and deletes it only
+when you type its name. A stack that is not there is passed, with CloudFormation's
+"does not exist". The loop stops at the first answer that is not the stack's
+name and at the first stack that does not delete, so that no stack is deleted
+before one that reads from it. It can be run again at any time: it passes
+what is gone. Do not replace the question with a fixed answer in an
+environment you have not independently verified.
+
+When it stops on a stack, read what CloudFormation could not delete:
 
 ```bash
-cd infra
-CDK_DEFAULT_ACCOUNT="$ACCOUNT" CDK_DEFAULT_REGION="$REGION" AWS_REGION="$REGION" \
-  npx cdk destroy \
-    OpenWebUI-Compute OpenWebUI-Gateway OpenWebUI-Auth \
-    OpenWebUI-Data OpenWebUI-Network \
-    --profile "$PROFILE"
+aws cloudformation describe-stack-events \
+  --profile "$PROFILE" --region "$REGION" --stack-name "$stack" \
+  --query 'StackEvents[?ResourceStatus==`DELETE_FAILED`].[LogicalResourceId,ResourceStatusReason]' \
+  --output text
 ```
 
-For a metering deployment, include the Metering stack and context:
+- **`OpenWebUI-Data` on the database's security group** ("has a dependent
+  object"). The database is retained, with deletion protection, and still uses
+  the group, so the stack ends in `DELETE_FAILED` with `OpenWebUI-Network`
+  still standing. Decide what happens to the data first (the list below), then
+  run the loop again.
+- **A stack of your own reads from one of these.** Where a stack outside this
+  list imports an export of the stack, CloudFormation cancels the deletion
+  and the stack keeps the status it had, so nothing is listed above and the
+  `wait` does not return (it gives up after an hour). Interrupt it and run
+  the loop again: the stack's line then reads "Delete canceled. Cannot delete
+  export … as it is in use by …", with the name of the stack to remove or
+  change first.
+- **A stack with [`terminationProtection`](#stacks-termination-protection)
+  on** refuses the deletion. Turn the protection off first, for each stack,
+  which changes nothing else:
 
-```bash
-cd infra
-CDK_DEFAULT_ACCOUNT="$ACCOUNT" CDK_DEFAULT_REGION="$REGION" AWS_REGION="$REGION" \
-  npx cdk destroy \
-    OpenWebUI-Compute OpenWebUI-Metering OpenWebUI-Gateway \
-    OpenWebUI-Auth OpenWebUI-Data OpenWebUI-Network \
-    --context metering=on \
-    --profile "$PROFILE"
-```
+  ```bash
+  aws cloudformation update-termination-protection \
+      --no-enable-termination-protection \
+      --stack-name "$stack" \
+      --profile "$PROFILE" --region "$REGION"
+  ```
 
-A deployment with [`terminationProtection`](#stacks-termination-protection)
-on refuses the deletion. Turn the protection off first, for each stack, which
-changes nothing else:
+  A deploy with the setting `off` does the same, and also rolls out whatever
+  else differs between the checkout and the deployment.
 
-```bash
-aws cloudformation update-termination-protection \
-    --no-enable-termination-protection \
-    --stack-name OpenWebUI-Compute \
-    --profile "$PROFILE"
-```
-
-A deploy with the setting `off` does the same, and also rolls out whatever
-else differs between the checkout and the deployment.
-
-Read the region-bound change prompt and confirm every named stack; do not use
-forced/noninteractive deletion in an environment you have not independently
-verified.
+CloudFormation deletes each stack under the role that deployed it, which
+belongs to the CDK bootstrap stack (`CDKToolkit`). Leave that stack in place
+until these are gone.
 
 After stack removal, inventory and deliberately handle:
 
