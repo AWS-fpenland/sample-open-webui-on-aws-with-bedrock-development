@@ -47,8 +47,11 @@ class _Response:
         self.answer = answer
         self.lines = [f"data: {json.dumps(e)}\n".encode() for e in events]
 
-    async def json(self):
-        return self.answer
+    async def text(self):
+        return json.dumps(self.answer)
+
+    def close(self):
+        pass
 
     @property
     def content(self):

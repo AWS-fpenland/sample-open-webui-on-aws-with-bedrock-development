@@ -1439,6 +1439,31 @@ list of names that would say. Two things follow:
     people of the deployment must not see the account id, switch the `bgw`
     connection off (**Admin Panel → Settings → Connections**; the seeder
     leaves it off) and offer the function's models only.
+- **A 200 that is no reply, and a reply that an error cuts off.** These
+  hold for the function and for the Claude pipe it is made on (from
+  version 1.2.0 of each); the pipe's sentences start `Claude gateway error`
+  and name `the gateway`, and its log lines start `gateway_anthropic:`.
+  - A gateway, or something in front of it, can answer 200 with what is
+    not a reply of the Messages API: a page of HTML, JSON that ends
+    early, JSON with no `content` list, a stream with no event in it. The
+    person reads `Bedrock Gateway error 200: the answer was not a reply
+    of the Messages API.` and nothing of the answer or of the request's
+    address, which holds the gateway's id and Region. The answer's first
+    4,000 characters go to `/ecs/open-webui`, in a line that starts
+    `bedrock_gateway_anthropic: the gateway answered 200 with no reply of
+    the Messages API` (`with no event of the Messages API` for a stream).
+  - A stream can hold an `error` event after the reply began, for example
+    `overloaded_error`. The person reads the text that came before it and
+    then `The reply was cut off: the Amazon Bedrock Gateway reported an
+    error while it was being written (overloaded_error).` The kind is
+    shown where it is one plain word; the event's message is not shown.
+    The event goes to `/ecs/open-webui`, in a line that starts
+    `bedrock_gateway_anthropic: the reply was cut off by an error event`.
+    Nothing after the event is read, and the reply has no token counts.
+  - A chat that is stopped or cancelled, before the gateway's first byte
+    or inside a stream, leaves no session of the function open: the
+    function closes the session and lets go of the answer on every way
+    out.
 - **The `Bedrock Gateway: …` names depend on an internal of Open WebUI.**
   Open WebUI gives a function no request when it asks for its models, so
   the function takes the request, and with it the person, from the code
