@@ -20,6 +20,7 @@ import { checkedAuthSettings } from '../lib/auth-settings';
 import { checkedAdminApiSettings } from '../lib/admin-api-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
 import { checkedServedCanaryLanes } from '../lib/served-canary-settings';
+import { checkedServedCheck } from '../lib/served-check-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
@@ -58,7 +59,23 @@ const environment = app.node.tryGetContext('environment') as string | undefined;
 // Opt-in metering module (docs/METERING.md). OFF unless -c metering=on
 // (deploy.sh --metering). When off, nothing below references it and the base
 // five stacks are unaffected.
-const meteringEnabled = (getConfig('metering') ?? 'off') === 'on';
+//
+// `detach` is the step between the two on a deployment that has the Metering
+// stack (docs/METERING.md, "De-wire the module"). Every stack is what it is
+// with metering off, and the Metering stack is not in the application, but
+// the Auth and Gateway stacks keep the two exports that only the deployed
+// Metering stack reads. CloudFormation refuses to delete an export a deployed
+// stack imports, and those two stacks are updated before Compute, which reads
+// the Metering stack in turn: without this step a deploy with metering off
+// rolls back at the Auth stack, and the Metering stack cannot be deleted
+// first. After it nothing reads the Metering stack, so it can be deleted, and
+// the deploy with metering off then drops the two exports.
+const meteringSetting = getConfig('metering') ?? 'off';
+if (!['on', 'off', 'detach'].includes(meteringSetting)) {
+  throw new Error(`metering must be on, off or detach, got ${JSON.stringify(meteringSetting)}.`);
+}
+const meteringEnabled = meteringSetting === 'on';
+const meteringDetach = meteringSetting === 'detach';
 
 // Self-registration in the Cognito pool. OFF unless -c selfSignUp=on
 // (deploy.sh --self-signup): an administrator creates each account.
@@ -211,12 +228,17 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
 });
 dataStack.addDependency(networkStack);
 
+// The served check (lib/served-check-settings.ts), opt-in and off unless
+// asked for: a scheduled request on each lane of the gateway, made by the
+// Gateway stack, with the metering module or without it.
+const servedCheck = checkedServedCheck(getDataSetting('servedCheck'));
+
 // Auth Stack. `passwordMinLength` and `mfa` (lib/auth-settings.ts) are this
 // deployment's own, read like the data layer's settings; neither given, the
 // pool is what it was.
 const authSettings = checkedAuthSettings(
   { passwordMinLength: getDataSetting('passwordMinLength'), mfa: getDataSetting('mfa') },
-  { metering: meteringEnabled },
+  { metering: meteringEnabled, servedCheck },
 );
 const authStack = new AuthStack(app, `${prefix}Auth`, {
   env,
@@ -233,6 +255,11 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
   mfa: authSettings.mfa,
   environmentPrefix: envConfig?.environment,
 });
+if (meteringDetach) {
+  // The user pool's ARN, under the name CDK gave the reference when the
+  // Metering stack read it (infra/test/cleanup-guide.test.ts holds the name).
+  authStack.exportValue(authStack.userPool.userPoolArn);
+}
 
 // Gateway Stack — AgentCore inference gateway fronting bedrock-mantle, trusting
 // the Auth stack's Cognito pool for per-user (system_oauth) model access.
@@ -250,7 +277,13 @@ const gatewayStack = new GatewayStack(app, `${prefix}Gateway`, {
   userPoolClient: authStack.userPoolClient,
   environmentPrefix: envConfig?.environment,
   metering: meteringEnabled,
-  permittedGroups: gatewaySettings.groupCheck ? permittedGroups(meteringEnabled) : undefined,
+  meteringDetach,
+  permittedGroups: gatewaySettings.groupCheck ? permittedGroups(meteringEnabled, undefined, servedCheck) : undefined,
+  // The check's lanes are the served canary's setting, read only when one of
+  // the two is asked for.
+  servedCheck: servedCheck
+    ? { lanes: checkedServedCanaryLanes(getDataSetting('servedCanaryLanes')) }
+    : undefined,
 });
 gatewayStack.addDependency(authStack);
 if (!effectiveAppUrl) {
