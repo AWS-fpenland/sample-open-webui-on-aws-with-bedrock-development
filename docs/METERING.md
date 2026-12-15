@@ -424,8 +424,9 @@ WebUI filter with two fail-soft hooks:
   outlet: up to 4,096 turns at once, the oldest dropped first. Where
   nothing was kept, the reply is judged by the id alone, as a workspace
   model without its record is. That is a call with no message id (one not
-  made from a chat), a turn whose choice was dropped, or a reply whose
-  usage reaches a task other than the one that took the request. A
+  made from a chat), a turn whose choice was dropped, a reply whose
+  usage reaches a task other than the one that took the request, or a
+  reply for which another model was kept than the one its metadata names. A
   workspace model on a Bedrock Gateway connection is then sent under its
   own id and stored as an unpriced record. Where neither the metadata nor
   the inlet names the model, an Open WebUI that no longer gives it under

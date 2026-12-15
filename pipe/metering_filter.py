@@ -47,8 +47,8 @@ license: MIT-0
 #     the model that was called: its price, its estimate, and for a chosen
 #     model on a Bedrock Gateway connection, nothing. Open WebUI hands the
 #     outlet the router's id and record, with the id of the model that was
-#     called in its metadata; the inlet keeps the chosen model's record for
-#     the outlet of the same turn (ROUTER_OWNER and what follows it, below).
+#     called in its metadata; the inlet keeps the chosen model's base model
+#     for the outlet of the same turn (ROUTER_OWNER and what follows it, below).
 #     A reply whose model neither names is sent under the router's id,
 #     which has no price: a row at USD 0 and the unpriced-model alarm, with
 #     one log line, not an event left out.
@@ -459,7 +459,6 @@ class Filter:
         was kept), or None where neither the metadata nor the inlet says
         which it was. What the inlet kept is taken out either way. None for
         a record that is no router's. Raises nothing."""
-        kept = None
         try:
             key = _turn_key(user, meta)
             kept = self._router_choices.pop(key, None) if key is not None else None
@@ -473,7 +472,7 @@ class Filter:
             return kept
         except Exception as e:  # noqa: BLE001
             self._emit_capture_failure(e, "outlet (router choice)")
-            return kept if _is_router(model) else None
+            return None
 
     async def inlet(
         self,

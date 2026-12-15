@@ -928,6 +928,31 @@ def test_a_fault_in_the_keeping_reaches_neither_hook(half, monkeypatch, caplog):
     assert len([line for line in lines if "(router choice) failed (chat unaffected): RuntimeError" in line]) == (2 if half == "both" else 1)
 
 
+def test_a_fault_while_the_choice_is_taken_out_leaves_the_routers_id_and_relabels_nothing(caplog):
+    """Whatever fails in there, the answer is "not known": the router's id for
+    a router, and a reply of another model is its own."""
+
+    class Broken(dict):
+        def pop(self, *args):
+            raise RuntimeError("no dict")
+
+    f = _filter(Events())
+    f._router_choices = Broken({("user-1", "chat-1", "msg-2"): (BGW, "")})
+    meta = {"chat_id": "chat-1", "message_id": "msg-2", "model_id": "gw.model-b"}
+
+    async def go():
+        for model in (ROUTER, _record("gw.model-a")):
+            body = _body(OPENAI)
+            body["model"] = model["id"]
+            assert await f.outlet(body, __user__=USER, __metadata__=dict(meta), __model__=model) is body
+            await _settle(f)
+
+    with caplog.at_level(logging.WARNING, logger=mf.log.name):
+        asyncio.run(go())
+    assert [d["model"] for call in f._events.calls for d in call] == ["my-router", "gw.model-a"]
+    assert len([line for line in _lines(caplog) if ROUTER_LINE in line]) == 1
+
+
 def test_the_two_places_that_name_the_filters_version_agree():
     source = (ROOT / "pipe" / "metering_filter.py").read_text(encoding="utf-8")
     assert [line for line in source.splitlines() if line.startswith("version: ")] == [f"version: {mf.__filter_version__}"]
