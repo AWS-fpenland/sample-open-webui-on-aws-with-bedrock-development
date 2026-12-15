@@ -2078,22 +2078,39 @@ gateway made as this sample makes it (below).
   `store: true`: 200. A `GET` and a `DELETE` of the response through the
   gateway: 400 each time, and the interceptor was not called. Chat
   Completions on `bedrock-mantle` took `store: false` from one model of
-  each of nine providers. Not measured: a gateway with the metering module
-  (its interceptor's code leaves `store` as it is), and other Regions.
-- **Not covered by the default:** two parts of the sample send Responses
-  requests of their own, with no `store` and no person's text in them.
-  Each such request that a model answers is kept for the 30 days like any
-  other.
-  1. The metering module's served canary sends one Responses request an
-     hour; its input is the one word `canary`.
+  each of nine providers. Later the same day, for the two senders below:
+  each of the 64 models the catalog listed, on both Chat Completions
+  paths, with the refresher's request, was answered with the same status
+  with `store: false` as without it (46 models with 200 on a path); and
+  through a gateway with the metering module's interceptor, which writes
+  the request body again, the served canary's two requests were answered
+  200 with `store: false`, and the Responses one was then not there to
+  read back (404). Not measured: a metering deployment with a project
+  map, and other Regions.
+- **Not covered by the default:** the requests Open WebUI makes with
+  neither set of defaults ([What it does not reach](#bgw-store)). The two
+  parts of the sample that send requests of their own are not reached by
+  the default either, since they do not go through Open WebUI; each says
+  `store: false` itself, on Chat Completions and on Responses, so nothing
+  they send is kept this way. Neither sends a person's text.
+  1. The metering module's served canary, once an hour on each lane it is
+     given; its input is the one word `canary`.
   2. The scheduled model refresher, where it is turned on
-     (`ENABLE_MODEL_REFRESH=true`, off by default), sends at each run
-     (every 24 hours unless `MODEL_REFRESH_RATE_HOURS` says otherwise) one
-     request with the input `hi` to each model of the catalog on each of
-     the two Responses paths, straight to `bedrock-mantle` as the
-     refresher's own role and not through the gateway.
-     `scripts/probe-model-capabilities.py` sends the same requests, as
-     whoever runs it, each time it is run.
+     (`ENABLE_MODEL_REFRESH=true`, off by default), at each run (every 24
+     hours unless `MODEL_REFRESH_RATE_HOURS` says otherwise): one request
+     with the input `hi` to each model of the catalog on each path of the
+     two lanes, straight to `bedrock-mantle` as the refresher's own role
+     and not through the gateway. `scripts/probe-model-capabilities.py`
+     sends the same requests, as whoever runs it, each time it is run.
+
+  Their requests to Anthropic Messages have no `store` and keep nothing
+  this way. A deployment from before they said `store: false` sent the
+  Responses ones without it: each that a model answered is kept for its
+  30 days in the account that sent it (the deployment's, or for the
+  script the account of whoever ran it), in the Project the request ran
+  in. They stop being added when the stack is deployed, and the script
+  run, from this version; those already there go as in "A deployment
+  from before this default" above.
 
 Aurora keeps automated backups for 7 days, and the Redis node is not
 snapshotted, unless the deployment sets otherwise

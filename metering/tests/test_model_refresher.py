@@ -259,6 +259,34 @@ def test_probe_matrix_lists_what_answered_and_names_what_did_not(core, monkeypat
         core.CHAT_PATHS + core.RESP_PATHS + core.MSG_PATHS)
 
 
+def test_the_probes_of_the_two_openai_lanes_say_store_false(core, monkeypatch):
+    """Without the field Amazon Bedrock keeps each answered Responses probe for
+    30 days in the account that ran it. The Messages lane has no such field."""
+    bodies = {}
+
+    def request(method, url, data=None, headers=None, timeout=None):
+        bodies[url.split(".api.aws", 1)[1]] = json.loads(data)
+        return Response(200, {})
+
+    monkeypatch.setattr(core.requests, "get", lambda url, headers=None, timeout=None: Response(
+        200, {"data": [{"id": "m"}]}))
+    monkeypatch.setattr(core.requests, "request", request)
+
+    core.probe_matrix(REGION, creds=Creds(), max_workers=1)
+
+    hi = [{"role": "user", "content": "hi"}]
+    chat = {"model": "m", "messages": hi, "max_tokens": 1024, "store": False}
+    responses = {"model": "m", "input": hi, "max_output_tokens": 1024, "store": False}
+    assert bodies == {
+        "/v1/chat/completions": chat,
+        "/openai/v1/chat/completions": chat,
+        "/v1/responses": responses,
+        "/openai/v1/responses": responses,
+        "/anthropic/v1/messages": {
+            "model": "m", "anthropic_version": "bedrock-2023-05-31", "max_tokens": 1024, "messages": hi},
+    }
+
+
 def test_probe_matrix_fails_when_the_catalog_does(core, monkeypatch):
     monkeypatch.setattr(core.requests, "get", lambda url, headers=None, timeout=None: Response(500, {}))
     with pytest.raises(requests.exceptions.HTTPError):
