@@ -48,18 +48,21 @@ _ERROR_TYPE = re.compile(r"[a-z_]{1,40}")
 
 async def _messages_answer(resp, function: str):
     """The Messages answer of a 200, or None where the body is not one: not
-    JSON, or JSON with no `content` list. Then the body's first characters
-    go to the log. Read as text, so that no error of the HTTP client's,
-    whose text names the address the request went to, is the chat's error."""
+    JSON, or JSON with no `content` list of blocks. Then the body's first
+    characters go to the log. Read as text, so that no error of the HTTP
+    client's, whose text names the address the request went to, is the
+    chat's error. A body that does not come whole is the client's error as
+    before (its text names no address)."""
     try:
         text = await resp.text()
-    except Exception as e:
-        text = f"(the answer could not be read: {e.__class__.__name__})"
+    except ValueError as e:  # bytes that are not the charset the answer names
+        text = f"(the answer is not text: {e.__class__.__name__})"
     try:
         answer = json.loads(text)
     except (ValueError, TypeError, RecursionError):
         answer = None
-    if isinstance(answer, dict) and isinstance(answer.get("content"), list):
+    content = answer.get("content") if isinstance(answer, dict) else None
+    if isinstance(content, list) and all(isinstance(block, dict) for block in content):
         return answer
     log.warning("%s: the gateway answered 200 with no reply of the Messages API: %s", function, text[:_ANSWER_LOGGED])
     return None
@@ -410,8 +413,9 @@ class Pipe:
                 answer = await _messages_answer(resp, "gateway_anthropic")
                 if answer is None:
                     raise Exception(f"Claude gateway error 200: {_NO_REPLY}")
+                reply = self._openai_response(answer, model_id)
                 await session.close()
-                return self._openai_response(answer, model_id)
+                return reply
         except BaseException:
             # Every way out but a stream handed back, a cancelled chat too
             # (asyncio.CancelledError is no Exception).
@@ -436,12 +440,13 @@ class Pipe:
                         event = json.loads(line[5:].strip()) if line.startswith("data:") else None
                     except (ValueError, TypeError, RecursionError):
                         event = None
-                    if not isinstance(event, dict):
+                    # An event of the Messages API is an object with a `type`.
+                    if not (isinstance(event, dict) and isinstance(event.get("type"), str)):
                         if not events and len(start) < _ANSWER_LOGGED:
                             start += line[:_ANSWER_LOGGED] + " "
                         continue
                     events += 1
-                    etype = event.get("type", "")
+                    etype = event["type"]
 
                     if etype == "error":
                         # The text so far stays; then the function's own sentence.
@@ -504,7 +509,9 @@ class Pipe:
             finally:
                 # Also when the reader stops before the end (a chat stopped or
                 # cancelled): the answer is let go of, then the session.
-                resp.close()
-                await session.close()
+                try:
+                    resp.close()
+                finally:
+                    await session.close()
 
         return generate()

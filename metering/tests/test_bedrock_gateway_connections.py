@@ -1773,6 +1773,7 @@ NO_REPLY = [
     ["not", "an", "answer"],
     {"message": f"no model answered for {GATEWAY_ARN}"},  # JSON with no content
     {"content": "hi"},  # content that is no list of blocks
+    {"content": ["hi", 5]},
 ]
 
 
@@ -1811,6 +1812,8 @@ def test_a_long_200_that_is_no_reply_is_logged_in_part(function, caplog, name):
         [b"<html><body>503 Service Unavailable</body></html>\n"],
         [b'{"content": [{"type": "text", "text": "an answer that is whole where a stream was asked for"}]}\n'],
         [b"data: [DONE]\n", b"data: 5\n", b'data: "text"\n', b"\n"],
+        # Objects that are no event of the Messages API: none has a `type`.
+        [b'data: {"message": "Internal server error"}\n', b'data: {"type": 5}\n'],
         [],
     ],
 )

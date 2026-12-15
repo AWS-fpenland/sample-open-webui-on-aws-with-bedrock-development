@@ -1445,7 +1445,8 @@ list of names that would say. Two things follow:
   and name `the gateway`, and its log lines start `gateway_anthropic:`.
   - A gateway, or something in front of it, can answer 200 with what is
     not a reply of the Messages API: a page of HTML, JSON that ends
-    early, JSON with no `content` list, a stream with no event in it. The
+    early, JSON with no `content` list of blocks, a stream with no event
+    of the Messages API in it (an object with a `type`). The
     person reads `Bedrock Gateway error 200: the answer was not a reply
     of the Messages API.` and nothing of the answer or of the request's
     address, which holds the gateway's id and Region. The answer's first
@@ -1463,7 +1464,11 @@ list of names that would say. Two things follow:
   - A chat that is stopped or cancelled, before the gateway's first byte
     or inside a stream, leaves no session of the function open: the
     function closes the session and lets go of the answer on every way
-    out.
+    out of its own code. Two cases are not the function's to close. A
+    stream that Open WebUI was handed and never began to read is closed
+    when Python collects it, and aiohttp then writes a line that starts
+    `Unclosed` to the log. A stream that its reader stopped reading and
+    still holds stays open for as long as it is held.
 - **The `Bedrock Gateway: …` names depend on an internal of Open WebUI.**
   Open WebUI gives a function no request when it asks for its models, so
   the function takes the request, and with it the person, from the code

@@ -362,8 +362,9 @@ class Pipe(_BedrockMantlePipe):
                 answer = await _messages_answer(resp, BEDROCK_GATEWAY_FUNCTION)  # noqa: F821
                 if answer is None:
                     raise Exception(f"Bedrock Gateway error 200: {_NO_REPLY}")  # noqa: F821
+                reply = self._openai_response(answer, model_id)
                 await session.close()
-                return self._openai_response(answer, model_id)
+                return reply
         except BaseException:
             # Every way out but a stream handed back, a cancelled chat too
             # (asyncio.CancelledError is no Exception).
@@ -391,12 +392,13 @@ class Pipe(_BedrockMantlePipe):
                     event = json.loads(line[5:].strip()) if line.startswith("data:") else None  # noqa: F821
                 except (ValueError, TypeError, RecursionError):
                     event = None
-                if not isinstance(event, dict):
+                # An event of the Messages API is an object with a `type`.
+                if not (isinstance(event, dict) and isinstance(event.get("type"), str)):
                     if not events and len(start) < _ANSWER_LOGGED:  # noqa: F821
                         start += line[:_ANSWER_LOGGED] + " "  # noqa: F821
                     continue
                 events += 1
-                etype = event.get("type", "")
+                etype = event["type"]
 
                 if etype == "error":
                     # The text so far stays; then the function's own sentence.
@@ -450,5 +452,7 @@ class Pipe(_BedrockMantlePipe):
         finally:
             # Also when the reader stops before the end (a chat stopped or
             # cancelled): the answer is let go of, then the session.
-            resp.close()
-            await session.close()
+            try:
+                resp.close()
+            finally:
+                await session.close()
