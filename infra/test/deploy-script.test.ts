@@ -335,6 +335,52 @@ describe('deploy.sh ends at cdk deploy', () => {
     expect(r.calls.filter((c) => c.includes('describe-stacks'))).toEqual([]);
   });
 
+  test('--metering-detach deploys the step between metering on and off, and says what is left to do', () => {
+    const base = { config: { appHost: HOST, openWebuiImage: DIGEST } };
+    const flag = run({ ...base, args: ['--metering-detach'] });
+    expect(flag.status).toBe(0);
+    expect(deploys(flag)).toHaveLength(1);
+    expect(deploys(flag)[0]).toContain('-c metering=detach');
+    // Nothing of the module is built for it: the console belongs to a deploy with metering.
+    expect(flag.calls.filter((c) => /console|vite/.test(c))).toEqual([]);
+    // The two steps that follow, with the stack to delete and where its commands are.
+    expect(flag.out).toMatch(/step 2 of 3: delete OpenWebUI-Metering/);
+    expect(flag.out).toContain('docs/METERING.md');
+    expect(flag.out).toMatch(/step 3 of 3/);
+    // The redeploy command it prints is step 3: it does not repeat the option.
+    expect(flag.out).toMatch(/Redeploy/);
+    expect(flag.out).not.toMatch(/Redeploy.*--metering/);
+
+    const env = run({ ...base, env: 'METERING=detach\n' });
+    expect(env.status).toBe(0);
+    expect(deploys(env)[0]).toContain('-c metering=detach');
+
+    // The flag wins over the file, both ways.
+    const both = run({ ...base, args: ['--metering-detach'], env: 'METERING=on\n' });
+    expect(both.status).toBe(0);
+    expect(deploys(both)[0]).toContain('-c metering=detach');
+    expect(deploys(both)[0]).not.toContain('metering=on');
+
+    // A named environment: its own stack.
+    const dev = run({
+      args: ['--metering-detach', '--environment', 'dev'],
+      config: { devOpenWebuiImage: DIGEST }, compute: HOST, stubOutputs: outputs('OpenWebUI-Dev-'),
+    });
+    expect(dev.status).toBe(0);
+    expect(dev.out).toMatch(/step 2 of 3: delete OpenWebUI-Dev-Metering/);
+
+    // A plain deploy says nothing of the steps.
+    const plain = run(base);
+    expect(plain.status).toBe(0);
+    expect(deploys(plain)[0]).toContain('-c metering=off');
+    expect(plain.out).not.toMatch(/of 3/);
+
+    const wrong = run({ ...base, env: 'METERING=detatch\n' });
+    expect(wrong.status).not.toBe(0);
+    expect(wrong.out).toContain("(got 'detatch')");
+    expect(deploys(wrong)).toHaveLength(0);
+  });
+
   test('the web ACL is off unless --waf or WAF=on asks for it, and every deploy says which', () => {
     const base = { config: { appHost: HOST, openWebuiImage: DIGEST } };
     const off = run(base);

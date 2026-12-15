@@ -14,7 +14,8 @@
  * empty directory, against a stand-in for `aws` that keeps a set of stacks.
  * The stand-in cancels the deletion of a stack while another stack still reads
  * one of its exports, as CloudFormation does, and which stack reads which is
- * taken from the templates of the real application (two syntheses: with metering, and without). `npx`,
+ * taken from the templates of the real application (three syntheses: with metering, without, and
+ * with `metering=detach`, the step between the two). `npx`,
  * `npm` and `cdk` are stand-ins that fail: the section may not need them.
  */
 import { spawnSync } from 'child_process';
@@ -442,40 +443,187 @@ describe('the guide\'s Cleanup section', () => {
       .toEqual(['sts get-caller-identity']);
   });
 
-  test('the Metering stack alone: METERING.md says why neither order removes it, as the templates have it', () => {
-    const exportsOf = (templates: Record<string, Template>) => Object.values(templates)
-      .flatMap((t) => Object.values(t.Outputs ?? {})).map((o) => o.Export?.Name).filter((n) => typeof n === 'string');
-    const reads = [...JSON.stringify(withMetering['OpenWebUI-Metering']).matchAll(/"Fn::ImportValue":"([^"]+)"/g)].map((m) => m[1]);
-    // What the Metering stack reads and a deploy without metering no longer exports.
-    const gone = [...new Set(reads)].filter((name) => !exportsOf(withoutMetering).includes(name)).sort();
-    expect(gone).toEqual([
-      expect.stringMatching(/^OpenWebUI-Auth:ExportsOutputFnGetAttOpenWebUIUserPool\w+Arn\w+$/),
-      expect.stringMatching(/^OpenWebUI-Gateway:ExportsOutputRefMeteringCanaryClient\w+$/),
-    ]);
-    // And Compute reads the Metering stack: its deletion first is cancelled.
-    expect(readers['OpenWebUI-Metering']).toEqual(['OpenWebUI-Compute']);
-    expect(Object.keys(withoutMetering)).not.toContain('OpenWebUI-Metering');
-    const importsOf = (t: Template) => [...new Set([...JSON.stringify(t).matchAll(/"Fn::ImportValue":"([^"]+)"/g)].map((m) => m[1]))];
-    expect(importsOf(withMetering['OpenWebUI-Compute']).filter((name) => name.startsWith('OpenWebUI-Metering:')).sort()).toEqual([
-      expect.stringMatching(/^OpenWebUI-Metering:ExportsOutputRefMeteringBus\w+$/),
-      expect.stringMatching(/^OpenWebUI-Metering:ExportsOutputRefMeteringTable\w+$/),
-    ]);
-    // The order the text gives as the one CloudFormation would accept starts with Compute alone
-    // deployed without metering: all it then reads is exported by the stacks as they stand.
-    for (const name of importsOf(withoutMetering['OpenWebUI-Compute'])) expect(exportsOf(withMetering)).toContain(name);
-    // When this fails because the stacks no longer hold each other, the warning goes and the
-    // section gets the commands that remove the one stack.
-    const metering = fs.readFileSync(path.join(REPO, 'docs', 'METERING.md'), 'utf-8');
-    const dewire = /\n### De-wire the module\n([\s\S]*?)\n## /.exec(metering)?.[1] ?? '';
-    expect(dewire).toContain('that deploy does not complete');
-    expect(dewire).toContain('cannot be deleted first');
-    expect(dewire).toContain('as it is in use by OpenWebUI-Metering');
-    expect(dewire).toContain('as it is in use by OpenWebUI-Compute');
-    expect(dewire).toContain('the user pool\'s ARN from the Auth stack');
-    expect(dewire).toContain('app client from the Gateway stack');
-    expect(dewire).toContain('](AWS_DEPLOYMENT_GUIDE.md#cleanup)');
-    expect(dewire).toContain('does not delete the metering table');
-    // The loop of the section this sends to does delete Compute before Metering.
-    expect(/for name in ([^;]+); do/.exec(loop)![1]).toMatch(/^Compute Metering /);
+  describe('the Metering stack alone (METERING.md, "De-wire the module")', () => {
+    const METERING = fs.readFileSync(path.join(REPO, 'docs', 'METERING.md'), 'utf-8');
+    const DEWIRE = /\n### De-wire the module\n([\s\S]*?)\n## /.exec(METERING)?.[1] ?? '';
+    const DEWIRE_BLOCKS = [...DEWIRE.matchAll(/^( *)```bash\n([\s\S]*?)\n\1```$/gm)]
+      .map(([, indent, body]) => body.split('\n').map((line) => line.slice(indent.length)).join('\n'));
+    const exportsOf = (t: Template | undefined) => Object.values(t?.Outputs ?? {})
+      .map((o) => o.Export?.Name).filter((n): n is string => typeof n === 'string');
+    const importsOf = (t: Template | undefined) => [...new Set(
+      [...JSON.stringify(t ?? {}).matchAll(/"Fn::ImportValue":"([^"]+)"/g)].map((m) => m[1]))];
+    /** The order `cdk deploy --all` and the release pipeline both keep: a stack after the stacks it reads. */
+    const DEPLOY_ORDER = ['Network', 'Data', 'Auth', 'Gateway', 'Metering', 'Compute'].map((n) => `OpenWebUI-${n}`);
+
+    /**
+     * Deploys an application's stacks one by one onto a deployment, as CloudFormation
+     * decides each update: a stack may not import a name nobody exports, and may not
+     * stop exporting a name a deployed stack imports. It stops at the first stack that
+     * is refused, as `cdk deploy` does; the stacks before it keep their update.
+     */
+    function deploy(deployed: Record<string, Template>, app: Record<string, Template>):
+      { deployed: Record<string, Template>; stopped?: string } {
+      const now = { ...deployed };
+      for (const stack of DEPLOY_ORDER.filter((name) => app[name])) {
+        const published = Object.entries(now).flatMap(([name, t]) => (name === stack ? [] : exportsOf(t)));
+        for (const name of importsOf(app[stack])) {
+          if (!published.includes(name)) return { deployed: now, stopped: `${stack}: no export named ${name}` };
+        }
+        for (const name of exportsOf(now[stack]).filter((n) => !exportsOf(app[stack]).includes(n))) {
+          const reader = Object.keys(now).find((other) => other !== stack && importsOf(now[other]).includes(name));
+          if (reader) return { deployed: now, stopped: `${stack}: cannot delete export ${name} as it is in use by ${reader}` };
+        }
+        now[stack] = app[stack];
+      }
+      return { deployed: now };
+    }
+    const statuses = (deployed: Record<string, Template>) => Object.fromEntries(
+      Object.keys(deployed).map((name) => [name, 'UPDATE_COMPLETE']));
+
+    let detach: Record<string, Template>;
+    let deleteBlock: string;
+    beforeAll(() => {
+      const d = synthesize([...OFFLINE_ARGS, '-c', 'metering=detach']);
+      if (d.status !== 0) throw new Error(d.output);
+      detach = d.templates;
+      const found = DEWIRE_BLOCKS.filter((b) => b.includes('delete-stack'));
+      if (found.length !== 1) throw new Error(`expected one De-wire block with delete-stack, found ${found.length}`);
+      [deleteBlock] = found;
+    }, 240_000);
+
+    test('why an order is needed: a deploy without metering stops at Auth, and the stack is not deleted first', () => {
+      const reads = importsOf(withMetering['OpenWebUI-Metering']);
+      // What the Metering stack reads and a deploy without metering no longer exports.
+      const published = Object.values(withoutMetering).flatMap(exportsOf);
+      expect(reads.filter((name) => !published.includes(name)).sort()).toEqual([
+        expect.stringMatching(/^OpenWebUI-Auth:ExportsOutputFnGetAttOpenWebUIUserPool\w+Arn\w+$/),
+        expect.stringMatching(/^OpenWebUI-Gateway:ExportsOutputRefMeteringCanaryClient\w+$/),
+      ]);
+      expect(importsOf(withMetering['OpenWebUI-Compute']).filter((name) => name.startsWith('OpenWebUI-Metering:')).sort()).toEqual([
+        expect.stringMatching(/^OpenWebUI-Metering:ExportsOutputRefMeteringBus\w+$/),
+        expect.stringMatching(/^OpenWebUI-Metering:ExportsOutputRefMeteringTable\w+$/),
+      ]);
+      expect(Object.keys(withoutMetering)).not.toContain('OpenWebUI-Metering');
+
+      // Step 3 with no step 1: nothing is changed, the first stack with something to drop is refused.
+      const plain = deploy(withMetering, withoutMetering);
+      expect(plain.stopped).toMatch(/^OpenWebUI-Auth: cannot delete export OpenWebUI-Auth:ExportsOutputFnGetAttOpenWebUIUserPool\w+ as it is in use by OpenWebUI-Metering$/);
+      for (const name of ['Auth', 'Gateway', 'Metering', 'Compute'].map((n) => `OpenWebUI-${n}`)) {
+        expect(plain.deployed[name]).toBe(withMetering[name]);
+      }
+
+      // Step 2 with no step 1: the stack's name is typed, CloudFormation cancels the deletion.
+      const a = an(statuses(withMetering), readersOf(withMetering));
+      const r = a.run(deleteBlock, ['OpenWebUI-Metering']);
+      expect(deleted(r.calls)).toEqual(['OpenWebUI-Metering']);
+      expect(a.stacks()).toEqual(statuses(withMetering));
+      expect(r.out).toContain('we matched expected path: "UPDATE_COMPLETE" at least once');
+      // Run again, as the section says, the block's first command gives the reason the section quotes.
+      expect(a.run(deleteBlock).out).toMatch(/OpenWebUI-Metering\tUPDATE_COMPLETE\tDelete canceled\. Cannot delete export .* as it is in use by OpenWebUI-Compute\./);
+      expect(DEWIRE).toContain('as it is in use by OpenWebUI-Compute');
+      expect(DEWIRE).toContain('as it is in use by OpenWebUI-Metering');
+    });
+
+    test('metering=detach is a deploy without metering that keeps the two exports, and nothing else', () => {
+      expect(Object.keys(detach).sort()).toEqual(Object.keys(withoutMetering).sort());
+      for (const name of ['Network', 'Data', 'Compute'].map((n) => `OpenWebUI-${n}`)) {
+        expect(detach[name]).toEqual(withoutMetering[name]);
+      }
+      // The CDK's own record of the construct types in a stack; not a resource of the deployment.
+      const comparable = (t: Template) => {
+        const { CDKMetadata: _, ...resources } = (t.Resources ?? {}) as Record<string, unknown>;
+        return { ...t, Resources: resources };
+      };
+      const extra = (name: string, part: 'Resources' | 'Outputs') => {
+        const more = Object.keys((comparable(detach[name]) as Record<string, any>)[part] ?? {})
+          .filter((id) => !(id in ((comparable(withoutMetering[name]) as Record<string, any>)[part] ?? {})));
+        return more.sort();
+      };
+      const without = (name: string, ids: string[]) => {
+        const t = JSON.parse(JSON.stringify(comparable(detach[name]))) as Record<string, any>;
+        for (const id of ids) { delete t.Resources[id]; delete t.Outputs[id]; }
+        return t;
+      };
+
+      // Auth: one output more, the export the Metering stack reads, as a deploy with metering has it.
+      const authOutput = extra('OpenWebUI-Auth', 'Outputs');
+      expect(authOutput).toEqual([expect.stringMatching(/^ExportsOutputFnGetAttOpenWebUIUserPool\w+Arn\w+$/)]);
+      expect(extra('OpenWebUI-Auth', 'Resources')).toEqual([]);
+      expect(detach['OpenWebUI-Auth'].Outputs![authOutput[0]]).toEqual(withMetering['OpenWebUI-Auth'].Outputs![authOutput[0]]);
+      expect(without('OpenWebUI-Auth', authOutput)).toEqual(comparable(withoutMetering['OpenWebUI-Auth']));
+
+      // Gateway: the canaries' app client, unchanged (a changed one would be replaced, and its
+      // export with it), and its export.
+      const gatewayOutput = extra('OpenWebUI-Gateway', 'Outputs');
+      const gatewayResource = extra('OpenWebUI-Gateway', 'Resources');
+      expect(gatewayOutput).toEqual([expect.stringMatching(/^ExportsOutputRefMeteringCanaryClient\w+$/)]);
+      expect(gatewayResource).toEqual([expect.stringMatching(/^MeteringCanaryClient\w+$/)]);
+      expect(detach['OpenWebUI-Gateway'].Outputs![gatewayOutput[0]]).toEqual(withMetering['OpenWebUI-Gateway'].Outputs![gatewayOutput[0]]);
+      expect((detach['OpenWebUI-Gateway'].Resources as Record<string, unknown>)[gatewayResource[0]])
+        .toEqual((withMetering['OpenWebUI-Gateway'].Resources as Record<string, unknown>)[gatewayResource[0]]);
+      expect(without('OpenWebUI-Gateway', [...gatewayOutput, ...gatewayResource])).toEqual(comparable(withoutMetering['OpenWebUI-Gateway']));
+      // So nothing else of the stack names that client: the gateway does not admit it.
+    });
+
+    test('any other value of the setting is refused: a mistyped detach is not a deploy without metering', () => {
+      const wrong = synthesize([...OFFLINE_ARGS, '-c', 'metering=detatch']);
+      expect(wrong.status).not.toBe(0);
+      expect(wrong.output).toContain('metering must be on, off or detach, got "detatch"');
+    }, 240_000);
+
+    test('the three steps, in the section\'s order, take the module out and keep the deployment', () => {
+      // Step 1: every stack's update is accepted, and the Metering stack is not touched.
+      const one = deploy(withMetering, detach);
+      expect(one.stopped).toBeUndefined();
+      expect(one.deployed['OpenWebUI-Metering']).toBe(withMetering['OpenWebUI-Metering']);
+      expect(one.deployed['OpenWebUI-Compute']).toEqual(withoutMetering['OpenWebUI-Compute']);
+      // Nothing reads the Metering stack now, and it still reads the two exports.
+      const readersNow = readersOf(one.deployed);
+      expect(readersNow['OpenWebUI-Metering']).toBeUndefined();
+      expect(readersNow['OpenWebUI-Auth']).toContain('OpenWebUI-Metering');
+      expect(readersNow['OpenWebUI-Gateway']).toContain('OpenWebUI-Metering');
+      // Step 3 here, before step 2, is refused as the section says.
+      expect(deploy(one.deployed, withoutMetering).stopped).toMatch(/^OpenWebUI-Auth: cannot delete export .* as it is in use by OpenWebUI-Metering$/);
+
+      // Step 2: the section's block. Any other answer than the stack's name deletes nothing.
+      const a = an(statuses(one.deployed), readersNow);
+      for (const typed of [[], ['y'], ['OpenWebUI-Compute']]) {
+        expect(deleted(a.run(deleteBlock, typed).calls)).toEqual([]);
+        expect(a.stacks()).toEqual(statuses(one.deployed));
+      }
+      const r = a.run(deleteBlock, ['OpenWebUI-Metering']);
+      expect(r.out).toContain('Type OpenWebUI-Metering to delete it from account 111111111111 in YOUR_DEPLOYMENT_REGION: ');
+      expect(r.calls.map((c) => c.split(' ').slice(1, 4).join(' '))).toEqual([
+        'sts get-caller-identity --profile', 'cloudformation describe-stacks --profile',
+        'cloudformation delete-stack --profile', 'cloudformation wait stack-delete-complete',
+      ]);
+      const { 'OpenWebUI-Metering': gone, ...rest } = one.deployed;
+      expect(gone).toBeDefined();
+      expect(a.stacks()).toEqual(statuses(rest));
+
+      // Step 3: the plain deploy completes and leaves exactly a deployment without metering.
+      const three = deploy(rest, withoutMetering);
+      expect(three.stopped).toBeUndefined();
+      expect(three.deployed).toEqual(withoutMetering);
+    });
+
+    test('the section gives the three steps with the commands that were run here', () => {
+      expect(DEWIRE_BLOCKS.map((b) => b.split('\n')[0])).toEqual(['./deploy.sh --metering-detach', 'PROFILE=YOUR_PROFILE', './deploy.sh']);
+      expect(DEWIRE_BLOCKS[0]).toBe('./deploy.sh --metering-detach');
+      expect(DEWIRE_BLOCKS[2]).toBe('./deploy.sh');
+      expect(DEWIRE).toContain('`-c metering=detach`');
+      expect(DEWIRE).toContain('The stack is deleted only when you type its name.');
+      expect(DEWIRE.replace(/\s+/g, ' ')).toContain('does not delete the metering table');
+      expect(DEWIRE).toContain('](AWS_DEPLOYMENT_GUIDE.md#cleanup)');
+      // Until the three steps have run on a deployment of the application, the section says so.
+      expect(DEWIRE.replace(/\n> ?/g, ' ').replace(/\s+/g, ' ')).toContain('The order is measured on scratch stacks only');
+      // The warning this section had while no order removed the stack is gone.
+      expect(DEWIRE).not.toContain('[!WARNING]');
+      expect(DEWIRE).not.toContain('that deploy does not complete');
+      // The block calls nothing the Cleanup section does not name a permission for.
+      for (const call of [...deleteBlock.matchAll(/aws cloudformation (wait )?([a-z-]+)/g)].map((m) => m[2])) {
+        expect(SECTION).toContain(call);
+      }
+    });
   });
 });
