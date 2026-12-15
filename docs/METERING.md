@@ -1760,8 +1760,14 @@ Compute stack reads the event bus and the table from the Metering stack.
 CloudFormation deletes neither an export that a deployed stack reads nor a
 stack that publishes one.
 
-Take `METERING=on` out of `.env` first, and keep the other options the
-deployment uses (`--self-signup`, `--waf`, `--environment`) on both deploys.
+Take `METERING=on` out of `.env` first: `deploy.sh` stops at step 1 while
+the line is there, because the deploy of step 3 would read it. Both deploys
+keep every other option the deployment uses. The last deploy printed them as
+its "Redeploy" command: use that command without `--metering` and
+`--metering-mode` (`--profile`, `--region`, `--environment`, `--cpu`,
+`--memory`, `--self-signup`, `--waf` and `--no-gateway-group-check` stay; a
+deploy without `--waf` takes the web ACL off). The commands below show a
+deployment that uses none of them.
 
 1. **Deploy with `--metering-detach`** (`-c metering=detach` for a plain
    `cdk deploy`):
@@ -1781,8 +1787,9 @@ deployment uses (`--self-signup`, `--waf`, `--environment`) on both deploys.
    so both updates complete. The Metering stack is not touched. When the step
    ends nothing reads it any more.
 
-2. **Delete the Metering stack.** For a named environment the stack is
-   `OpenWebUI-Dev-Metering` or `OpenWebUI-Prod-Metering`:
+2. **Delete the Metering stack.** For a named environment, change the
+   `stack=` line to `OpenWebUI-Dev-Metering` or `OpenWebUI-Prod-Metering`;
+   the messages quoted below then name that environment's stacks:
 
    ```bash
    PROFILE=YOUR_PROFILE
@@ -1833,9 +1840,11 @@ deployment uses (`--self-signup`, `--waf`, `--environment`) on both deploys.
    stops there.
 
 Between step 1 and step 2 the Metering stack still stands and still bills.
-Its canaries can no longer call the gateway, so their alarms
-([Assurance and failure posture](#assurance-and-failure-posture)) go to `ALARM` and notify until the
-stack is deleted: do step 2 right after step 1. Inside step 1 the Gateway
+Its canaries fail at every run, because step 1 deleted the group they put
+their user in and the gateway no longer admits their app client, so their
+alarms ([Assurance and failure posture](#assurance-and-failure-posture)) go
+to `ALARM` and notify until the stack is deleted: do step 2 right after
+step 1. Inside step 1 the Gateway
 stack is updated before the Compute stack, so until the new tasks are running
 the old ones still carry the metering environment while the gateway no longer
 enforces a quota.

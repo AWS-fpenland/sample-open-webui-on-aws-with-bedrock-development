@@ -341,11 +341,15 @@ describe('deploy.sh ends at cdk deploy', () => {
     expect(flag.status).toBe(0);
     expect(deploys(flag)).toHaveLength(1);
     expect(deploys(flag)[0]).toContain('-c metering=detach');
-    // Nothing of the module is built for it: the console belongs to a deploy with metering.
-    expect(flag.calls.filter((c) => /console|vite/.test(c))).toEqual([]);
-    // The two steps that follow, with the stack to delete and where its commands are.
-    expect(flag.out).toMatch(/step 2 of 3: delete OpenWebUI-Metering/);
-    expect(flag.out).toContain('docs/METERING.md');
+    // Nothing of the module is built for it: npm runs what a deploy without metering runs.
+    const npm = (r: Run) => r.calls.filter((c) => c.startsWith('npm '));
+    expect(npm(flag)).toEqual(npm(run(base)));
+    expect(flag.out).not.toContain('Building metering admin console');
+    // (A deploy with metering does build it: here, where there is no console, it stops there.)
+    expect(run({ ...base, args: ['--metering'] }).out).toContain('Building metering admin console');
+    // The summary says which step this is, and the end names the two that follow.
+    expect(flag.out).toMatch(/Metering:.*detach: step 1 of 3/);
+    expect(flag.out).toMatch(/step 2 of 3: delete OpenWebUI-Metering \(docs\/METERING\.md/);
     expect(flag.out).toMatch(/step 3 of 3/);
     // The redeploy command it prints is step 3: it does not repeat the option.
     expect(flag.out).toMatch(/Redeploy/);
@@ -355,11 +359,16 @@ describe('deploy.sh ends at cdk deploy', () => {
     expect(env.status).toBe(0);
     expect(deploys(env)[0]).toContain('-c metering=detach');
 
-    // The flag wins over the file, both ways.
+    // METERING=on still in the file: the plain deploy of step 3 would wire the module again.
+    // The run stops before anything is deployed and says which line to take out.
     const both = run({ ...base, args: ['--metering-detach'], env: 'METERING=on\n' });
-    expect(both.status).toBe(0);
-    expect(deploys(both)[0]).toContain('-c metering=detach');
-    expect(deploys(both)[0]).not.toContain('metering=on');
+    expect(both.status).not.toBe(0);
+    expect(both.out).toContain('sets METERING=on, and this run takes the module out');
+    expect(deploys(both)).toHaveLength(0);
+    // The other way the flag wins over the file, as for every option.
+    const back = run({ ...base, args: ['--metering'], env: 'METERING=detach\n' });
+    expect(back.out).toContain('Building metering admin console');
+    expect(back.out).not.toContain('step 1 of 3');
 
     // A named environment: its own stack.
     const dev = run({
@@ -367,6 +376,8 @@ describe('deploy.sh ends at cdk deploy', () => {
       config: { devOpenWebuiImage: DIGEST }, compute: HOST, stubOutputs: outputs('OpenWebUI-Dev-'),
     });
     expect(dev.status).toBe(0);
+    expect(deploys(dev)[0]).toContain('-c metering=detach');
+    expect(deploys(dev)[0]).toContain('-c environment=dev');
     expect(dev.out).toMatch(/step 2 of 3: delete OpenWebUI-Dev-Metering/);
 
     // A plain deploy says nothing of the steps.

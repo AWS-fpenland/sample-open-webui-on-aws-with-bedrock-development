@@ -197,6 +197,7 @@ done
 # (ENVIRONMENT=dev there would otherwise choose the stacks).
 FLAGS_ONLY=" ENVIRONMENT APP_HOST IMAGE_LATEST ENV_FILE ENV_FILE_GIVEN ENV_FILE_IMAGE FORCE_CDK_BOOTSTRAP NETWORK_ONLY IGNORE_VPC_BPA "
 ENV_FILE_IMAGE=""
+ENV_FILE_METERING=""
 load_env_file() {
   if [[ -f "$ENV_FILE" ]]; then
     info "Loading configuration from $ENV_FILE"
@@ -210,6 +211,7 @@ load_env_file() {
       value=$(echo "$value" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")
       [[ "$FLAGS_ONLY" == *" $key "* ]] && continue
       [[ "$key" == "OPEN_WEBUI_IMAGE" ]] && ENV_FILE_IMAGE="$value"
+      [[ "$key" == "METERING" ]] && ENV_FILE_METERING="$value"
       # CLI flags win over .env for the variables they set
       [[ " $CLI_SET " == *" $key "* ]] && continue
       export "$key=$value" 2>/dev/null || true
@@ -234,6 +236,14 @@ load_env_file
 AWS_PROFILE="${AWS_PROFILE:-${AWS_DEPLOY_PROFILE:-}}"
 AWS_REGION="${AWS_REGION:-${BEDROCK_REGION:-us-east-1}}"
 METERING="${METERING:-off}"
+# The deploy after --metering-detach names no metering option: with METERING=on
+# still in the file it would wire the module again, onto a deployment whose
+# Metering stack has just been deleted.
+if [[ "$METERING" == "detach" && "$ENV_FILE_METERING" == "on" ]]; then
+  err "$ENV_FILE sets METERING=on, and this run takes the module out (--metering-detach)."
+  err "Take that line out of the file first: the deploy that ends the three steps reads it."
+  exit 1
+fi
 METERING_MODE="${METERING_MODE:-enforce}"
 METERING_GSI_PHASE="${METERING_GSI_PHASE:-}"
 SELF_SIGNUP="${SELF_SIGNUP:-off}"
