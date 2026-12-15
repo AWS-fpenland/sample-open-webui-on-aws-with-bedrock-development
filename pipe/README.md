@@ -16,7 +16,7 @@ source.
 | [`metering_filter.py`](metering_filter.py) | `--metering` | Global inlet/outlet filter: soft-limit snapshot and fail-soft emission of persisted normalized usage to EventBridge. |
 | [`metering_seed.py`](metering_seed.py) | `--metering` | Idempotently installs/refreshes the metering filter while preserving operator valve state. |
 | [`bedrock_gateway_anthropic_pipe.py`](bedrock_gateway_anthropic_pipe.py) | `bedrockGatewayId` | The part of the function `bedrock_gateway_anthropic` that is its own; the seeder installs the Claude pipe's source with this file after it. Lists and serves an Amazon Bedrock Gateway's Anthropic address with the signed-in person's token; never the task role. A person the gateway refused reads a sentence without the gateway's ARN; the gateway's answer goes to the log. |
-| [`bedrock_gateway_seed.py`](bedrock_gateway_seed.py) | `bedrockGatewayId` | Idempotently installs that function and the native `bgw` connection (Responses API, held to it at every start), after `seed.py`'s connections are there. Touches no other row. See [the deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md#connections-for-an-amazon-bedrock-gateway). |
+| [`bedrock_gateway_seed.py`](bedrock_gateway_seed.py) | `bedrockGatewayId` | Idempotently installs that function and the native `bgw` connection (Responses API, held to it at every start), after `seed.py`'s connections are there. Adds `store: false` to Open WebUI's default request parameters where they do not name it (the Responses API keeps a request for 30 days without it). Touches no other row. See [the deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md#connections-for-an-amazon-bedrock-gateway). |
 
 ## Container-start behavior
 

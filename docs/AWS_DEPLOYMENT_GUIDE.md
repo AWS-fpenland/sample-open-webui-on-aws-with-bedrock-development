@@ -1033,8 +1033,10 @@ Opt-in, off by default. For a deployment whose operator already has an
 [Amazon Bedrock Gateway](https://docs.aws.amazon.com/bedrock/latest/userguide/gateway.html),
 this adds connections for it **beside** the ones the sample seeds (`gw`,
 `gwr` and the Claude pipe, which go through the sample's own AgentCore
-gateway). Nothing present is changed or removed, and without the setting no
-template and no seeded row differs from a deployment that never had it.
+gateway). Nothing present is removed, and one thing present is added to:
+Open WebUI's default request parameters get `store: false`
+([below](#bgw-store)). Without the setting no template and no seeded row
+differs from a deployment that never had it.
 
 Two settings, given like the data layer's: keys of
 `infra/deploy.config.json` (`devBedrockGatewayId`, `prodBedrockGatewayId`
@@ -1065,7 +1067,8 @@ https://bedrock-runtime.<region>.amazonaws.com/gateway/<id>/anthropic
 
 **What the deployment gets.** At the next start of the task, a seeder of its
 own (`pipe/bedrock_gateway_seed.py`, log lines that start with
-`bedrock-gateway-connections-seeder:`) adds two things to Open WebUI:
+`bedrock-gateway-connections-seeder:`) adds two things to Open WebUI, and
+`store: false` to its default request parameters:
 
 | Added | In Open WebUI | Calls |
 |---|---|---|
@@ -1170,6 +1173,62 @@ list of names that would say. Two things follow:
   a group, an e-mail address) and where its request records go is the
   owner's choice, in the gateway's policy and logging settings; it is not
   this deployment's.
+- <a id="bgw-store"></a>**The Responses lane keeps a chat for 30 days
+  unless the request says not to.** This is what AWS's pages say of the
+  Responses API on Amazon Bedrock
+  ([How the Responses API stores conversation state](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html),
+  [Data retention](https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html)):
+  - **What is kept, how long, where.** `store` is `true` by default. Amazon
+    Bedrock then keeps the response, its input and its output, for 30 days,
+    in the calling AWS account's Project, where it can be read back by its
+    id (`GET /openai/v1/responses/{id}` on `bedrock-runtime`). For a chat
+    through `bgw` the input is the whole conversation so far.
+  - **The two ways it is stopped.** `store: false` on each request; or the
+    account's data retention mode set to `none`, which is the gateway
+    owner's to set, in the gateway's account and Region. The second is the
+    complete one: the Data retention page says that `store: false` does not
+    promise that nothing is retained (some models keep data for abuse
+    detection, not readable by id), and that mode `none` makes a model
+    that requires retention unavailable.
+  - **What the sample does.** The seeder writes `store: false` as a custom
+    parameter into Open WebUI's two sets of default request parameters:
+    the one for chats (the configuration key `models.default_params`) and
+    the one for the requests Open WebUI makes itself, such as titles, tags
+    and follow-ups (`system_model.params`). Open WebUI sends the whole
+    conversation at each turn (the sample does not set
+    `ENABLE_RESPONSES_API_STATEFUL`; do not set it with `store: false`), so
+    the kept copy serves nothing. A connection has no setting for a field
+    of the request body (Open WebUI v0.14.0, `routers/openai.py`), so the
+    defaults are the one place the sample can say it without a function or
+    a list of models, and they are not `bgw`'s alone: **every model of
+    every connection of the deployment gets `store: false`**, `gw` and
+    `gwr` too. For `gwr`, the sample's own Responses lane, it stops the
+    same keeping. Amazon Bedrock's Chat Completions accepted the field on
+    both of its endpoints (one model, 2026-12-15). The functions send
+    named fields only, so it does not reach Anthropic Messages, which has
+    no `store` and keeps nothing this way.
+  - **Your own value stays.** The seeder adds `store` only where a set of
+    defaults does not name it, and puts it back at the next start where it
+    was taken out. To keep the stored responses, give `store` the value
+    `true` there. Where a provider of your own refuses a field it does not
+    know, give it the value `null`: Open WebUI then sends none, and the
+    seeder leaves it. A model's own parameters and a person's chat controls
+    go over the defaults.
+  - **What it does not reach** (read in Open WebUI's code at v0.14.0):
+    the requests Open WebUI makes with neither set of defaults (among
+    them memory, tool search, the emoji for a call, and the tool-choosing
+    prompt of `legacy` function calling), and a call to Open WebUI's own
+    OpenAI-compatible API by an API key. One side effect: with any
+    parameter in `system_model.params`, Open WebUI no longer adds its own
+    limit of 1,000 tokens to a title request.
+  - **Not measured.** AWS's pages speak of Amazon Bedrock's own endpoints.
+    Whether a gateway's OpenAI address keeps a response as they describe,
+    in which account's Project (expect the gateway owner's), and whose
+    token can read one back by its id, the sample has not measured against
+    a gateway. Until the gateway's owner has, treat a chat through `bgw`
+    as kept for 30 days in the owner's account wherever a request went
+    without `store: false`, and set the retention mode where none may be
+    kept.
 - **`gatewayGroupCheck` does not apply.** That check is the sample's own
   gateway's ([Review registration and groups](#4-review-registration-and-groups)).
   Who may call the Bedrock Gateway is decided by that gateway's authorizer
@@ -1273,6 +1332,9 @@ rows stay in Open WebUI's database, as rows of the other seeders do:
   administrator deletes it in **Admin Panel → Settings → Connections**.
 - The function `bedrock_gateway_anthropic` stays and lists nothing, because
   its address is gone; delete it in **Admin Panel → Functions**.
+- `store: false` stays in the default request parameters, for every model
+  of the deployment, and nothing puts it back once you take it out. Leave
+  it while the `bgw` connection is there.
 
 What stops the calls whatever the deployment's state: the gateway's owner
 activates a policy version whose authorizer no longer admits the
@@ -1286,8 +1348,10 @@ seconds after a new one was activated. Allow a few minutes, and check with
 a request of your own.
 
 **Which rows are the seeder's.** The function with that id, and a connection
-whose prefix is `bgw` **and** whose address has the shape above. It writes
-no other row. If a connection with the prefix `bgw` exists and its address
+whose prefix is `bgw` **and** whose address has the shape above; and the one
+key `store` in the two sets of default request parameters
+([above](#bgw-store)), which it does not write where it leaves the
+connection alone. It writes no other row and no other default. If a connection with the prefix `bgw` exists and its address
 is something else, the seeder leaves it alone, adds none, and says so in the
 log; rename that connection's prefix and start the task again. The seeder
 adds its connection after the base seeder has added `gw` and `gwr`, so on a
