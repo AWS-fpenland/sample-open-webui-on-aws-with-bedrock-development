@@ -1166,8 +1166,8 @@ list of names that would say. Two things follow:
   ([Usage capture and settlement](METERING.md#usage-capture-and-settlement)
   says where it does not). From filter 1.6.0 a call through a router that
   is not made from a chat is no longer one of those. What is left is a
-  reply whose usage reaches a task that never took a request for that
-  workspace model through a router: it is sent under the workspace
+  reply whose usage reaches a task that took no request for that
+  workspace model through a router in the hour before: it is sent under the workspace
   model's id and stored as an unpriced record at USD 0, with its tokens
   and one request on the person's counter and the alarm
   `open-webui-metering-unpriced-model`. The same

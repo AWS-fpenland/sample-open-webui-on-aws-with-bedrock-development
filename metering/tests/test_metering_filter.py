@@ -581,11 +581,12 @@ async def _call(handler, body, extra_params):
 
 
 async def _turn(f, model, chosen=None, *, chat_id="chat-1", message_id="msg-2", user=USER, between=None, outlet=True,
-                names_the_called=True):  # fmt: skip
+                names_the_called=True, inlet_record=...):  # fmt: skip
     """One chat turn's filter calls. `model` is the record the person picked;
     `chosen` is the record a router passes the chat to. `between` runs after
     the inlet, where the model is called. `names_the_called=False` is an Open
-    WebUI whose metadata does not name the model it called."""
+    WebUI whose metadata does not name the model it called; `inlet_record`
+    is one whose inlet is handed another record than the called model's."""
     metadata = {"user_id": user.get("id"), "chat_id": chat_id, "message_id": message_id, "filter_ids": [],
                 "model_id": model["id"]}  # fmt: skip
     form_data = {"model": model["id"], "messages": [{"role": "user", "content": "THE PROMPT TEXT"}]}
@@ -597,7 +598,7 @@ async def _turn(f, model, chosen=None, *, chat_id="chat-1", message_id="msg-2", 
         metadata["strategy"] = "default"
     extra = {"__event_emitter__": None, "__event_call__": None, "__user__": user, "__metadata__": metadata,
              "__oauth_token__": None, "__request__": object(), "__chat_id__": chat_id, "__message_id__": message_id}  # fmt: skip
-    assert await _call(f.inlet, form_data, {**extra, "__model__": called}) is form_data
+    assert await _call(f.inlet, form_data, {**extra, "__model__": called if inlet_record is ... else inlet_record}) is form_data
     metadata.pop("selected_model_id", None)  # the stricter of the two (above)
     metadata.pop("strategy", None)
     metadata["model_id"] = called["id"]  # process_chat_payload, after the inlet filters
@@ -750,10 +751,71 @@ def test_the_base_of_a_chosen_model_is_the_last_one_an_inlet_read(caplog):
     read(_record("my-assistant"))  # and a model of that id with no base: known, so no line
     (detail,), lines = _outlet_alone(f, "my-assistant", caplog)
     assert detail["model"] == "my-assistant" and "workspace_model" not in detail and lines == []
-    assert f._router_bases == {"my-assistant": ""}
+    assert _bases(f) == {"my-assistant": ""}
     # a record that is not the chosen model's says nothing of it
     asyncio.run(f.inlet({}, __user__=USER, __metadata__={"selected_model_id": "other"}, __model__=_record("my-assistant", base_model_id="gw.model-c")))
-    assert f._router_bases == {"my-assistant": ""}
+    assert _bases(f) == {"my-assistant": ""}
+
+
+def _bases(f):
+    return {model: reading[0] for model, reading in f._router_bases.items()}
+
+
+@pytest.mark.parametrize("handed", [None, {}, _record("another-model", base_model_id="gw.model-c"), ROUTER])
+def test_an_inlet_not_handed_the_chosen_models_record_leaves_its_base_unknown(caplog, handed):
+    """Open WebUI v0.14.0 hands the inlet the chosen model's record. Where a
+    release does not, the reply is not taken for a model without a base."""
+
+    def turn(f):
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=mf.log.name):
+            asyncio.run(_turn(f, ROUTER, _record("my-assistant", base_model_id="gw.model-a"), inlet_record=handed))
+        sent, f._events.calls[:] = [d for call in f._events.calls for d in call], []
+        return sent, _lines(caplog)
+
+    f = _filter(Events())
+    (detail,), lines = turn(f)
+    assert detail["model"] == "my-assistant" and "workspace_model" not in detail
+    assert len(lines) == 1 and BASE_LINE in lines[0]
+    assert f._router_bases == {} and f._router_choices == {}
+    # an earlier inlet of the task that was handed it is then what is known
+    asyncio.run(_turn(f, ROUTER, _record("my-assistant", base_model_id="gw.model-a"), message_id=None, chat_id="", outlet=False))
+    (detail,), lines = turn(f)
+    assert (detail["model"], detail["workspace_model"], lines) == ("gw.model-a", "my-assistant", [])
+
+
+def test_a_base_read_longer_ago_than_its_age_is_not_charged_on(caplog, monkeypatch):
+    """A workspace model can be given another base model. Without a reading
+    of this call's own the reply goes under its own id, with the line."""
+    f = _filter(Events())
+    asyncio.run(_turn(f, ROUTER, _record("my-assistant", base_model_id="gw.model-a"), message_id=None, chat_id="", outlet=False))
+    asyncio.run(_turn(f, ROUTER, _record("on-the-gateway", base_model_id=BGW), message_id=None, chat_id="", outlet=False))
+    clock = mf.time.monotonic()
+    monkeypatch.setattr(mf.time, "monotonic", lambda: clock + mf.ROUTER_BASE_AGE_SECONDS - 1)
+    assert _outlet_alone(f, "my-assistant", caplog)[0][0]["model"] == "gw.model-a"
+    assert _outlet_alone(f, "on-the-gateway", caplog) == ([], [])
+    monkeypatch.setattr(mf.time, "monotonic", lambda: clock + mf.ROUTER_BASE_AGE_SECONDS + 1)
+    for model in ("my-assistant", "on-the-gateway"):
+        (detail,), lines = _outlet_alone(f, model, caplog)
+        assert detail["model"] == model and "workspace_model" not in detail
+        assert len(lines) == 1 and BASE_LINE in lines[0]
+    # the same call's inlet reads it again
+    assert _turn_models(ROUTER, _record("my-assistant", base_model_id="gw.model-a"), f, message_id=None, chat_id="") == ["gw.model-a"]
+
+
+def test_a_fault_in_the_kept_bases_stops_neither_hook(caplog):
+    f = _filter(Events())
+    f._router_bases = None  # anything the code does with it raises
+    with caplog.at_level(logging.DEBUG, logger=mf.log.name):
+        sent = _turn_models(ROUTER, _record("my-assistant", base_model_id="gw.model-a"), f, message_id=None, chat_id="")
+    assert sent == ["my-router"]  # as a reply whose choice the outlet was not given
+    assert any(ROUTER_LINE in line for line in _lines(caplog))
+
+
+@pytest.mark.parametrize("blank", [" ", "\t", "  \n"])
+def test_a_base_that_is_blank_is_no_base(blank):
+    (detail,) = _sent("my-assistant", model=_record("my-assistant", base_model_id=blank))
+    assert detail["model"] == "my-assistant" and "workspace_model" not in detail
 
 
 def test_a_turn_that_is_no_routers_keeps_no_base(caplog):
@@ -767,7 +829,7 @@ def test_the_kept_bases_have_an_end_and_the_oldest_goes_first(caplog, monkeypatc
     f = _filter(Events())
     for n in (0, 1, 0, 2):  # 0 is read again, so 1 is the oldest
         asyncio.run(_turn(f, ROUTER, _record(f"assistant-{n}", base_model_id=f"gw.model-{n}"), message_id=None, outlet=False))
-    assert f._router_bases == {"assistant-0": "gw.model-0", "assistant-2": "gw.model-2"}
+    assert _bases(f) == {"assistant-0": "gw.model-0", "assistant-2": "gw.model-2"}
     sent, lines = _outlet_alone(f, "assistant-1", caplog)
     assert [d["model"] for d in sent] == ["assistant-1"] and len(lines) == 1 and BASE_LINE in lines[0]
 
@@ -930,7 +992,7 @@ def test_the_record_at_the_inlet_is_read_only_where_it_is_the_chosen_models():
             await f.inlet({"model": "gw.model-a"}, __user__=USER, __metadata__=meta, __model__=record)
 
     asyncio.run(go())
-    assert set(f._router_choices.values()) == {("gw.model-a", "")}
+    assert set(f._router_choices.values()) == {("gw.model-a", None)}  # None: not read
 
 
 @pytest.mark.parametrize(
@@ -1040,7 +1102,7 @@ def test_a_turn_without_a_chat_id_is_kept_under_an_empty_one_and_a_turn_run_agai
         meta = {"message_id": message_id, "selected_model_id": "gw.model-a"} | ({"chat_id": chat_id} if chat_id else {})
         f._keep_router_choice(USER, meta, None)
     assert list(f._router_choices) == [("user-1", "chat-1", "msg-2"), ("user-1", "", "msg-1")]
-    assert f._router_choice(USER, {"chat_id": "", "message_id": "msg-1"}, ROUTER) == ("gw.model-a", "")
+    assert f._router_choice(USER, {"chat_id": "", "message_id": "msg-1"}, ROUTER) == ("gw.model-a", None)
 
 
 @pytest.mark.parametrize("half", ["inlet", "outlet", "both"])

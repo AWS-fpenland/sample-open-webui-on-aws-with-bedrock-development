@@ -206,7 +206,7 @@ def _base_model_id(model) -> str:
     record. Raises nothing."""
     info = model.get("info") if isinstance(model, dict) else None
     base = info.get("base_model_id") if isinstance(info, dict) else None
-    return base if isinstance(base, str) else ""
+    return base if isinstance(base, str) and base.strip() else ""
 
 
 def _around_the_module(model_id, model=None) -> bool:
@@ -240,8 +240,10 @@ ROUTER_CALLED_KEY = "model_id"
 # the last inlet that was handed its record read it: "" for a model that has
 # none. It serves a reply that has no turn to keep its choice under (a call
 # that is not a chat's, with no message id): the inlet of the same call wrote
-# it. Past this many ids the oldest goes.
+# it. Past this many ids the oldest goes, and a reading older than
+# ROUTER_BASE_AGE_SECONDS is not used: the model may have another base by then.
 ROUTER_BASES_KEPT = 4096
+ROUTER_BASE_AGE_SECONDS = 3600
 # Longest id sent as `workspace_model`: a name a person chose, not a price key.
 WORKSPACE_MODEL_ID_MAX = 256
 # Choices kept between an inlet and its outlet. A turn whose outlet does not
@@ -337,12 +339,14 @@ class Filter:
         self._ddb = None
         self._warned_at: dict[str, float] = {}
         # A router's choice, from the inlet to the outlet of the same turn:
-        # _turn_key -> (the chosen model's id, its base model's id or "").
+        # _turn_key -> (the chosen model's id, its base model's id, "" where
+        # it has none, None where the inlet was not given its record).
         # Read and written on the event loop only.
         self._router_choices: dict[tuple, tuple] = {}
-        # The base model of a model a router chose: its id -> its base
-        # model's id or "" (ROUTER_BASES_KEPT). The event loop only.
-        self._router_bases: dict[str, str] = {}
+        # The base model of a model a router chose: its id -> (its base
+        # model's id or "", time.monotonic() of the reading); ROUTER_BASES_KEPT.
+        # The event loop only.
+        self._router_bases: dict[str, tuple] = {}
         self._usage_scope = None  # read once, at the first usage event
         self._snapshot_retry_at = 0.0
         # Strong references: the event loop holds a task only weakly.
@@ -464,11 +468,12 @@ class Filter:
                 return
             # The record is the chosen model's only when it says so itself.
             its_record = isinstance(model, dict) and model.get("id") == chosen
-            base = _base_model_id(model) if its_record else ""
+            # None: this inlet was not given the chosen model's record.
+            base = _base_model_id(model) if its_record else None
             if its_record:
                 # By the model's id, for a call with no turn to keep it under.
                 self._router_bases.pop(chosen, None)  # the newest reading is the last to go
-                self._router_bases[chosen] = base
+                self._router_bases[chosen] = (base, time.monotonic())
                 while len(self._router_bases) > ROUTER_BASES_KEPT:
                     del self._router_bases[next(iter(self._router_bases))]
             key = _turn_key(user, meta)
@@ -481,12 +486,24 @@ class Filter:
         except Exception as e:  # noqa: BLE001
             self._emit_capture_failure(e, "inlet (router choice)")
 
+    def _router_base(self, chosen):
+        """The base model an inlet of this task last read for a model a
+        router chose ("" where it has none). None where none did, or longer
+        ago than ROUTER_BASE_AGE_SECONDS: a workspace model can be given
+        another base model, and an old reading is not charged on."""
+        reading = self._router_bases.get(chosen)
+        if not reading or time.monotonic() - reading[1] > ROUTER_BASE_AGE_SECONDS:
+            return None
+        return reading[0]
+
     def _router_choice(self, user, meta, model):
         """For the outlet of a reply through a router: the id of the model
-        that was called and its base model's ("" where it has none, None where
-        no inlet kept the model's record, for the turn or under its id), or None where neither the metadata nor the inlet says
-        which it was. What the inlet kept is taken out either way. None for
-        a record that is no router's. Raises nothing."""
+        that was called and its base model's: "" where it has none, None
+        where no inlet of this task read the model's record, for the turn or
+        under its id within ROUTER_BASE_AGE_SECONDS. None in place of the
+        pair where neither the metadata nor the inlet says which model it
+        was, and for a record that is no router's. What the inlet kept for
+        the turn is taken out either way. Raises nothing."""
         try:
             key = _turn_key(user, meta)
             kept = self._router_choices.pop(key, None) if key is not None else None
@@ -496,10 +513,11 @@ class Filter:
             if isinstance(called, str) and called and called != model.get("id"):
                 # The metadata is this reply's own. What was kept adds the
                 # base model only where it is of the same model.
-                if kept and kept[0] == called:
+                if kept and kept[0] == called and kept[1] is not None:
                     return kept
-                # None: no inlet of this task read the model's record.
-                return (called, self._router_bases.get(called))
+                return (called, self._router_base(called))
+            if kept and kept[1] is None:
+                return (kept[0], self._router_base(kept[0]))
             return kept
         except Exception as e:  # noqa: BLE001
             self._emit_capture_failure(e, "outlet (router choice)")

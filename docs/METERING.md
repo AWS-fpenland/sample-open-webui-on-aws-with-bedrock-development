@@ -403,7 +403,7 @@ WebUI filter with two fail-soft hooks:
 
 - **inlet:** reads the user's counter for a rate-limited soft-limit warning
   and, from filter 1.5.0, keeps a router model's choice for the outlet
-  (below);
+  (below; from 1.6.0 also the chosen model's base model, by its id);
 - **outlet:** reads normalized usage persisted on the latest assistant message
   and emits one EventBridge usage event. From filter 1.4.0 it emits none for
   a reply through the opt-in
@@ -443,18 +443,27 @@ WebUI filter with two fail-soft hooks:
   `selected_model_id`), which keeps the two in the task's memory for the
   outlet: up to 4,096 turns at once, the oldest dropped first. From filter
   1.6.0 the inlet also keeps each chosen model's base model under the
-  chosen model's id (up to 4,096 ids, the oldest dropped first), which
+  chosen model's id (up to 4,096 ids, the oldest dropped first, each
+  used for an hour after it was read, since a workspace model can be given
+  another base model), which
   serves a call with no message id (one not made from a chat), a turn
   whose choice was dropped and a reply for which another model was kept
   than the one its metadata names. A workspace model a router chose is so
   sent under its base model, with `workspace_model`, and not at all where
   the base is on a Bedrock Gateway connection. Where no inlet of the task
-  read the chosen model's record (a reply whose usage reaches a task
-  other than the one that took the request, or an id dropped from the
-  4,096), the reply is judged by the id alone and sent under it, with one
+  read the chosen model's record within the hour (a reply whose usage
+  reaches a task other than the one that took the request, an id dropped
+  from the 4,096, or an Open WebUI whose inlet is not handed that record),
+  the reply is judged by the id alone and sent under it, with one
   warning line (`a reply through a router model whose chosen model's
   record no inlet of this task kept`): a workspace model is then an
   unpriced record under its own id, on a Bedrock Gateway connection too.
+  A reply that reaches another task than the one that took its request
+  within the hour after that task read the model, and after the model was
+  given another base model, is sent under the base that task read.
+  A workspace model whose base model is itself a workspace model or a
+  router is sent under that base's id, one step and no further; whether
+  Open WebUI serves such a model was not run.
   Where neither the metadata nor
   the inlet names the model, an Open WebUI that no longer gives it under
   these names, the event is sent under the router's id with one warning
@@ -484,7 +493,8 @@ METERING_USAGE_DROP {"attempts":4,"detail":{...},"reason":"InternalFailure"}
 ```
 
 `detail` is the event's detail as it was sent: the user's subject and Open
-WebUI ids, group names, the model, the chat, message and response ids, the
+WebUI ids, group names, the model, for a workspace model its id
+(`workspace_model`, a name its maker chose), the chat, message and response ids, the
 token counts, their `usage_scope` and the event time. It holds no prompt, no reply and no email
 address. `reason` is an error code or class name, never a message; `Backlog`
 means 200 sends were already waiting, `Deadline` that a send waited for
@@ -571,6 +581,9 @@ The ledger row keeps the whole input in `tokens_in`, the reads in
 `tokens_cached` and the writes in `tokens_cache_write`, with `rate_in`,
 `rate_out` and, for a count the row charged, `rate_cache_read` and
 `rate_cache_write`. The monthly counter's input count stays the whole input.
+A reply through a workspace model has the workspace model's id on its row as
+`workspace_model` (filter 1.6.0 and later); every other row has no such
+attribute.
 
 An event whose reads and writes together exceed its input cannot be split.
 Its whole input is charged at the `input` rate, its row holds no cache count,
