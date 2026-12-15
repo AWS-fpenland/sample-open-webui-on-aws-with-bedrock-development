@@ -1167,14 +1167,21 @@ list of names that would say. Two things follow:
   models is known as such only where the filter kept its record for the
   reply
   ([Usage capture and settlement](METERING.md#usage-capture-and-settlement)
-  says where it does not). A call through a router that is not made from
-  a chat is one of those: its reply is sent under the workspace model's id
-  and stored as an unpriced record at USD 0, with its tokens and one
-  request on the person's counter and the alarm
-  `open-webui-metering-unpriced-model`. Keep such a workspace model out of
-  the routes of a router that is called so while metering is on. The same
+  says where it does not). From filter 1.6.0 a call through a router that
+  is not made from a chat is no longer one of those. What is left is a
+  reply whose usage reaches a task that took no request for that
+  workspace model through a router in the hour before: it is sent under the workspace
+  model's id and stored as an unpriced record at USD 0, with its tokens
+  and one request on the person's counter and the alarm
+  `open-webui-metering-unpriced-model`. The same
   record, under the router's id, is what a reply leaves where Open WebUI
   does not tell the filter which model was called.
+  A workspace model on one of the sample's own models is the other way
+  round: from filter 1.6.0 its reply is recorded under its base model, at
+  that model's price
+  ([Usage capture and settlement](METERING.md#usage-capture-and-settlement));
+  before 1.6.0 it was an unpriced record at USD 0 under the workspace
+  model's id, and the person's dollar limit did not count it.
   Filter 1.4.0 sent every reply through a router so.
   A deployment whose tasks still run a filter before 1.4.0 (1.3.0 or
   earlier; [the seeder's log line](METERING.md#usage-capture-and-settlement)

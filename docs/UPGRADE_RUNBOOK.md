@@ -119,6 +119,9 @@ explicit attention:
   model that was called, `selected_model_id` and the chosen model's record
   given to the inlet, and the inlet and outlet of one turn running in one
   process);
+- what the metering filter reads for a workspace model: `info.base_model_id`
+  on the record both hooks are given as `__model__`, and the connection being
+  called with that base model's id;
 - streaming, tool, image, and usage conventions used by the Claude pipe; and
 - Python/boto3 availability used by the runtime bootstrap.
 

@@ -403,7 +403,7 @@ WebUI filter with two fail-soft hooks:
 
 - **inlet:** reads the user's counter for a rate-limited soft-limit warning
   and, from filter 1.5.0, keeps a router model's choice for the outlet
-  (below);
+  (below; from 1.6.0 also the chosen model's base model, by its id);
 - **outlet:** reads normalized usage persisted on the latest assistant message
   and emits one EventBridge usage event. From filter 1.4.0 it emits none for
   a reply through the opt-in
@@ -411,6 +411,26 @@ WebUI filter with two fail-soft hooks:
   (a model id that begins `bgw.` or `bedrock_gateway_anthropic.`, or a
   workspace model on one): those calls do not pass the interceptor, and the
   module holds nothing of them.
+  From filter 1.6.0 a reply through a workspace model (**Workspace →
+  Models**: a name, a prompt and settings on top of a base model, made by
+  an administrator or by a person the administrator lets make them) is
+  sent under its base model. Open WebUI calls the connection with the base
+  model's id, so that is the model the interceptor admitted: the reply is
+  charged at the base model's price, settles the estimate held for it and
+  counts toward the person's limit as a chat with the base model does. The
+  event carries the workspace model's own id beside it as
+  `workspace_model`, and the debit function writes it on the ledger row
+  under the same name (at most 256 characters), so the ledger says which
+  workspace model was picked; it is a name its maker chose, and nothing
+  is priced, grouped or limited by it. The outlet reads the base from the
+  record Open WebUI hands it (`info.base_model_id`; run on v0.14.0 in a
+  saved chat, a temporary chat and a call not made from a chat, streamed
+  and not). A filter before 1.6.0 sent such a reply under the workspace
+  model's id: an unpriced record at USD 0, the estimate left to the
+  sweeper, and the alarm `open-webui-metering-unpriced-model`. A workspace
+  model on a model that has no price (a connection of your own that is
+  not the sample's gateway) is an unpriced record under that base model,
+  as a chat with the base model is.
   From filter 1.5.0 a reply through a router model (**Admin Panel → Settings
   → Models**: a model that passes each chat to one of several) is sent under
   the model the router chose, the one that was called: that model's price,
@@ -421,14 +441,30 @@ WebUI filter with two fail-soft hooks:
   model's record, which says what a workspace model is built on, is given
   only to the inlet of the same turn (with the choice as
   `selected_model_id`), which keeps the two in the task's memory for the
-  outlet: up to 4,096 turns at once, the oldest dropped first. Where
-  nothing was kept, the reply is judged by the id alone, as a workspace
-  model without its record is. That is a call with no message id (one not
-  made from a chat), a turn whose choice was dropped, a reply whose
-  usage reaches a task other than the one that took the request, or a
-  reply for which another model was kept than the one its metadata names. A
-  workspace model on a Bedrock Gateway connection is then sent under its
-  own id and stored as an unpriced record. Where neither the metadata nor
+  outlet: up to 4,096 turns at once, the oldest dropped first. From filter
+  1.6.0 the inlet also keeps each chosen model's base model under the
+  chosen model's id (up to 4,096 ids, the oldest dropped first, each
+  used for an hour after it was read, since a workspace model can be given
+  another base model), which
+  serves a call with no message id (one not made from a chat), a turn
+  whose choice was dropped and a reply for which another model was kept
+  than the one its metadata names. A workspace model a router chose is so
+  sent under its base model, with `workspace_model`, and not at all where
+  the base is on a Bedrock Gateway connection. Where no inlet of the task
+  read the chosen model's record within the hour (a reply whose usage
+  reaches a task other than the one that took the request, an id dropped
+  from the 4,096, or an Open WebUI whose inlet is not handed that record),
+  the reply is judged by the id alone and sent under it, with one
+  warning line (`a reply through a router model whose chosen model's
+  record no inlet of this task kept`): a workspace model is then an
+  unpriced record under its own id, on a Bedrock Gateway connection too.
+  A reply that reaches another task than the one that took its request
+  within the hour after that task read the model, and after the model was
+  given another base model, is sent under the base that task read.
+  A workspace model whose base model is itself a workspace model or a
+  router is sent under that base's id, one step and no further; whether
+  Open WebUI serves such a model was not run.
+  Where neither the metadata nor
   the inlet names the model, an Open WebUI that no longer gives it under
   these names, the event is sent under the router's id with one warning
   line (`a reply through a router model whose choice the outlet was not
@@ -457,7 +493,8 @@ METERING_USAGE_DROP {"attempts":4,"detail":{...},"reason":"InternalFailure"}
 ```
 
 `detail` is the event's detail as it was sent: the user's subject and Open
-WebUI ids, group names, the model, the chat, message and response ids, the
+WebUI ids, group names, the model, for a workspace model its id
+(`workspace_model`, a name its maker chose), the chat, message and response ids, the
 token counts, their `usage_scope` and the event time. It holds no prompt, no reply and no email
 address. `reason` is an error code or class name, never a message; `Backlog`
 means 200 sends were already waiting, `Deadline` that a send waited for
@@ -544,6 +581,9 @@ The ledger row keeps the whole input in `tokens_in`, the reads in
 `tokens_cached` and the writes in `tokens_cache_write`, with `rate_in`,
 `rate_out` and, for a count the row charged, `rate_cache_read` and
 `rate_cache_write`. The monthly counter's input count stays the whole input.
+A reply through a workspace model has the workspace model's id on its row as
+`workspace_model` (filter 1.6.0 and later); every other row has no such
+attribute.
 
 An event whose reads and writes together exceed its input cannot be split.
 Its whole input is charged at the `input` rate, its row holds no cache count,
@@ -1687,8 +1727,13 @@ and is settled whole. A line whose `model` begins `bgw.` or
 `bedrock_gateway_anthropic.`, or is the id of a workspace model on such a
 model, was written by a filter before 1.4.0 for a reply through a Bedrock
 Gateway connection, which the module does not record: leave it out, or it
-is settled as an unpriced record. A line whose `model` is a router's id
-(filter 1.5.0 writes one only where it was not told which model was called,
+is settled as an unpriced record. A line whose `model` is a workspace
+model's id was written by a filter before 1.6.0 (from 1.6.0 only where the
+filter was not given the model's record) and is settled as an unpriced
+record: to charge it, set the line's `model` to the workspace model's base
+model before you send it, with the workspace model's id as
+`workspace_model`. A line whose `model` is a router's id
+(a filter from 1.5.0 writes one only where it was not told which model was called,
 an earlier filter for every reply through a router) is settled as an
 unpriced record too. As with a redrive, in the default
 `refund` mode the sweeper has refunded the reservation and the replayed usage
