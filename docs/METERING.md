@@ -1404,6 +1404,14 @@ cost about $0.00003 an hour, $0.02 a month ([costs](COSTS.md#optional-metering-m
 | Capture | Its user's policy row, with `synthetic` true; one usage event of 1,000 input and 100 output tokens that no model call stands behind. The debit function settles it: the idempotency row, a ledger row (`source` `CANARY`, `synthetic` true, `usd` 0, `usd_list` what the tokens would cost), and the user's counter (`req_count` and the token counts move, `used_usd` does not) | Nothing: not in `SettledUSD` or `SettledCalls`, on no group's counter, not on the ledger side of the reconciliation (reported apart, under `synthetic`); the console shows the row as "canary, not spend" | Nothing: no model is called |
 | Served | Its user's policy row; for each lane an admission estimate, a real call, and the usage event of the reply. The debit function settles the estimate and writes a ledger row (`source` `CANARY`, no `synthetic`) | All of it: `SettledUSD`, `SettledCalls`, the user's counter, the group `unassigned`, the ledger side of the reconciliation | The same calls, at the same token counts ([the served canary](#the-served-canary)) |
 
+The opt-in served check of the Gateway stack
+([deployment guide](AWS_DEPLOYMENT_GUIDE.md#the-served-check)) is no canary
+of the module and settles nothing. Where it is on beside the module, each of
+its requests leaves an admission estimate that no event closes, which the
+sweeper refunds: no ledger row, nothing counted as spend, and the bill holds
+its calls (one an hour on each lane, 1 to 16 output tokens), on the billed
+side of the reconciliation only.
+
 **What marks the capture canary's event.** Not a field of the event. At
 every run, before it sends the event, the capture canary writes `synthetic`
 (a Boolean, true) on the policy row of its own user

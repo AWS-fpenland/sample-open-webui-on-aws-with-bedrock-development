@@ -22,6 +22,7 @@
 //     stops the synthesis and names the setting.
 
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 import { permittedGroups } from '../lib/gateway-settings';
@@ -32,7 +33,10 @@ import {
 } from '../lib/served-check-settings';
 import { loadAppSettings } from '../lib/app-settings';
 import { useConsolePlaceholder } from './console-placeholder';
-import { INFRA_DIR, OFFLINE_ARGS, Resource, Synthesis, Template, resourcesOfType, synthesize } from './offline';
+import {
+  ADDRESS_ARGS, CREDENTIAL_FREE_ARGS, IMAGE_ARGS, INFRA_DIR, OFFLINE_ARGS, Resource, Synthesis, Template, resourcesOfType,
+  synthesize,
+} from './offline';
 
 const ALL_THREE = {
   'chat/completions': 'openai.gpt-oss-120b',
@@ -123,8 +127,9 @@ describe('the setting\'s values', () => {
     expect(SERVED_CHECK_USERNAME).toBe('served-check@example.invalid');
     expect(SERVED_CHECK_NAMESPACE).toBe('OpenWebUI/ServedCheck');
     expect(SERVED_CHECK_METRICS).toEqual({ ok: 'ServedCheckOK', failure: 'ServedCheckFailure' });
-    // At least hourly: an alarm over three hours sees more than one run.
-    expect(SERVED_CHECK_RATE_MINUTES).toBeLessThanOrEqual(60);
+    // Hourly: the guide's cost (one request an hour on each lane) and the
+    // alarms' one-hour periods are written for this number.
+    expect(SERVED_CHECK_RATE_MINUTES).toBe(60);
   });
 
   test('the group is no role of the application and no cost-center group', () => {
@@ -251,7 +256,7 @@ describe('with metering off', () => {
     expect(resource.Properties.SecretString).toBeUndefined();
   });
 
-  test('the role: its user in the pool, its password, its metric; no Amazon Bedrock action and no table', () => {
+  test('the role: five actions on the pool, its password, its metric; no Amazon Bedrock action and no table', () => {
     const gateway = on['OpenWebUI-Gateway'];
     const fn = one(gateway, 'AWS::Lambda::Function', /^ServedCheck[0-9A-F]{8}$/);
     const role = fn.resource.Properties.Role['Fn::GetAtt'][0] as string;
@@ -447,6 +452,36 @@ describe('with the other settings', () => {
     expect(alarms).toHaveLength(2);
     for (const { resource } of alarms) expect(resource.Properties.AlarmActions).toEqual([topic]);
   }, 240_000);
+});
+
+describe('where the setting is read', () => {
+  useConsolePlaceholder();
+
+  test('the config file\'s key, and for a named environment its own key and not the plain one', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-served-check-'));
+    try {
+      const file = path.join(dir, 'deploy.config.json');
+      const functions = (config: Record<string, unknown>, extra: string[] = []) => {
+        fs.writeFileSync(file, JSON.stringify(config));
+        const templates = succeeded(synthesize([
+          ...CREDENTIAL_FREE_ARGS, ...IMAGE_ARGS, ...ADDRESS_ARGS, '-c', `deployConfig=${file}`, ...extra,
+        ]));
+        return Object.values(templates)
+          .flatMap((t) => resourcesOfType(t, 'AWS::Lambda::Function'))
+          .map((f) => f.resource.Properties.FunctionName)
+          .filter((name) => typeof name === 'string' && name.endsWith('served-check'));
+      };
+      expect(functions({})).toEqual([]);
+      expect(functions({ servedCheck: 'on' })).toEqual(['open-webui-served-check']);
+      // dev takes devServedCheck: the default deployment's key says nothing to it.
+      expect(functions({ servedCheck: 'on' }, ['-c', 'environment=dev'])).toEqual([]);
+      expect(functions({ devServedCheck: 'on' }, ['-c', 'environment=dev'])).toEqual(['dev-open-webui-served-check']);
+      // Context wins over the file.
+      expect(functions({ servedCheck: 'on' }, ['-c', 'servedCheck=off'])).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 900_000);
 });
 
 describe('what stops the synthesis', () => {

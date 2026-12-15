@@ -13,9 +13,12 @@ authorizer (the app client and, where the group check is on, the group), the
 interceptor, the gateway role's call to Amazon Bedrock and the model's answer.
 
 The user. The function makes it in the pool's own directory at its first run
-(AdminGetUser, then AdminCreateUser and AdminSetUserPassword with the
-password of a secret the stack generates) and puts it in the check's group at
-every run (AdminAddUserToGroup). It signs in through the check's app client,
+(AdminGetUser, then AdminCreateUser) and, at every run, sets its password to
+that of a secret the stack generates (AdminSetUserPassword) and puts it in
+the check's group (AdminAddUserToGroup). Setting the password every run is
+what lets the check sign in after the secret has been made again
+(`servedCheck` turned off and on) and after a first run that made the user
+and went no further. It signs in through the check's app client,
 which offers one flow, ADMIN_USER_PASSWORD_AUTH: only a caller with
 cognito-idp:AdminInitiateAuth on the pool gets a token through it. The group
 is the check's alone: it is in the gateway's list where the group check is
@@ -29,7 +32,14 @@ ServedCheckOK or ServedCheckFailure (namespace METRIC_NAMESPACE). A failed run
 model's reply; or a run that could not get that far) writes ServedCheckFailure
 and then raises, so the invocation itself fails: an alarm on the function's
 Errors sees it as well as one on the metric. The log line of a failed lane
-names the lane, the status and the error code.
+names the lane, the status and the error code. A run the function's
+time-out ends writes neither metric: the invocation fails (the function's
+Errors), and the silent alarm sees two such hours.
+
+With the metering module on, the interceptor reserves an estimate for each of
+the check's requests and nothing settles it (the check sends no usage event),
+so the sweeper refunds it: the check's calls are billed by Amazon Bedrock and
+are in no ledger row (docs/AWS_DEPLOYMENT_GUIDE.md, "The served check").
 
 On the Responses lane the request says `store: false`: Amazon Bedrock keeps a
 response for 30 days otherwise, and nothing reads this one again.
@@ -44,6 +54,7 @@ import urllib.parse
 import urllib.request
 
 import boto3
+from botocore.config import Config
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
@@ -56,18 +67,24 @@ GATEWAY_URL = os.environ["GATEWAY_URL"]
 USERNAME = os.environ.get("USERNAME", "served-check@example.invalid")
 GROUP = os.environ.get("GROUP", "served-check")
 TARGET_PREFIX = os.environ.get("TARGET_PREFIX", "bedrock/")
-# Lane → model id, a JSON object (infra/lib/served-canary-settings.ts checks and sets it).
+# Lane → model id, a JSON object (infra/lib/served-canary-settings.ts checks
+# it, infra/lib/gateway-stack.ts sets it).
 LANES = os.environ.get("LANES", '{"chat/completions": "qwen.qwen3-32b", "responses": "openai.gpt-oss-20b"}')
 METRIC_NAMESPACE = os.environ.get("METRIC_NAMESPACE", "OpenWebUI/ServedCheck")
 
 # Seconds a lane's call may wait for the connection and for each read of the
 # answer. Three lanes that each give no answer and the sign-in fit the
-# function's two minutes.
+# function's two minutes; it is a limit on each wait and not on the whole
+# call, so a lane that answers slowly in pieces can outlast it, and then the
+# function's time-out ends the run.
 TIMEOUT_S = 30
 
-idp = boto3.client("cognito-idp")
-sm = boto3.client("secretsmanager")
-cw = boto3.client("cloudwatch")
+# The calls before the lanes do not wait long either: a service that does not
+# answer fails the run in seconds, with its report, and not at the time-out.
+_AWS = Config(connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 2, "mode": "standard"})
+idp = boto3.client("cognito-idp", config=_AWS)
+sm = boto3.client("secretsmanager", config=_AWS)
+cw = boto3.client("cloudwatch", config=_AWS)
 
 
 class ServedCheckFailed(Exception):
@@ -90,13 +107,17 @@ def _ensure_user(password: str) -> None:
         idp.admin_get_user(UserPoolId=USER_POOL_ID, Username=USERNAME)
     except idp.exceptions.UserNotFoundException:
         idp.admin_create_user(UserPoolId=USER_POOL_ID, Username=USERNAME, MessageAction="SUPPRESS")
-        idp.admin_set_user_password(UserPoolId=USER_POOL_ID, Username=USERNAME, Password=password, Permanent=True)
+    # Every run, not only after the create: the secret is made again when the
+    # check is turned off and on while the user stays in the pool, and a run
+    # that made the user and ended before this call left it without a
+    # permanent password. Setting the same password again changes nothing.
+    idp.admin_set_user_password(UserPoolId=USER_POOL_ID, Username=USERNAME, Password=password, Permanent=True)
 
 
 def _ensure_group() -> None:
     """Put the check's user in the check's group, every run: the token carries
-    the groups the user is in when it is issued, and _ensure_user adds nothing
-    to a user that exists. Adding a member again changes nothing."""
+    the groups the user is in when it is issued, and a user that exists may
+    have been taken out of it. Adding a member again changes nothing."""
     idp.admin_add_user_to_group(UserPoolId=USER_POOL_ID, Username=USERNAME, GroupName=GROUP)
 
 

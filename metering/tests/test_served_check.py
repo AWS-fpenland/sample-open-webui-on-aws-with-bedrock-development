@@ -15,6 +15,7 @@ import importlib.util
 import json
 import logging
 import pathlib
+import re
 
 import pytest
 
@@ -256,26 +257,53 @@ def test_the_first_run_makes_the_user_with_the_secrets_password_and_puts_it_in_t
     assert check.idp.groups == {USERNAME: {"served-check"}}
 
 
-def test_a_later_run_makes_nothing_and_puts_the_user_in_its_group_again(monkeypatch):
+def test_a_later_run_makes_no_user_and_sets_the_password_and_the_group_again(monkeypatch):
     check, gateway = _load(monkeypatch)
     check.handler({}, None)
     check.idp.calls.clear()
 
     check.handler({}, None)
 
-    assert check.idp.names == ["admin_get_user", "admin_add_user_to_group", "admin_initiate_auth"]
+    assert check.idp.names == [
+        "admin_get_user", "admin_set_user_password", "admin_add_user_to_group", "admin_initiate_auth",
+    ]
     assert check.idp.groups == {USERNAME: {"served-check"}}
 
 
-def test_the_source_calls_the_pool_for_its_own_user_alone():
-    """Every call into the pool names USERNAME, and the calls are the five
-    the role is given (infra/test/served-check.test.ts holds the role)."""
+@pytest.mark.parametrize("left", ["another-password", None], ids=["a secret made again", "a user made and no further"])
+def test_a_user_that_is_there_with_another_password_or_none_signs_in(monkeypatch, left):
+    """`servedCheck` off and on again makes a new secret while the user stays
+    in the pool; a first run can end between the create and the password."""
+    check, gateway = _load(monkeypatch)
+    check.idp.users[USERNAME] = left
+
+    check.handler({}, None)
+
+    assert "admin_create_user" not in check.idp.names
+    assert check.idp.users == {USERNAME: PASSWORD}
+    assert check.cw.names == ["ServedCheckOK"]
+
+
+def test_every_call_into_the_pool_is_for_the_checks_own_user(monkeypatch):
+    """The calls are the five the role is given (infra/test/served-check.test.ts
+    holds the role), each for USERNAME, and the function has no other client."""
+    check, gateway = _load(monkeypatch)
+
+    check.handler({}, None)
+    check.handler({}, None)
+
+    assert set(check.idp.names) == {
+        "admin_get_user", "admin_create_user", "admin_set_user_password", "admin_add_user_to_group",
+        "admin_initiate_auth",
+    }
+    for name, kwargs in check.idp.calls:
+        assert kwargs["UserPoolId"] == POOL
+        assert (kwargs.get("Username") or kwargs["AuthParameters"]["USERNAME"]) == USERNAME
     source = SOURCE.read_text()
-    calls = [line.strip() for line in source.splitlines() if "idp.admin_" in line]
-    assert len(calls) == 5
-    assert all("Username=USERNAME" in line or "admin_initiate_auth" in line for line in calls)
-    for other in ("dynamodb", "events", "bedrock", "ssm"):
-        assert f'boto3.client("{other}' not in source
+    assert sorted(set(re.findall(r"boto3\.(?:client|resource)\(\s*[\"']([a-z0-9-]+)", source))) == [
+        "cloudwatch", "cognito-idp", "secretsmanager",
+    ]
+    assert source.count("boto3.") == 3
 
 
 # ── A run that is not answered ──────────────────────────────────────────────
@@ -356,7 +384,10 @@ def test_a_reply_cut_at_the_token_limit_is_a_reply(monkeypatch):
 # ── A run that cannot reach its verdict ─────────────────────────────────────
 
 
-@pytest.mark.parametrize("step", ["admin_get_user", "admin_add_user_to_group", "admin_initiate_auth"])
+@pytest.mark.parametrize("step", [
+    "admin_get_user", "admin_create_user", "admin_set_user_password", "admin_add_user_to_group",
+    "admin_initiate_auth",
+])
 def test_a_run_that_cannot_sign_in_reports_failure_raises_and_calls_no_model(monkeypatch, step):
     check, gateway = _load(monkeypatch)
     check.idp.fail[step] = RuntimeError(f"{step} refused")
@@ -366,6 +397,71 @@ def test_a_run_that_cannot_sign_in_reports_failure_raises_and_calls_no_model(mon
 
     assert check.cw.names == ["ServedCheckFailure"]
     assert gateway.requests == []
+
+
+def test_a_run_that_cannot_read_its_password_reports_failure_and_calls_nothing_in_the_pool(monkeypatch):
+    check, gateway = _load(monkeypatch)
+
+    def refused(**kwargs):
+        raise RuntimeError("secret refused")
+
+    check.sm.get_secret_value = refused
+
+    with pytest.raises(RuntimeError, match="secret refused"):
+        check.handler({}, None)
+
+    assert check.cw.names == ["ServedCheckFailure"]
+    assert check.idp.calls == [] and gateway.requests == []
+
+
+def test_a_run_that_cannot_complete_raises_its_own_error_also_when_its_metric_cannot_be_written(monkeypatch):
+    check, gateway = _load(monkeypatch)
+    check.idp.fail["admin_initiate_auth"] = RuntimeError("sign-in refused")
+    check.cw.fail = RuntimeError("cloudwatch is away")
+
+    with pytest.raises(RuntimeError, match="sign-in refused"):
+        check.handler({}, None)
+
+    assert check.cw.names == []
+
+
+@pytest.mark.parametrize("lane, body", [
+    ("chat/completions", {"choices": []}),
+    ("chat/completions", {"choices": "none"}),
+    ("messages", {"type": "message"}),
+    ("messages", {"type": "error", "content": []}),
+    ("responses", {"object": "response", "status": "in_progress"}),
+    ("responses", {"object": "list", "status": "completed"}),
+])
+def test_a_200_that_is_not_the_lanes_reply_is_no_reply(monkeypatch, lane, body):
+    check, gateway = _load(monkeypatch, {lane: ALL_LANES[lane]}, answers={lane: (200, body)})
+
+    with pytest.raises(check.ServedCheckFailed):
+        check.handler({}, None)
+
+    assert check.cw.names == ["ServedCheckFailure"]
+
+
+@pytest.mark.parametrize("address", ["http://gateway.example/inference", "https:///inference", "ftp://gateway.example"])
+def test_the_opener_refuses_an_address_that_is_not_https_with_a_host(monkeypatch, address):
+    check, _ = _load(monkeypatch)
+    spec = importlib.util.spec_from_file_location("served_check_real", SOURCE)
+    real = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real)
+
+    with pytest.raises(ValueError, match="refusing URL that is not https"):
+        real._urlopen_https(address, timeout=1)
+
+
+def test_the_waits_of_a_run_that_gets_no_answer_fit_the_functions_time_out(monkeypatch):
+    """Three lanes that each wait TIMEOUT_S once, and the calls before them,
+    end inside the 120 seconds the stack gives the function
+    (infra/test/served-check.test.ts holds the 120)."""
+    check, _ = _load(monkeypatch)
+
+    assert len(check.LANE) * check.TIMEOUT_S <= 90
+    assert check._AWS.connect_timeout + check._AWS.read_timeout <= 8
+    assert check._AWS.retries == {"total_max_attempts": 2, "mode": "standard"}
 
 
 @pytest.mark.parametrize("lanes, shown", [

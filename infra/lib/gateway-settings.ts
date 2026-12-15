@@ -70,6 +70,13 @@ export function permittedGroups(
       );
     }
   }
+  if (servedCheck && groups.includes(SERVED_CHECK_GROUP)) {
+    throw new Error(
+      `config/app-settings.json: OAUTH_ALLOWED_ROLES names the group ${JSON.stringify(SERVED_CHECK_GROUP)}, `
+      + 'which with servedCheck=on is the served check\'s own: its user would hold a role of the application. '
+      + 'Rename the role, or leave servedCheck off.',
+    );
+  }
   return [...new Set([
     ...groups,
     ...(metering ? [METERING_CANARY_GROUP] : []),
