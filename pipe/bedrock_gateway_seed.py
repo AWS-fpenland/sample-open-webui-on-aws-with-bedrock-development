@@ -13,23 +13,45 @@ Runs in the background at container start, like seed.py, and upserts:
      pipe/bedrock_gateway_anthropic_pipe.py after it. It lists and serves, with the signed-in person's own token,
      what the gateway's Anthropic address gives that person.
 
-  2. One native OpenAI connection, prefix "bgw", Chat Completions, to the
-     gateway's OpenAI address with auth_type "system_oauth" (each request
-     carries the signed-in person's own OAuth token).
+  2. One native OpenAI connection, prefix "bgw", on the Responses API
+     (api_type "responses"), to the gateway's OpenAI address with auth_type
+     "system_oauth" (each request carries the signed-in person's own OAuth
+     token). One connection and one lane: a gateway gives the same model
+     list for Chat Completions and for Responses, so a second connection
+     would show each model twice. Responses, because Open WebUI sends its
+     chats with function tools, and a model can refuse function tools on
+     Chat Completions and name Responses as the lane that takes them.
 
-Which rows are this seeder's: the function of that id, and a connection
-whose prefix is "bgw" AND whose address has the shape of a Bedrock Gateway's
-OpenAI address. It writes no other row and no other connection.
+  3. `store: false` as a default request parameter, in Open WebUI's two
+     sets of defaults: the one for chats (config `models.default_params`)
+     and the one for its own requests, titles and the like
+     (`system_model.params`). Amazon Bedrock keeps a Responses request and
+     its answer for 30 days unless the request says `store: false`
+     (docs/AWS_DEPLOYMENT_GUIDE.md has the page), and Open WebUI sends the
+     whole conversation at each turn, so the kept copy serves nothing. A
+     connection has no setting for a field of the request body (Open WebUI
+     v0.14.0, routers/openai.py), so the defaults are the one place the
+     sample can say it, and they go with every model of every connection,
+     not with `bgw` alone. Written only where neither set names `store`
+     yet: a value an administrator gave it, `true` too, stays.
+
+Which rows are this seeder's: the function of that id, a connection whose
+prefix is "bgw" AND whose address has the shape of a Bedrock Gateway's
+OpenAI address, and the one key `store` in the two sets of defaults. It
+writes no other row, no other connection and no other default.
 
 Upsert semantics: a fresh install gets the whole row and the whole
 connection; later runs refresh the function's `content` only and leave the
-connection as an administrator has it, with one exception: where the
-deployment now names another gateway, the connection's address is rewritten
-in place. Nothing is removed, here or when the setting is taken out again
+connection as an administrator has it, with two exceptions, each written in
+place: where the deployment now names another gateway, the connection's
+address; and where the connection is not on the Responses API (as this
+seeder wrote it before it chose that lane, or as someone set it since), its
+API type. `store` is put back where it is missing from the defaults.
+Nothing is removed, here or when the setting is taken out again
 (the guide says what an administrator deletes then). Idempotent; failure
 never blocks the app.
 
-The connection lists are read, added to and written back in one transaction,
+The connection lists and the defaults are read, added to and written back in one transaction,
 under the lock pipe/seed.py takes for the same lists (CONNECTIONS_LOCK): tasks
 that start together, each with its seeders, add each connection once, and a
 run that stops part-way leaves the lists as they were.
@@ -58,6 +80,17 @@ FUNCTION_ID = "bedrock_gateway_anthropic"
 FUNCTION_NAME = "Bedrock Gateway (Anthropic Messages)"
 PREFIX = "bgw"
 TAG = "Bedrock Gateway"
+# The lane of the connection, as Open WebUI names it in a connection's
+# settings (routers/openai.py at v0.14.0: `api_type` "responses" sends a chat
+# to <address>/responses; without the key it goes to <address>/chat/completions).
+API_TYPE = "responses"
+# Open WebUI's two sets of default request parameters (v0.14.0): main.py
+# merges `models.default_params` into each chat's `params`, and
+# routers/system_model.py gives `system_model.params` to the requests Open
+# WebUI makes itself (title, tags, follow-ups, queries, autocomplete,
+# compaction). utils/payload.py, apply_params_to_form_data, then puts each
+# key of `custom_params` into the request body.
+STORE_DEFAULTS = ("models.default_params", "system_model.params")
 WAIT_SECONDS = int(os.environ.get("SEED_TIMEOUT", "600"))
 OPENAI_URL = os.environ.get("BEDROCK_GATEWAY_OPENAI_URL", "").strip().rstrip("/")
 GATEWAY_INFERENCE_URL = os.environ.get("GATEWAY_INFERENCE_URL", "").strip()
@@ -69,7 +102,7 @@ FRONT_MATTER = f'''"""
 title: {FUNCTION_NAME}
 id: {FUNCTION_ID}
 description: Anthropic Messages models of an Amazon Bedrock Gateway, listed and called with each person's own sign-in token.
-version: 1.0.0
+version: 1.1.0
 license: MIT-0
 """
 '''
@@ -191,9 +224,10 @@ def base_connections_present(cur) -> bool:
 
 
 def seed_connection(cur) -> str:
-    """Add the gateway's connection, or move it to the gateway now named.
-    No other connection is read for more than its address and its prefix,
-    and none is written. Called inside connections_transaction."""
+    """Add the gateway's connection, or move it to the gateway now named
+    and to the Responses API. No other connection is read for more than its
+    address and its prefix, and none is written. Called inside
+    connections_transaction."""
     if not GATEWAY_OPENAI_URL.fullmatch(OPENAI_URL):
         return "connection skipped (BEDROCK_GATEWAY_OPENAI_URL is not a Bedrock Gateway's OpenAI address)"
 
@@ -212,16 +246,27 @@ def seed_connection(cur) -> str:
                 "Bedrock Gateway's; it is left as it is. Rename its prefix in Admin Panel, Settings, Connections, "
                 "and start the task again"
             )
-        if url.rstrip("/") == OPENAI_URL:
-            if len(keys) <= idx:
-                # Fewer keys than addresses, as a run of this file from before
-                # its writes were one transaction could leave them.
-                keys.extend([""] * (idx + 1 - len(keys)))
-                _cfg_set(cur, "openai.api_keys", keys)
-            return "connection already present"
-        urls[idx] = OPENAI_URL
-        _cfg_set(cur, "openai.api_base_urls", urls)
-        return "connection moved to the gateway this deployment names now (its other settings are as they were)"
+        moved = []
+        if configs[str(idx)].get("api_type") != API_TYPE:
+            # The connection as this seeder wrote it before it chose the
+            # Responses API (no `api_type`: Chat Completions), or as someone
+            # set it since. The one setting that is rewritten at each start;
+            # the settings still go before the address.
+            configs[str(idx)]["api_type"] = API_TYPE
+            _cfg_set(cur, "openai.api_configs", configs)
+            moved.append("to the Responses API")
+        if url.rstrip("/") != OPENAI_URL:
+            urls[idx] = OPENAI_URL
+            _cfg_set(cur, "openai.api_base_urls", urls)
+            moved.append("to the gateway this deployment names now")
+        if len(keys) <= idx:
+            # Fewer keys than addresses, as a run of this file from before
+            # its writes were one transaction could leave them.
+            keys.extend([""] * (idx + 1 - len(keys)))
+            _cfg_set(cur, "openai.api_keys", keys)
+        if moved:
+            return f"connection moved {' and '.join(moved)} (its other settings are as they were)"
+        return "connection already present"
 
     while len(keys) < len(urls):
         keys.append("")
@@ -233,6 +278,7 @@ def seed_connection(cur) -> str:
         "model_ids": [],
         "connection_type": "external",
         "auth_type": "system_oauth",
+        "api_type": API_TYPE,
         "tags": [{"name": TAG}],
     }
     # Four rows, one transaction (the caller's): all of them or none. The
@@ -241,7 +287,28 @@ def seed_connection(cur) -> str:
     _cfg_set(cur, "openai.api_configs", configs)
     _cfg_set(cur, "openai.api_base_urls", urls)
     _cfg_set(cur, "openai.api_keys", keys)
-    return f"connection added: {PREFIX}/chat_completions"
+    return f"connection added: {PREFIX}/{API_TYPE}"
+
+
+def seed_store_default(cur) -> str:
+    """`store: false` in Open WebUI's two sets of default request
+    parameters, where neither `custom_params` nor the set itself names
+    `store` yet. Every other default is left as it is. Called inside
+    connections_transaction, with the connection: both or neither."""
+    written = []
+    for key in STORE_DEFAULTS:
+        params = _cfg_get(cur, key, None) or {}
+        if not isinstance(params, dict) or "store" in params:
+            continue
+        custom = params.get("custom_params") or {}
+        if not isinstance(custom, dict) or "store" in custom:
+            continue
+        params["custom_params"] = {**custom, "store": False}
+        _cfg_set(cur, key, params)
+        written.append(key)
+    if written:
+        return f"store: false set as a default request parameter ({', '.join(written)})"
+    return "store: the default request parameters name it already, or are not a set this seeder can add to; left as they are"
 
 
 def main():
@@ -270,12 +337,17 @@ def main():
                         function_done = True
 
                     if not connection_done and table_exists(cur, "config"):
+                        store = None
                         with connections_transaction(cur):
                             outcome = seed_connection(cur) if base_connections_present(cur) else None
+                            if outcome is not None and not outcome.startswith("connection skipped"):
+                                store = seed_store_default(cur)
                         if outcome is None:
                             pause = 2
                         else:
                             log.info(outcome)
+                            if store:
+                                log.info(store)
                             connection_done = True
 
             if function_done and connection_done:

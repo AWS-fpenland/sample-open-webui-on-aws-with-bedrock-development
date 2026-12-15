@@ -4,17 +4,21 @@
 metering module; the tests of pipe/ are kept in this directory):
 
   pipe/bedrock_gateway_seed.py            what it writes, which rows it takes
-                                          for its own, and that it writes no other
+                                          for its own, and that it writes no other;
+                                          the lane its connection is on, and that a
+                                          chat with function tools is answered there
   pipe/bedrock_gateway_anthropic_pipe.py  the function as the seeder composes it:
                                           whose request and whose token the list is
-                                          made with, and that it calls no host but
-                                          the gateway's
+                                          made with, that it calls no host but the
+                                          gateway's, and what a person the gateway
+                                          refused reads
 
 The gateway, Open WebUI and the database are doubles; nothing here opens a
 connection. The gateway id and the model names are made up."""
 
 import asyncio
 import copy
+import datetime
 import importlib.util
 import json
 import logging
@@ -138,8 +142,15 @@ OWN_CONNECTION = {
     "model_ids": [],
     "connection_type": "external",
     "auth_type": "system_oauth",
+    "api_type": "responses",
     "tags": [{"name": "Bedrock Gateway"}],
 }
+# The connection as the seeder wrote it before it chose the Responses API:
+# no `api_type`, which Open WebUI reads as Chat Completions.
+EARLIER_CONNECTION = {k: v for k, v in OWN_CONNECTION.items() if k != "api_type"}
+# Open WebUI's two sets of default request parameters, as the seeder leaves
+# them where they were empty: for chats, and for Open WebUI's own requests.
+STORE_DEFAULTS = {key: {"custom_params": {"store": False}} for key in ("models.default_params", "system_model.params")}
 
 
 def test_without_the_address_the_seeder_does_nothing(monkeypatch):
@@ -175,7 +186,8 @@ def test_the_seeder_adds_one_function_and_one_connection_and_changes_nothing_tha
     # No key: the person's token is the credential. One key for each address.
     assert db.config["openai.api_keys"] == ["", "", ""]
     assert db.config["openai.enable"] is True
-    assert set(db.config) == set(config_before)
+    # And `store: false` in the two sets of defaults; no other key of the configuration.
+    assert {key: db.config[key] for key in set(db.config) - set(config_before)} == STORE_DEFAULTS
 
 
 def test_a_second_run_refreshes_the_function_s_content_and_leaves_what_an_administrator_set(monkeypatch):
@@ -213,6 +225,83 @@ def test_another_gateway_named_the_connection_s_address_is_rewritten_in_place(mo
     assert {k: v for k, v in db.config.items() if k != "openai.api_base_urls"} == {
         k: v for k, v in before.items() if k != "openai.api_base_urls"
     }
+
+
+def _with_earlier_connection(monkeypatch, url=OPENAI_URL):
+    """A deployment that has the `bgw` connection from before this lane."""
+    db = _base_seeded(monkeypatch)
+    db.config["openai.api_base_urls"].append(url)
+    db.config["openai.api_keys"].append("")
+    db.config["openai.api_configs"]["2"] = copy.deepcopy(EARLIER_CONNECTION)
+    return db
+
+
+def test_a_connection_from_before_the_responses_lane_is_moved_to_it_at_the_next_start_and_keeps_its_other_settings(monkeypatch, caplog):
+    db = _with_earlier_connection(monkeypatch)
+    # What an administrator set on it, and their own connection after it.
+    theirs = dict(enable=False, model_ids=["example-model-a"], tags=[{"name": "Theirs"}], headers={"x-example": "1"})
+    db.config["openai.api_configs"]["2"].update(theirs)
+    db.config["openai.api_base_urls"].append("https://llm.example.com/v1")
+    db.config["openai.api_keys"].append("their-key")
+    db.config["openai.api_configs"]["3"] = {"enable": True, "prefix_id": "own"}
+    before = copy.deepcopy(db.config)
+
+    module, _ = _seeder(monkeypatch, db)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert db.config["openai.api_configs"]["2"] == {**EARLIER_CONNECTION, **theirs, "api_type": "responses"}
+    # Nothing else: not the other connections, not an address, not a key.
+    after = copy.deepcopy(db.config)
+    del after["openai.api_configs"]["2"]["api_type"]
+    assert {key: after.pop(key) for key in STORE_DEFAULTS} == STORE_DEFAULTS
+    assert after == before
+    assert "connection moved to the Responses API (its other settings are as they were)" in caplog.text
+
+    # The start after that one writes nothing.
+    writes = len(db.config_writes)
+    moved = copy.deepcopy(db.config)
+    module.main()
+    assert db.config == moved and len(db.config_writes) == writes
+
+
+@pytest.mark.parametrize("set_since", ["", "chat_completions", None, "Responses"])
+def test_an_api_type_set_since_that_is_not_responses_is_rewritten_at_each_start(monkeypatch, set_since):
+    """Open WebUI's own form removes the key for Chat Completions and keeps
+    no key it does not know, so nothing an administrator can set there says
+    "leave this one". Chat Completions for this gateway is a connection of
+    their own under another prefix (the test above the next one)."""
+    db = _base_seeded(monkeypatch)
+    module, _ = _seeder(monkeypatch, db)
+    module.main()
+    db.config["openai.api_configs"]["2"].update(api_type=set_since, enable=False)
+    module.main()
+    assert db.config["openai.api_configs"]["2"] == {**OWN_CONNECTION, "enable": False}
+
+
+def test_a_connection_from_before_the_lane_under_another_gateway_s_address_is_moved_to_both(monkeypatch, caplog):
+    db = _with_earlier_connection(monkeypatch, url=OTHER_OPENAI_URL)
+    before = copy.deepcopy(db.config)
+    module, _ = _seeder(monkeypatch, db)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert _connections(db)[2] == (OPENAI_URL, OWN_CONNECTION)
+    # The settings before the address, as for a new connection.
+    assert [key for _, key in db.config_writes if key.startswith("openai.")][-2:] == ["openai.api_configs", "openai.api_base_urls"]
+    assert _connections(db)[:2] == list(zip(before["openai.api_base_urls"], before["openai.api_configs"].values()))[:2]
+    assert db.config["openai.api_keys"] == before["openai.api_keys"]
+    assert "connection moved to the Responses API and to the gateway this deployment names now" in caplog.text
+
+
+@pytest.mark.parametrize("written", [0, 1, 2, 3])
+def test_a_move_stopped_between_two_of_its_writes_has_written_none(monkeypatch, written):
+    db = _with_earlier_connection(monkeypatch, url=OTHER_OPENAI_URL)
+    before = copy.deepcopy(db.config)
+    module, _ = _seeder(monkeypatch, db)
+    state = _stop_config_writes(monkeypatch, module, db, after=written, once=True)
+    module.main()
+    assert state["stopped"] == [before]
+    assert _connections(db)[2] == (OPENAI_URL, OWN_CONNECTION) and db.locks == {}
+    assert {key: db.config[key] for key in STORE_DEFAULTS} == STORE_DEFAULTS
 
 
 @pytest.mark.parametrize(
@@ -254,6 +343,9 @@ def test_a_bedrock_gateway_connection_under_another_prefix_is_not_the_seeder_s(m
     module.main()
     assert _connections(db)[:3] == list(zip(before["openai.api_base_urls"], before["openai.api_configs"].values()))
     assert _connections(db)[3:] == [(OPENAI_URL, OWN_CONNECTION)]
+    # Theirs stays on the lane they gave it (no `api_type`: Chat Completions), start after start.
+    module.main()
+    assert db.config["openai.api_configs"]["2"] == before["openai.api_configs"]["2"]
 
 
 @pytest.mark.parametrize("address", ["https://llm.example.com/v1", f"{BASE}/anthropic", f"http://bedrock-runtime.us-east-1.amazonaws.com/gateway/{GATEWAY_ID}/openai/v1"])
@@ -321,7 +413,7 @@ def test_one_of_the_base_seeder_s_two_connections_is_not_enough(monkeypatch):
     assert db.config == before
 
 
-@pytest.mark.parametrize("written", [0, 1, 2, 3])
+@pytest.mark.parametrize("written", [0, 1, 2, 3, 4, 5])
 def test_a_run_stopped_between_two_of_its_own_writes_has_written_none_and_the_next_look_writes_them_all(monkeypatch, written):
     db = _base_seeded(monkeypatch)
     before = copy.deepcopy(db.config)
@@ -337,6 +429,7 @@ def test_a_run_stopped_between_two_of_its_own_writes_has_written_none_and_the_ne
     assert sorted(db.config["openai.api_configs"]) == ["0", "1", "2"]
     assert db.config["openai.api_keys"] == ["", "", ""]
     assert db.config["openai.enable"] is True
+    assert {key: db.config[key] for key in STORE_DEFAULTS} == STORE_DEFAULTS
     assert db.locks == {}
 
 
@@ -493,6 +586,7 @@ def test_a_new_database_with_no_base_connections_to_wait_for_gets_the_switch_too
         "openai.api_base_urls": [OPENAI_URL],
         "openai.api_keys": [""],
         "openai.api_configs": {"0": OWN_CONNECTION},
+        **STORE_DEFAULTS,
     }
 
 
@@ -534,6 +628,248 @@ def test_the_seeder_waits_for_the_tables(monkeypatch):
     assert set(db.functions) == {"bedrock_gateway_anthropic"} and _connections(db) == [(OPENAI_URL, OWN_CONNECTION)]
 
 
+# ── a chat over the connection, against a stub of the gateway ───────────────
+
+TOOL = {"type": "function", "function": {"name": "get_time", "description": "The time.", "parameters": {"type": "object", "properties": {}}}}
+TOOLS_REFUSED = "Function tools with reasoning_effort are not supported for {model} in /v1/chat/completions. To use function tools, use /v1/responses"
+
+
+class OpenAIGateway:
+    """A gateway's OpenAI address: one model list for both lanes, and models
+    that refuse function tools on Chat Completions with a 400 that names
+    Responses. Which models do is the gateway's to say; the sample has no
+    list of them."""
+
+    def __init__(self):
+        self.models = {
+            "example-model-a": None,
+            "example-reasoning-b": TOOLS_REFUSED,
+            "example-reasoning-c": TOOLS_REFUSED + " or set reasoning_effort to 'none'",
+        }
+        self.requests = []  # (path, headers, body)
+        # The Responses requests the gateway's account now holds for 30 days:
+        # each one that did not say `store: false` (`store` is true by default).
+        self.kept = []
+
+    def get(self, path):
+        assert path == "/models"
+        return 200, {"object": "list", "data": [{"id": name, "object": "model"} for name in self.models]}
+
+    def post(self, path, headers, body):
+        self.requests.append((path, headers, copy.deepcopy(body)))
+        model = body.get("model")
+        if model not in self.models:
+            return 404, {"error": {"message": f"The model {model} does not exist.", "type": "invalid_request_error"}}
+        if path == "/chat/completions":
+            assert "messages" in body and "input" not in body
+            if body.get("tools") and self.models[model]:
+                return 400, {"error": {"message": self.models[model].format(model=model), "type": "invalid_request_error", "param": None, "code": None}}
+            message = {"role": "assistant", "content": "hi"}
+            if body.get("tools"):
+                call = {"name": body["tools"][0]["function"]["name"], "arguments": "{}"}
+                message = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": call}]}
+            return 200, {"object": "chat.completion", "model": model, "choices": [{"index": 0, "message": message}]}
+        assert path == "/responses"
+        # The Responses API's own form: `input`, and a tool's name beside its type.
+        if "messages" in body or not isinstance(body.get("input"), list) or any("function" in tool for tool in body.get("tools") or []):
+            return 400, {"error": {"message": "not a Responses request", "type": "invalid_request_error"}}
+        if body.get("store", True) is not False:
+            self.kept.append(copy.deepcopy(body))
+        output = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}]
+        if body.get("tools"):
+            output = [{"type": "function_call", "call_id": "call_1", "name": body["tools"][0]["name"], "arguments": "{}"}]
+        return 200, {"object": "response", "model": model, "status": "completed", "output": output}
+
+
+def _open_webui_chat(db, gateway, model, tools=None, token="token-of-a", own_request=False):
+    """A chat on a model of a native connection, as open_webui/routers/openai.py
+    sends it at v0.14.0 (generate_chat_completion): the connection is the one
+    whose prefix the model's name carries; its `api_type` "responses" sends
+    the chat, converted, to <address>/responses, and anything else sends it
+    to <address>/chat/completions. `system_oauth` is the person's token as
+    the bearer. Returns what the person gets: ("reply", text or tool calls)
+    or ("error", the text Open WebUI shows, which is the answer's
+    `error.message` as get_response_error_detail of utils/misc.py reads it).
+
+    The default request parameters go into the body as
+    apply_params_to_form_data of utils/payload.py puts them: each key, and
+    each key of `custom_params` over it, where the request has no such key
+    and the value is not None. A chat takes `models.default_params`
+    (main.py); a request Open WebUI makes itself (`own_request`: a title,
+    tags, follow-ups) takes `system_model.params` (routers/system_model.py)."""
+    prefix, _, name = model.partition(".")
+    [(idx, conf)] = [(idx, conf) for idx, conf in db.config["openai.api_configs"].items() if conf.get("prefix_id") == prefix]
+    url = db.config["openai.api_base_urls"][int(idx)]
+    assert url == OPENAI_URL and conf["enable"] and conf["auth_type"] == "system_oauth" and db.config["openai.api_keys"][int(idx)] == ""
+    payload = {"model": name, "messages": [{"role": "user", "content": "What time is it?"}], "stream": False}
+    if tools:
+        # Open WebUI's default for a chat with tools: the tools go to the model as function tools.
+        payload["tools"] = copy.deepcopy(tools)
+    params = copy.deepcopy(db.config.get("system_model.params" if own_request else "models.default_params") or {})
+    custom = params.pop("custom_params", None) or {}
+    for key, value in {**params, **custom}.items():
+        if value is not None and key not in payload:
+            payload[key] = value
+    is_responses = conf.get("api_type") == "responses"
+    if is_responses:
+        # convert_to_responses_payload, for a first message and function tools.
+        messages = payload.pop("messages")
+        payload["input"] = [{"type": "message", "role": m["role"], "content": [{"type": "input_text", "text": m["content"]}]} for m in messages]
+        if "tools" in payload:
+            payload["tools"] = [{"type": t["type"], **t["function"], "strict": t["function"].get("strict", False)} for t in payload["tools"]]
+    path = "/responses" if is_responses else "/chat/completions"
+    status, answer = gateway.post(path, {"Authorization": f"Bearer {token}"}, payload)
+    if status >= 400:
+        detail = answer
+        while isinstance(detail, dict):
+            detail = next((detail[key] for key in ("error", "message", "detail") if key in detail), str(detail))
+        return "error", detail
+    if is_responses:
+        # convert_responses_result
+        calls = [{"id": o["call_id"], "function": {"name": o["name"], "arguments": o["arguments"]}} for o in answer["output"] if o["type"] == "function_call"]
+        text = "".join(part["text"] for o in answer["output"] if o["type"] == "message" for part in o["content"])
+        return "reply", calls or text
+    message = answer["choices"][0]["message"]
+    return "reply", [{"id": c["id"], "function": c["function"]} for c in message.get("tool_calls") or []] or message["content"]
+
+
+CALLED = [{"id": "call_1", "function": {"name": "get_time", "arguments": "{}"}}]
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_every_model_the_gateway_lists_answers_a_chat_with_and_without_function_tools_over_the_seeded_connection(monkeypatch, earlier):
+    """A new deployment, and one that had the connection from before."""
+    db = _with_earlier_connection(monkeypatch) if earlier else _base_seeded(monkeypatch)
+    module, _ = _seeder(monkeypatch, db)
+    module.main()
+    gateway = OpenAIGateway()
+    _, listed = gateway.get("/models")
+    for model in [m["id"] for m in listed["data"]]:
+        assert _open_webui_chat(db, gateway, f"bgw.{model}") == ("reply", "hi")
+        assert _open_webui_chat(db, gateway, f"bgw.{model}", tools=[TOOL]) == ("reply", CALLED)
+    # One lane, the person's own token, the name as the gateway listed it.
+    assert {path for path, _, _ in gateway.requests} == {"/responses"}
+    assert {headers["Authorization"] for _, headers, _ in gateway.requests} == {"Bearer token-of-a"}
+    assert {body["model"] for _, _, body in gateway.requests} == set(gateway.models)
+    # Each of them said `store: false`: the gateway's account keeps none.
+    assert [body["store"] for _, _, body in gateway.requests] == [False] * len(gateway.requests) and gateway.kept == []
+    # Each model once in the picker: one connection to the gateway, not one for each lane.
+    assert [url for url, _ in _connections(db)].count(OPENAI_URL) == 1
+
+
+def test_the_connection_from_before_the_lane_is_the_one_that_gave_no_reply(monkeypatch):
+    """What the move is for, on the same stub: on Chat Completions a model
+    that refuses function tools there answers Open WebUI's chat with its
+    400, and the person reads that instead of a reply."""
+    db = _with_earlier_connection(monkeypatch)
+    gateway = OpenAIGateway()
+    assert _open_webui_chat(db, gateway, "bgw.example-model-a", tools=[TOOL]) == ("reply", CALLED)
+    assert _open_webui_chat(db, gateway, "bgw.example-reasoning-b") == ("reply", "hi")
+    assert _open_webui_chat(db, gateway, "bgw.example-reasoning-b", tools=[TOOL]) == (
+        "error",
+        "Function tools with reasoning_effort are not supported for example-reasoning-b in /v1/chat/completions. "
+        "To use function tools, use /v1/responses",
+    )
+    kind, shown = _open_webui_chat(db, gateway, "bgw.example-reasoning-c", tools=[TOOL])
+    assert kind == "error" and shown.endswith("To use function tools, use /v1/responses or set reasoning_effort to 'none'")
+    assert {path for path, _, _ in gateway.requests} == {"/chat/completions"}
+
+    # The seeder's next start, and the same chats.
+    module, _ = _seeder(monkeypatch, db)
+    module.main()
+    for model in ("example-reasoning-b", "example-reasoning-c"):
+        assert _open_webui_chat(db, gateway, f"bgw.{model}", tools=[TOOL]) == ("reply", CALLED)
+    # The same start that moved the chats to the lane that keeps them said not to keep them.
+    assert gateway.kept == []
+
+
+def test_a_chat_and_open_webui_s_own_request_over_the_seeded_connection_say_store_false_and_none_is_kept(monkeypatch):
+    """The Responses lane keeps a request and its answer unless the request
+    says `store: false`. The stub keeps as the public page says the service
+    does; that a real gateway does the same is not measured here."""
+    db = _base_seeded(monkeypatch)
+    gateway = OpenAIGateway()
+
+    # What the seeder's defaults are for: the same connection without them.
+    module, _ = _seeder(monkeypatch, db)
+    module.main()
+    without = copy.deepcopy(db)
+    for key in STORE_DEFAULTS:
+        del without.config[key]
+    assert _open_webui_chat(without, gateway, "bgw.example-model-a") == ("reply", "hi")
+    assert [body["input"][0]["content"][0]["text"] for body in gateway.kept] == ["What time is it?"]
+
+    gateway.kept.clear()
+    assert _open_webui_chat(db, gateway, "bgw.example-model-a", tools=[TOOL]) == ("reply", CALLED)
+    assert _open_webui_chat(db, gateway, "bgw.example-reasoning-b", own_request=True) == ("reply", "hi")
+    assert [(path, body["store"]) for path, _, body in gateway.requests[1:]] == [("/responses", False)] * 2
+    assert gateway.kept == []
+
+
+def test_the_store_default_is_added_to_the_defaults_an_administrator_has_and_every_other_default_is_kept(monkeypatch, caplog):
+    db = _base_seeded(monkeypatch)
+    db.config["models.default_params"] = {"temperature": 0.2, "function_calling": "native", "custom_params": {"reasoning_effort": "low"}}
+    db.config["system_model.params"] = {"max_tokens": 200}
+    module, _ = _seeder(monkeypatch, db)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert db.config["models.default_params"] == {
+        "temperature": 0.2,
+        "function_calling": "native",
+        "custom_params": {"reasoning_effort": "low", "store": False},
+    }
+    assert db.config["system_model.params"] == {"max_tokens": 200, "custom_params": {"store": False}}
+    assert "store: false set as a default request parameter (models.default_params, system_model.params)" in caplog.text
+
+    # Taken out since (the form saved without it): the next start puts it back, there alone.
+    del db.config["models.default_params"]["custom_params"]["store"]
+    writes = len(db.config_writes)
+    module.main()
+    assert db.config["models.default_params"]["custom_params"] == {"reasoning_effort": "low", "store": False}
+    assert [key for _, key in db.config_writes[writes:]] == ["models.default_params"]
+
+
+@pytest.mark.parametrize(
+    "theirs",
+    [
+        {"custom_params": {"store": True}},
+        {"custom_params": {"store": "true"}},
+        {"custom_params": {"store": None}},
+        {"store": True},
+        {"custom_params": "store=true"},
+        ["store"],
+        "store",
+    ],
+)
+def test_a_store_an_administrator_named_and_defaults_that_are_no_set_are_left_as_they_are(monkeypatch, theirs, caplog):
+    """`true` is how an administrator keeps the stored responses: the seeder
+    adds `store` only where nothing names it. Defaults in a form the seeder
+    does not know are not rewritten into one it does."""
+    db = _base_seeded(monkeypatch)
+    for key in STORE_DEFAULTS:
+        db.config[key] = copy.deepcopy(theirs)
+    module, _ = _seeder(monkeypatch, db)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert {key: db.config[key] for key in STORE_DEFAULTS} == {key: theirs for key in STORE_DEFAULTS}
+    assert _connections(db)[2:] == [(OPENAI_URL, OWN_CONNECTION)]
+    assert "store: the default request parameters name it already" in caplog.text
+    assert "store: false set" not in caplog.text
+    if theirs in ({"custom_params": {"store": True}}, {"store": True}):
+        gateway = OpenAIGateway()
+        assert _open_webui_chat(db, gateway, "bgw.example-model-a") == ("reply", "hi")
+        assert len(gateway.kept) == 1
+
+
+def test_one_set_of_defaults_that_names_store_does_not_keep_it_from_the_other(monkeypatch):
+    db = _base_seeded(monkeypatch)
+    db.config["system_model.params"] = {"custom_params": {"store": True}}
+    module, _ = _seeder(monkeypatch, db)
+    module.main()
+    assert db.config["models.default_params"] == {"custom_params": {"store": False}}
+    assert db.config["system_model.params"] == {"custom_params": {"store": True}}
+
+
 # ── the function, as the seeder composes it ─────────────────────────────────
 
 TOKENS = {"user-a": "token-of-a", "user-b": "token-of-b"}
@@ -561,6 +897,7 @@ class Gateway:
         self.status = 200
         self.events = []
         self.answer = {"content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 2}}
+        self.headers = {}  # of the answer to a POST
         self.delay = 0
         self.fail = None  # an exception the gateway's answer raises
         self.timeouts = []
@@ -570,8 +907,9 @@ class Gateway:
         gateway = self
 
         class Response:
-            def __init__(self, status, answer, events=()):
+            def __init__(self, status, answer, events=(), headers=None):
                 self.status = status
+                self.headers = dict(headers or {})
                 self._answer = answer
                 self._lines = [f"data: {json.dumps(e)}\n".encode() for e in events]
 
@@ -579,7 +917,7 @@ class Gateway:
                 return self._answer
 
             async def text(self):
-                return json.dumps(self._answer)
+                return self._answer if isinstance(self._answer, str) else json.dumps(self._answer)
 
             @property
             def content(self):
@@ -611,7 +949,7 @@ class Gateway:
                 # (The Claude pipe, which one test runs beside the function, calls the sample's own gateway.)
                 assert allow_redirects is False or not url.startswith(BASE), "an answer that points to another host is not followed"
                 gateway.requests.append(("POST", url, dict(headers or {}), json.loads(data)))
-                return Response(gateway.status, gateway.answer, gateway.events)
+                return Response(gateway.status, gateway.answer, gateway.events, gateway.headers)
 
             async def close(self):
                 gateway.open -= 1
@@ -657,7 +995,7 @@ def test_the_function_s_content_begins_with_a_front_matter_of_its_own(monkeypatc
         "id": "bedrock_gateway_anthropic",
         "description": "Anthropic Messages models of an Amazon Bedrock Gateway, listed and called with each person's "
         "own sign-in token.",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "license": "MIT-0",
     }
     # No `requirements`: Open WebUI installs what a front matter asks for.
@@ -1033,6 +1371,244 @@ def test_the_gateway_s_refusal_is_the_chat_s_error(function):
     gateway.answer = {"message": "not allowed"}
     with pytest.raises(Exception, match="Bedrock Gateway error 403"):
         _chat(_pipe(module))
+    assert gateway.open == 0
+
+
+# A limit's refusal as AWS's guide for the gateway gives it ("Set spend and
+# rate limits", "What happens when a limit is reached"); the account id is a
+# placeholder and the limit's name is made up.
+NOW = datetime.datetime(2026, 6, 28, 9, 30, 12, tzinfo=datetime.timezone.utc).timestamp()
+WINDOW_END = datetime.datetime(2026, 7, 1, tzinfo=datetime.timezone.utc).timestamp()
+GATEWAY_ARN = f"arn:aws:bedrock:us-east-1:123456789012:gateway/{GATEWAY_ID}"
+LIMIT_MESSAGE = (
+    f"gateway_spending_limit_exceeded: The request exceeds spending limit example-monthly-per-person of gateway {GATEWAY_ARN}; "
+    "retry after 2026-07-01T00:00:00Z."
+)
+LIMIT_ANSWER = {"type": "error", "error": {"type": "rate_limit_error", "message": LIMIT_MESSAGE}, "request_id": "req_example"}
+LIMIT_HEADERS = {
+    "x-amzn-gateway-refusal": "gateway_spending_limit_exceeded",
+    "x-amzn-gateway-limit-name": "example-monthly-per-person",
+    "x-amzn-gateway-limit-reset-at": str(int(WINDOW_END)),
+    "x-amzn-gateway-arn": GATEWAY_ARN,
+    "x-amzn-RequestId": "example-request-id",
+    "retry-after": str(int(WINDOW_END - NOW)),
+    "x-should-retry": "false",
+    "x-amzn-example-other": "not the gateway's",
+    "content-type": "application/json",
+}
+LIMIT_REACHED = "Your usage limit for this Amazon Bedrock Gateway is reached."
+NOTHING_OF_THE_OWNER = re.compile(r"arn:|\d{12}|gw_|example-monthly")
+
+
+def _refused(module, gateway, monkeypatch, caplog, status, answer, headers=None, stream=False):
+    """The text of the chat's error (what Open WebUI puts on the page for a
+    function's exception) and what the function logged."""
+    gateway.status, gateway.answer, gateway.headers = status, answer, headers or {}
+    monkeypatch.setattr(module.time, "time", lambda: NOW)
+    caplog.clear()
+    with caplog.at_level(logging.INFO), pytest.raises(Exception) as raised:
+        _chat(_pipe(module), stream=stream)
+    assert gateway.open == 0
+    return str(raised.value), [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "case, headers, answer, expected",
+    [
+        ("the guide's headers and message", LIMIT_HEADERS, LIMIT_ANSWER, f"{LIMIT_REACHED} It ends at 2026-07-01 00:00 UTC."),
+        ("no header: the code and the time of the message", {}, LIMIT_ANSWER, f"{LIMIT_REACHED} It ends at 2026-07-01 00:00 UTC."),
+        (
+            "the answer in OpenAI's shape: the code beside the message",
+            {},
+            {"error": {"message": LIMIT_MESSAGE.split(": ", 1)[1], "type": "rate_limit_error", "code": "gateway_spending_limit_exceeded"}},
+            f"{LIMIT_REACHED} It ends at 2026-07-01 00:00 UTC.",
+        ),
+        (
+            # A part of a second is the whole second: 10:00:00.001 is not yet over at 10:00.
+            "a time with a part of a second, written with a capital",
+            {},
+            {"type": "error", "error": {"type": "rate_limit_error", "message": "gateway_spending_limit_exceeded: Retry after 2026-06-28T10:00:00.001Z."}},
+            f"{LIMIT_REACHED} It ends at 2026-06-28 10:01 UTC.",
+        ),
+        (
+            "Retry-After as a date, before the window's end",
+            {**LIMIT_HEADERS, "retry-after": "Sun, 28 Jun 2026 10:00:00 GMT"},
+            "",
+            f"{LIMIT_REACHED} It ends at 2026-06-28 10:00 UTC.",
+        ),
+        (
+            "a time more than 400 days off is not one; the next is taken",
+            {"x-amzn-gateway-refusal": "gateway_spending_limit_exceeded", "retry-after": str(401 * 86400), "x-amzn-gateway-limit-reset-at": str(int(WINDOW_END))},
+            "",
+            f"{LIMIT_REACHED} It ends at 2026-07-01 00:00 UTC.",
+        ),
+        (
+            # A window that ends between two minutes: the minute after, never the one before.
+            "the header alone, as a caller from another account gets the message",
+            {"x-amzn-gateway-refusal": "gateway_spending_limit_exceeded", "x-amzn-gateway-limit-reset-at": str(int(NOW) + 3 * 3600 + 1)},
+            {"type": "error", "error": {"type": "rate_limit_error", "message": "gateway_spending_limit_exceeded: The request exceeds a limit"}},
+            f"{LIMIT_REACHED} It ends at 2026-06-28 12:31 UTC.",
+        ),
+        (
+            # A cap that refills all the time: sooner than its window's end, and that is the time given.
+            "the message's time and Retry-After before the window's end",
+            {**LIMIT_HEADERS, "retry-after": "900"},
+            {"type": "error", "error": {"type": "rate_limit_error", "message": LIMIT_MESSAGE.replace("2026-07-01T00:00:00Z", "2026-06-28T09:45:12.500Z")}},
+            f"{LIMIT_REACHED} It ends at 2026-06-28 09:46 UTC.",
+        ),
+        (
+            "Retry-After before the window's end, no time in the message",
+            {**LIMIT_HEADERS, "retry-after": "900"},
+            "",
+            f"{LIMIT_REACHED} It ends at 2026-06-28 09:46 UTC.",
+        ),
+        (
+            "a limit of requests: Retry-After alone, a few seconds",
+            {"x-amzn-gateway-refusal": "gateway_spending_limit_exceeded", "Retry-After": "7"},
+            {"type": "error", "error": {"type": "rate_limit_error", "message": f"gateway_spending_limit_exceeded: of gateway {GATEWAY_ARN}"}},
+            f"{LIMIT_REACHED} It ends within two minutes.",
+        ),
+        (
+            "Retry-After alone, an hour",
+            {"x-amzn-gateway-refusal": "gateway_spending_limit_exceeded", "retry-after": "3600"},
+            "",
+            f"{LIMIT_REACHED} It ends at 2026-06-28 10:31 UTC.",
+        ),
+        (
+            "no time anywhere",
+            {},
+            {"type": "error", "error": {"type": "rate_limit_error", "message": f"gateway_spending_limit_exceeded: of gateway {GATEWAY_ARN}"}},
+            f"{LIMIT_REACHED} Try again later.",
+        ),
+        (
+            "times that are not times: one that has passed, one that is no number",
+            {"x-amzn-gateway-refusal": "gateway_spending_limit_exceeded", "x-amzn-gateway-limit-reset-at": "12", "retry-after": "soon"},
+            {"type": "error", "error": {"type": "rate_limit_error", "message": LIMIT_MESSAGE.replace("2026-07-01", "2026-02-31")}},
+            f"{LIMIT_REACHED} Try again later.",
+        ),
+    ],
+)
+def test_a_person_a_limit_of_the_gateway_refused_reads_one_sentence_with_the_time_it_ends_and_the_log_has_the_answer(
+    function, monkeypatch, caplog, stream, case, headers, answer, expected
+):
+    module, gateway = function
+    shown, logged = _refused(module, gateway, monkeypatch, caplog, 429, answer, headers, stream)
+    assert shown == expected
+    assert not NOTHING_OF_THE_OWNER.search(shown)
+    # The log: one line, the gateway's answer as it came and the headers that say which limit.
+    [line] = logged
+    assert line.startswith("bedrock_gateway_anthropic: the gateway answered 429: ")
+    assert (answer if isinstance(answer, str) else json.dumps(answer)) in line
+    for name, value in headers.items():
+        if name.lower().startswith(("x-amzn-gateway-", "x-amzn-requestid")) or name.lower() == "retry-after":
+            assert f'"{name.lower()}": "{value}"' in line
+    assert "content-type" not in line and "x-should-retry" not in line and "x-amzn-example-other" not in line
+    assert not any(token in line for token in TOKENS.values())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "status, headers, answer, expected",
+    [
+        # The gateway's own throttle and a model's: 429, and not a person's limit.
+        (
+            429,
+            {"x-amzn-gateway-refusal": "gateway_throttled", "retry-after": "1"},
+            {"type": "error", "error": {"type": "rate_limit_error", "message": f"gateway_throttled: gateway {GATEWAY_ARN} is throttled"}},
+            "Bedrock Gateway error 429: gateway_throttled: gateway [ARN] is throttled",
+        ),
+        (
+            429,
+            {"retry-after": "1"},
+            {"type": "error", "error": {"type": "rate_limit_error", "message": "Too many requests"}},
+            "Bedrock Gateway error 429: Too many requests",
+        ),
+        # The code of a limit under another status is not taken for a limit.
+        (
+            403,
+            {"x-amzn-gateway-refusal": "gateway_spending_limit_exceeded", "x-amzn-gateway-limit-reset-at": str(int(WINDOW_END))},
+            LIMIT_ANSWER,
+            "Bedrock Gateway error 403: gateway_spending_limit_exceeded: The request exceeds spending limit "
+            "example-monthly-per-person of gateway [ARN]; retry after 2026-07-01T00:00:00Z.",
+        ),
+        (
+            503,
+            {"x-amzn-gateway-refusal": "admission_unavailable"},
+            {"type": "error", "error": {"type": "api_error", "message": f"admission_unavailable: {GATEWAY_ARN}."}},
+            "Bedrock Gateway error 503: admission_unavailable: [ARN].",
+        ),
+        (
+            403,
+            {},
+            {
+                "message": "User: arn:aws:sts::123456789012:assumed-role/example-role/a-person is not authorized to perform: "
+                f"bedrock:InvokeGateway on resource: {GATEWAY_ARN} (account 123456789012)"
+            },
+            "Bedrock Gateway error 403: User: [ARN] is not authorized to perform: bedrock:InvokeGateway on resource: [ARN] "
+            "(account [account id])",
+        ),
+        # An ARN of another partition, in quotes, at a sentence's end; an answer that is not JSON.
+        (
+            400,
+            {},
+            'no such model in "arn:aws-us-gov:bedrock:us-gov-west-1:000000000000:gateway/gw_OTHER1234567890abcdef".',
+            'Bedrock Gateway error 400: no such model in "[ARN]".',
+        ),
+        (500, {}, "", "Bedrock Gateway error 500."),
+        # ARNs as they are not usually written, and what stands beside one.
+        (400, {}, {"message": f"no {GATEWAY_ARN.upper()} here"}, "Bedrock Gateway error 400: no [ARN] here"),
+        (400, {}, {"message": "role arn:aws:iam::123456789012:role/a,b/c, or (arn:aws:sts::123456789012:assumed-role/a/b@example.com)."},
+         "Bedrock Gateway error 400: role [ARN], or ([ARN])."),
+        (400, {}, {"message": "of arn:*:bedrock:us-east-1:123456789012:gateway/'gw_x'"}, "Bedrock Gateway error 400: of [ARN]'"),
+        # An account id beside a letter, an underscore, a hyphen.
+        (400, {}, {"message": "account123456789012 denied, role_123456789012 and 123456789012abc, a-123456789012-b"},
+         "Bedrock Gateway error 400: account[account id] denied, role_[account id] and [account id]abc, a-[account id]-b"),
+        # A word that ends like the start of an ARN is a word.
+        (400, {}, {"message": "warn: the barn:door is open"}, "Bedrock Gateway error 400: warn: the barn:door is open"),
+        # Where one could be left, nothing of the message: an ARN with its
+        # colons written another way, a longer run of digits, an answer
+        # whose sentence is not where a sentence is.
+        (400, {}, {"message": "path /x?r=arn%3Aaws%3Abedrock%3Aus-east-1%3A000000000000%3Agateway%2Fgw_x"}, "Bedrock Gateway error 400."),
+        (400, {}, {"message": "of arn\\u003aaws\\u003abedrock"}, "Bedrock Gateway error 400."),
+        (400, {}, {"message": "request 1234567890123456 failed"}, "Bedrock Gateway error 400."),
+        (400, {}, {"Code": "x", "Detail": {"Text": f"of {GATEWAY_ARN}"}}, "Bedrock Gateway error 400."),
+        (400, {}, [f"of {GATEWAY_ARN}"], "Bedrock Gateway error 400."),
+        (400, {}, {"Message": f"of {GATEWAY_ARN}"}, "Bedrock Gateway error 400: of [ARN]"),
+        # Replaced first, cut after: a cut never makes an id one that is not seen.
+        (400, {}, {"message": "x" * 390 + " 123456789012"}, "Bedrock Gateway error 400: " + "x" * 390 + " [account "),
+        (400, {}, {"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens: 5000000 > 64000"}},
+         "Bedrock Gateway error 400: max_tokens: 5000000 > 64000"),
+    ],
+)  # fmt: skip
+def test_any_other_answer_of_the_gateway_is_shown_without_an_arn_or_an_account_id_and_logged_whole(
+    function, monkeypatch, caplog, stream, status, headers, answer, expected
+):
+    module, gateway = function
+    shown, logged = _refused(module, gateway, monkeypatch, caplog, status, answer, headers, stream)
+    assert shown == expected
+    assert not re.search(r"(?<![a-z])arn:|\d{12}", shown, re.IGNORECASE) and LIMIT_REACHED not in shown
+    [line] = logged
+    assert (answer if isinstance(answer, str) else json.dumps(answer)) in line
+
+
+def test_a_long_answer_is_shown_and_logged_in_part(function, monkeypatch, caplog):
+    module, gateway = function
+    shown, [line] = _refused(module, gateway, monkeypatch, caplog, 400, {"message": f"{GATEWAY_ARN} " * 200})
+    assert shown.startswith("Bedrock Gateway error 400: [ARN] [ARN] ") and len(shown) <= 430 and "arn:" not in shown
+    assert 4000 < len(line) < 4200
+    # An answer that is JSON too deep to read is its own text, and not the reader's error.
+    shown, _ = _refused(module, gateway, monkeypatch, caplog, 400, "[" * 100000)
+    assert shown == "Bedrock Gateway error 400: " + "[" * 400
+
+
+def test_an_answer_that_cannot_be_read_is_still_a_sentence(function, monkeypatch, caplog):
+    module, gateway = function
+    gateway.answer = object()  # json.dumps of it raises, as a body that ends early does
+    gateway.status = 502
+    with caplog.at_level(logging.INFO), pytest.raises(Exception) as raised:
+        _chat(_pipe(module))
+    assert str(raised.value) == "Bedrock Gateway error 502: (the answer could not be read: TypeError)"
     assert gateway.open == 0
 
 
