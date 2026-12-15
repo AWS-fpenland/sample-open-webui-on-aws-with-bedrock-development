@@ -56,6 +56,164 @@ aws sts get-caller-identity --profile YOUR_PROFILE
 
 Treat an unknown account or role as a stop condition.
 
+### VPC Block Public Access
+
+[VPC Block Public Access](https://docs.aws.amazon.com/vpc/latest/userguide/security-vpc-bpa.html)
+is a setting of one account in one Region that blocks internet traffic through
+the internet gateways of every VPC there; an organization can set it for its
+accounts with a
+[declarative policy](https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_declarative_policies.html).
+Where it is on, this sample does not deploy as it is. Read it before the first
+deploy:
+
+```bash
+aws ec2 describe-vpc-block-public-access-options \
+  --profile YOUR_PROFILE --region YOUR_DEPLOYMENT_REGION \
+  --query 'VpcBlockPublicAccessOptions.[InternetGatewayBlockMode,ExclusionsAllowed,ManagedBy]' \
+  --output text
+```
+
+- `off`: nothing to do.
+- `block-ingress` or `block-bidirectional`: the deployment stops at its last
+  stack. `OpenWebUI-Compute` puts a CloudFront VPC origin on the internal load
+  balancer, and CloudFront refuses one in a subnet under the block. The stack
+  rolls back, and the stacks made before it stay up and billed
+  ([Troubleshooting](#compute-stack-fails-with-block-public-access-enabled)).
+
+What you can do where it is on:
+
+- **An exclusion for the load balancer's subnets.** An exclusion takes one
+  VPC or subnet out of the block. The second value of the read says whether
+  this account may make one: with `not-allowed` its organization forbids them.
+  An exclusion is made in the account that owns the VPC, by someone allowed to
+  (`ec2:CreateVpcBlockPublicAccessExclusion`); the sample's stacks never make
+  one, because the block is a decision of whoever runs the account, and
+  opening it is theirs as well. The subnets to exclude are the two private
+  subnets of `OpenWebUI-Network`: the internal load balancer is in them, they
+  have no route to an internet gateway, and the public subnets, where the NAT
+  gateways are, stay under the block. They are made by `OpenWebUI-Network`,
+  so that stack has to exist before they can be excluded:
+
+  1. Deploy the network stack alone. `--network-only` goes with the options of
+     your deploy command ([Deploy](#deploy)); it makes `OpenWebUI-Network`,
+     prints the VPC's id and the ids of its private subnets, and stops.
+
+     ```bash
+     ./deploy.sh --image-latest --profile YOUR_PROFILE --region us-east-1 --network-only
+     ```
+
+     To read the private subnets again later (the stack's output
+     `PrivateSubnetIds` names the same two):
+
+     ```bash
+     aws ec2 describe-subnets \
+       --profile YOUR_PROFILE --region us-east-1 \
+       --filters "Name=tag:aws:cloudformation:stack-name,Values=OpenWebUI-Network" \
+                 "Name=tag:aws-cdk:subnet-type,Values=Private" \
+       --query 'Subnets[].[SubnetId,AvailabilityZone]' --output text
+     ```
+
+  2. Have each private subnet excluded, in both directions: the command once
+     for each of the two.
+
+     ```bash
+     aws ec2 create-vpc-block-public-access-exclusion \
+       --profile YOUR_PROFILE --region us-east-1 \
+       --subnet-id subnet-XXXXXXXXXXXXXXXXX \
+       --internet-gateway-exclusion-mode allow-bidirectional
+     ```
+
+  3. Wait until the `State` of both is `create-complete`:
+
+     ```bash
+     aws ec2 describe-vpc-block-public-access-exclusions \
+       --profile YOUR_PROFILE --region us-east-1 --max-results 100 \
+       --query 'VpcBlockPublicAccessExclusions[].[ExclusionId,ResourceArn,InternetGatewayExclusionMode,State]' \
+       --output text
+     ```
+
+  4. Run the deploy command again, without `--network-only`.
+
+  These steps are for `block-ingress`, the mode they were measured under
+  (below). Under `block-bidirectional` they are not enough by AWS's
+  statement: that mode also blocks the NAT gateways, which are in the public
+  subnets, and the tasks pull the Open WebUI image through them.
+
+- **An exclusion for the whole VPC**, the other way and the wider opening: in
+  step 2, one command with `--vpc-id vpc-XXXXXXXXXXXXXXXXX` in place of
+  `--subnet-id`. AWS states that an exclusion of a VPC applies to all its
+  subnets
+  ([Create and delete exclusions](https://docs.aws.amazon.com/vpc/latest/userguide/security-vpc-bpa-basics.html)),
+  the public ones with the NAT gateways among them. That is AWS's statement:
+  it is not measured with this sample, in either mode.
+
+- **Another account or Region** where the mode is `off`.
+
+An exclusion is in none of the sample's stacks, so removing the deployment
+does not remove it: [Cleanup](#cleanup) says when to delete it.
+
+`deploy.sh` makes the same read before it creates or writes anything
+(`ec2:DescribeVpcBlockPublicAccessOptions`). With `off` it goes on. With a
+block it looks for the VPC of `OpenWebUI-Network` (`ec2:DescribeVpcs`), for
+that stack's private subnets (`ec2:DescribeSubnets`) and for finished
+`allow-bidirectional` exclusions
+(`ec2:DescribeVpcBlockPublicAccessExclusions`). It goes on when every
+private subnet holds one, or the VPC does, and says which it found; with
+the private subnets alone under `block-bidirectional` it goes on with a
+warning that the NAT gateways are not covered. Otherwise
+it says what will fail and what to do, and stops: the commands it prints
+name the subnets that still have no exclusion (under `block-bidirectional`,
+the VPC). Where an exclusion it would accept is still being made
+(`create-in-progress`, `update-in-progress`), it names that exclusion and
+its state, prints no command to make another, and stops: run it again once
+the state is `create-complete`. `--network-only` is not stopped.
+`--ignore-vpc-block-public-access` makes the script go on whatever it found:
+use it when the reads of subnets or exclusions are refused to the deploying
+role and you know the exclusions are there. When the first read is refused,
+or the installed AWS CLI does not know the call, the script says that it
+could not read the setting and goes on. A deployment role that lists its
+actions needs the four named here for the check to decide anything.
+
+What was measured, and what is AWS's statement:
+
+- Measured (us-east-1, 2026-12-14, `block-ingress`, no exclusion): the VPC
+  origin is refused, `OpenWebUI-Compute` ends in `ROLLBACK_COMPLETE` and the
+  other stacks are created.
+- Measured, in one run (us-east-1, 2026-12-14 to 15, `block-ingress`, the
+  account allowed exclusions): two `allow-bidirectional` exclusions, one for
+  each private subnet of `OpenWebUI-Network`, both `create-complete` after
+  the network stack and before `OpenWebUI-Compute` began. The public subnets
+  were not excluded, and neither was the VPC. The VPC origin was created,
+  `OpenWebUI-Compute` reached `CREATE_COMPLETE`, a task ran healthy, and the
+  application answered.
+- What that run did not exercise: it deployed a commit of this sample from
+  before `--network-only` and the script's check existed, and made the
+  exclusions beside the deploy. So the script's own path under a block (stop,
+  `--network-only`, go on once the subnets are excluded) is shown by its
+  tests against a stand-in for the AWS CLI, not by a deployment.
+- Not measured with this sample: an exclusion of the whole VPC. That it is
+  enough is AWS's statement: AWS lists CloudFront VPC origins among what the
+  block stops
+  ([AWS service impact and support](https://docs.aws.amazon.com/vpc/latest/userguide/security-vpc-bpa-basics.html)),
+  says that CloudFront sends no connection to a subnet under it
+  ([CloudFront FAQ, "How does VPC origins work with AWS VPC Block Public Access?"](https://aws.amazon.com/cloudfront/faqs/)),
+  and tells those who use the block to exclude the VPC or the origin's private
+  subnets before they make a VPC origin
+  ([Migrate Amazon CloudFront public origins to private VPC origins, Prerequisites](https://aws.amazon.com/blogs/networking-and-content-delivery/migrate-amazon-cloudfront-public-origins-to-private-vpc-origins/)).
+- Not measured: `block-bidirectional`. AWS's documentation says that it also
+  blocks traffic through NAT gateways, which is how the tasks pull the Open
+  WebUI image and reach the services that have no VPC endpoint here
+  ([Network](#network-nat-gateways-and-vpc-endpoints)). So the exclusions of
+  the private subnets that were measured under `block-ingress` leave the NAT
+  gateways blocked there, and more than the VPC origin would fail; whether
+  `OpenWebUI-Network` itself deploys under it is not measured either.
+- Not measured: an `allow-egress` exclusion. AWS describes it as leaving
+  inbound traffic blocked, which is why the steps above ask for
+  `allow-bidirectional`.
+- AWS also states that turning the block on for the subnets of a VPC origin
+  that already serves ends CloudFront's connections to it: a deployment that
+  runs stops answering until those subnets are excluded.
+
 ### Region and model prerequisites
 
 The script defaults to `us-east-1`, the documented region for the full
@@ -252,7 +410,9 @@ one the image pins in `backend/requirements.txt`:
   `adminApiRateLimit` and `adminApiBurstLimit` (keys of
   `infra/deploy.config.json`, or `-c` with bare CDK) change that, and the
   API writes a line for each request to a log group
-  ([Console and API](METERING.md#console-and-api)).
+  ([Console and API](METERING.md#console-and-api)). A deployment that has
+  the module does not lose it by a deploy without the option:
+  [De-wire the module](METERING.md#de-wire-the-module) has the three steps.
 - **Scheduled model refresh:** set `ENABLE_MODEL_REFRESH=true` in `.env` and,
   optionally, `MODEL_REFRESH_RATE_HOURS=24`. With `--metering`, read
   [the model list with the scheduled refresher](METERING.md#the-model-list-with-the-scheduled-refresher)
@@ -349,7 +509,7 @@ A value a setting does not take stops the synthesis.
 | `redisSnapshotRetentionDays` | `0` | `0` to `35` | Days ElastiCache keeps each daily snapshot of the Redis node. `0`, the default, takes no snapshot. |
 | `redisSnapshotNode` | unset | a node id | The Redis node the snapshot is taken from. Only for turning snapshots on in a deployment that exists (below); refused while `redisSnapshotRetentionDays` is `0`. |
 | `redisFailover` | `off` | `on`, `off` | `on` adds a second Redis node in another Availability Zone and lets ElastiCache promote it when the first fails. |
-| `redisAccessControl` | `off` | `off`, `attached`, `optional`, `required` | Whether Redis asks its clients for a user name and a password. Four values, taken one at a time: [Redis access control](#redis-access-control). |
+| `redisAccessControl` | `off` | `off`, `attached`, `optional`, `required` | Whether Redis asks its clients for a user name and a password. Four values, taken in order in a deployment that serves: [Redis access control](#redis-access-control). |
 | `redisPasswordSerial` | `1` | `1` to `9999` | Which generated password the application's Redis user has; raising it by one makes a new one ([Redis access control](#redis-access-control)). Refused while `redisAccessControl` is `off`. |
 
 What keeps the data needs no setting. The stores a deployment cannot
@@ -556,20 +716,54 @@ asks for.
 `attached` and `optional` protect nothing. They are the steps on the way,
 not places to stay.
 
+**Why it is off by default.** Three reasons, none of them against turning
+it on:
+
+- A default has to pass on the update of a deployment that exists; the
+  snapshot default is `0` for the same reason (the note in
+  `infra/lib/data-settings.ts`). A
+  deployment made before this setting existed is at `off`. Were the default
+  `required`, its next deploy would go from `off` straight to `required`,
+  and Redis would refuse the running tasks until the Compute stack had
+  replaced them (the order, below).
+- The role CloudFormation deploys the Data stack with must read the
+  password's secret ("Where the password is", below). The default CDK
+  bootstrap's role can; a narrowed one cannot until it is granted, and
+  until then a default other than `off` would fail its Data stack.
+- In a deployment as the sample makes it, Redis's security group admits
+  the application's tasks and nothing else, and the tasks hold the
+  password. So `required` keeps out no client that reaches Redis today:
+  what it adds is against a client that the security group is later
+  opened to.
+
+**A new deployment that wants it** sets `required` in
+`infra/deploy.config.json` before the first deploy, with a deploying role
+that is allowed `secretsmanager:GetSecretValue` on the password's secret
+(the default CDK bootstrap's is): the Data stack is created before the
+Compute stack, so the first task starts with the password, and there is
+no order to keep.
+
 Give the setting like the ones above: a key of `infra/deploy.config.json`
 (`devRedisAccessControl`, `prodRedisAccessControl` for a named environment)
 or, with bare CDK, context. Any other value stops the synthesis.
 
 **The order, in a deployment that serves.** One value at a time, one deploy
-for each, and let each deploy finish:
+for each (one exception, below), and let each deploy finish:
 
 - Up: `off` → `attached` → `optional` → `required`.
 - Down: `required` → `optional` → `attached` → `off`.
 
-A deployment that does not exist yet can start at any value: the Data
-stack is created before the Compute stack, so the first task starts with
-the password. Do not skip a value in a deployment that serves. The Data
-stack is deployed before the Compute stack, so from `off` or `attached`
+One pair may be taken in one deploy: `off` straight to `optional`. The
+Data stack is deployed before the Compute stack, and at `optional` the
+Data stack is `attached`'s, which leaves the open `default` in the group.
+So that deploy is `attached` and then `optional`, in the order above: the
+running tasks, which send no password, are let in until the Compute stack
+has replaced them with tasks that sign in. If the Compute stack's update
+fails, the deployment is where `attached` leaves it. A deployment with one
+task was taken this way with Open WebUI running (measured, below).
+
+Apart from that pair, do not skip a value in a deployment that serves. The
+Data stack is deployed before the Compute stack, so from `off` or `attached`
 straight to `required` Redis refuses the running tasks before the new ones
 exist; and
 from `optional` or `required` straight to `off` the Data stack would
@@ -722,11 +916,42 @@ the password from the start. What follows from the table:
   `{{resolve:secretsmanager:…}}`. The events written after a password's
   secret was deleted were not compared with it.
 
-Not measured: Open WebUI itself on any of these steps, among it whether
-its Redis client connects again after Redis closes a connection; a
-two-node group (`redisFailover=on`); a Redis version other than 7.1.0;
-load during a step. The steps were run on the group alone, with the
-client above in the place of the tasks.
+The steps in the table were run on the group alone, with the client above
+in the place of the tasks.
+
+**With Open WebUI running.** Two of the steps up were then taken in a
+deployment of this sample that serves, by two deploys, with Open WebUI
+v0.14.0. What bounds the result: one task, one node, Redis 7.1, and about
+one request a minute at the load balancer throughout.
+
+| | `off` → `optional`, one deploy (Data, then Compute) | `optional` → `required` (Data alone) |
+|---|---|---|
+| What was `modifying`, and how long | The replication group, 1 min 34 s. The Data stack's update took 2 min 52 s. | The user group, 2 min 18 s; the replication group stayed `available`. The Data stack's update took 2 min 35 s. |
+| The tasks | Replaced by the Compute stack: the service was steady 10 min 9 s after that update began. | Not replaced: the Compute stack had no change. |
+| 5xx, from the load balancer and from the task | 0 | 0 |
+| Failed sign-ins to Redis (`AuthenticationFailures`), and commands refused (`CommandAuthorizationFailures`) | 0 | 0 |
+| Redis errors in the task's log (`WRONGPASS`, `NOAUTH`, `NOPERM`, a connection error, a traceback) | 0 | 0 |
+| The connections that were open | Not read: the tasks were replaced. The keys Redis held were kept. | 14 before, during and after (ElastiCache's own among them), none new, and the commands kept their rate. So the task's connections stayed open and went on working, which with `default` closed means they were signed in as `openwebui` (inferred, not read). |
+| Log lines holding a Redis URL with the password | 0 | 0, over all the log group keeps |
+| Replaced | The task definition's revision, nothing else. | Nothing. |
+
+A task started after `default` was closed was read as well (the service's
+tasks were replaced with `aws ecs update-service --force-new-deployment`):
+it opened 4 connections, with no failed sign-in, no refused command and
+no Redis error in its log, and the commands kept their rate, so its
+connections signed in. The service was steady 10 min 1 s after the call,
+with no 5xx.
+
+So with one task and next to no traffic, neither deploy cost the
+application anything that these measures show. The zeros of 5xx are from
+about one request a minute and are weak evidence for a deployment under
+load.
+
+Not measured: a two-node group (`redisFailover=on`); a Redis version
+other than 7.1; load during a step, and a signed-in person's chat during
+one; whether Open WebUI's Redis client connects again after Redis closes
+a connection (by the count above, Redis closed none at `required`);
+more than one task; Open WebUI on the steps down and on a new password.
 
 ### Network: NAT gateways and VPC endpoints
 
@@ -1090,6 +1315,17 @@ it when the bootstrap is managed elsewhere (a customised template, another
 team's pipeline). With a qualifier of your own, set
 `@aws-cdk/core:bootstrapQualifier` in the `context` of `infra/cdk.json`: the
 stacks, `cdk bootstrap` and the script's read then all use that qualifier.
+The script gives `cdk bootstrap` an empty `--app`, so that the CDK CLI does
+not build the stacks for it: a first deployment is bootstrapped before it has
+an address or an image. To bootstrap by hand in `infra/`, do the same
+(`npx cdk bootstrap aws://ACCOUNT/REGION --app ""`): without it the CLI builds
+the application first and, on a first deployment, stops at
+`No application address`.
+Before any of this the script reads the Region's VPC Block Public Access and
+stops when it is on and neither the deployment's private subnets nor its VPC
+are excluded;
+`--network-only` and `--ignore-vpc-block-public-access` belong to that case:
+[VPC Block Public Access](#vpc-block-public-access).
 `--environment dev` (or `prod`) deploys the `OpenWebUI-Dev-*`
 (`OpenWebUI-Prod-*`) stacks, whose resources carry the environment's name, so
 that two deployments can share an account and region.
@@ -1098,7 +1334,11 @@ that two deployments can share an account and region.
 
 The supported script:
 
-1. validates local tools, AWS credentials, account, and configuration;
+1. validates local tools, AWS credentials, account, and configuration, and
+   reads the Region's [VPC Block Public Access](#vpc-block-public-access):
+   where it is on and neither the deployment's private subnets nor its VPC
+   are excluded, the script stops here, before it has written or created
+   anything;
 2. checks the application settings in `.env` and keeps them in
    `infra/deploy.config.json`;
 3. installs the CDK dependencies as `infra/package-lock.json` names them
@@ -1115,7 +1355,9 @@ The supported script:
    `infra/deploy.config.json`;
 7. finds the application's address (below); and
 8. runs `cdk deploy --all` with the selected feature/sizing contexts and
-   prints the stacks' outputs from the file `cdk deploy` wrote.
+   prints the stacks' outputs from the file `cdk deploy` wrote. With
+   `--network-only` it deploys `OpenWebUI-Network` in place of `--all`, prints
+   the VPC's id and its private subnets' ids, and ends: no second run follows.
 
 The script ends there. It makes no call to AWS after `cdk deploy`: the task
 definition, the app client and the service are what CloudFormation deployed.
@@ -1551,8 +1793,18 @@ coverage reads Unhealthy.
   Amazon ECR through the VPC's two Amazon ECR interface endpoints and the
   image layers through its Amazon S3 gateway endpoint, and the task security
   group allows all outbound traffic. GuardDuty sets up the agent's connection
-  for the telemetry itself: a link-local address, or a `guardduty-data` VPC
-  endpoint that it creates.
+  for the telemetry itself. In the measured run below it made a
+  `guardduty-data` interface endpoint in the VPC's two private subnets, with
+  a security group of its own named `GuardDutyManagedSecurityGroup-<vpc id>`
+  (inbound 443 from the VPC's range); both carry the tag
+  `GuardDutyManaged`:`true` and are in none of the sample's stacks, which
+  matters when the deployment is removed ([Cleanup](#cleanup)).
+- **Measured**, in one run (us-east-1, 2026-12-15, Runtime Monitoring on with
+  `ECS_FARGATE_AGENT_MANAGEMENT` `ENABLED`): the task's two containers,
+  `OpenWebUI` and `aws-guardduty-agent-…`, both read `RUNNING` 5 and 54
+  minutes after the task started, and GuardDuty's coverage of
+  `open-webui-cluster` read `HEALTHY` with no issue 31 and 54 minutes after
+  it. Nothing else was set for the agent. It is one account and one task.
 
 GuardDuty's requirements are in
 [Prerequisites for AWS Fargate (Amazon ECS only) support](https://docs.aws.amazon.com/guardduty/latest/ug/prereq-runtime-monitoring-ecs-support.html).
@@ -1787,6 +2039,44 @@ Deleting `OpenWebUI-Compute` is not a data operation — Aurora, Cognito, the
 upload bucket, and the metering table belong to the other stacks. Confirm those
 stacks are still `CREATE_COMPLETE`, then re-run the same deploy command.
 
+### Compute stack fails with `Block Public Access enabled`
+
+The create of `OpenWebUI-Compute` fails at the resource `VpcOrigin`
+(`AWS::CloudFront::VpcOrigin`), and CloudFormation's events give its reason
+as:
+
+```text
+You can't update an endpoint group that has endpoints in a subnet with Block Public Access enabled
+```
+
+The distribution fails with it, no ECS service or task is made, and the stack
+rolls back to `ROLLBACK_COMPLETE`. The other stacks are complete and billed.
+[VPC Block Public Access](#vpc-block-public-access) is on in the Region and
+the load balancer's subnets are not excluded from it; `deploy.sh` stops
+before this unless it could not read the setting, read a mode it does not know, or was
+run with `--ignore-vpc-block-public-access`. Confirm it:
+
+```bash
+aws ec2 describe-vpc-block-public-access-options \
+  --profile "$PROFILE" --region "$REGION" \
+  --query 'VpcBlockPublicAccessOptions.[InternetGatewayBlockMode,ExclusionsAllowed]' \
+  --output text
+```
+
+Then one of two:
+
+- **Go on in this account and Region.** The VPC and its subnets exist now:
+  read the private subnets with the `describe-subnets` command of
+  [VPC Block Public Access](#vpc-block-public-access), step 1, and have them
+  excluded as in its steps 2 and 3. A stack
+  whose first create rolled back cannot be updated, so delete
+  `OpenWebUI-Compute` with the `delete-stack` and `wait` commands of the
+  section above, "A failed create leaves the stack in `ROLLBACK_FAILED`" (it
+  holds no data), and run the same deploy command again.
+- **Leave.** Where the account allows no exclusion (`not-allowed`), or nobody
+  will make one, remove the stacks that are left with [Cleanup](#cleanup) and
+  deploy in an account or Region where the mode is `off`.
+
 ### Sign-in redirects or reports `redirect_mismatch`
 
 Compare the address people use with the Auth stack's `AppCallbackUrl` output
@@ -1876,12 +2166,11 @@ the `…-fault-refusals` alarm notifies when the cause is metering's own (503 or
 
 > [!WARNING]
 > Cleanup is destructive and can still leave retained, billable resources. Run
-> it only in the intended account/region after reviewing CloudFormation change
-> scope, backups, and retained data. Never use placeholders without confirming
+> it only in the intended account/region after reviewing the stack list,
+> backups, and retained data. Never use placeholders without confirming
 > `aws sts get-caller-identity`.
 
-Set and verify the exact profile/region, then inventory the named stacks before
-running CDK:
+Set and verify the exact profile/region, then inventory the named stacks:
 
 ```bash
 PROFILE=YOUR_PROFILE
@@ -1897,57 +2186,235 @@ aws cloudformation describe-stacks \
 ```
 
 Stop unless the account, region, and stack list exactly match the deployment you
-intend to remove. From the repository root, prepare a clean clone for synthesis:
+intend to remove.
+
+The stacks are deleted by CloudFormation itself, one at a time, each after the
+stacks that read from it. The commands need the AWS CLI and the stack names
+above, and nothing from a clone of this repository: no
+`infra/deploy.config.json`, no `npm ci`, no build, no address and no image. Run
+them from any directory, with a new clone or with none. They remove a
+deployment whose first deploy never completed (no address was ever written,
+`OpenWebUI-Compute` in `ROLLBACK_COMPLETE` or absent) the same way as a
+complete one, with or without the Metering stack.
+
+`cdk destroy` is not the way out: the CDK CLI builds the application before it
+deletes anything, and the application refuses to build without the
+deployment's address and image. A new clone has neither, and a deployment
+that never completed has no address.
+
+Where exclusions from
+[VPC Block Public Access](#vpc-block-public-access) were made for the
+deployment, read "Exclusions from VPC Block Public Access" below the loop
+before you answer its last question: they are deleted between
+`OpenWebUI-Compute` and `OpenWebUI-Network`.
+
+For a named environment, set `STACK_PREFIX` to `OpenWebUI-Dev-` or
+`OpenWebUI-Prod-` in the first line:
 
 ```bash
-npm --prefix infra ci
-# Only when the deployment has the model refresher on: its packages.
-scripts/vendor-gateway-packages.sh --refresher
-# Required when the stack list includes OpenWebUI-Metering:
-npm --prefix console ci
-npm --prefix console run build
+STACK_PREFIX=OpenWebUI-
+for name in Compute Metering Gateway Auth Data Network; do
+  stack="$STACK_PREFIX$name"
+  if ! found=$(aws cloudformation describe-stacks \
+      --profile "$PROFILE" --region "$REGION" --stack-name "$stack" \
+      --query 'Stacks[0].[StackName,StackStatus,StackStatusReason]' \
+      --output text 2>&1); then
+    printf '%s\n' "$found"
+    case "$found" in *"does not exist"*) continue ;; *) break ;; esac
+  fi
+  printf '%s\n' "$found"
+  printf 'Type %s to delete it from account %s in %s: ' "$stack" "$ACCOUNT" "$REGION"
+  read -r answer
+  [ "$answer" = "$stack" ] || break
+  aws cloudformation delete-stack \
+    --profile "$PROFILE" --region "$REGION" --stack-name "$stack" || break
+  aws cloudformation wait stack-delete-complete \
+    --profile "$PROFILE" --region "$REGION" --stack-name "$stack" || break
+done
 ```
 
-Destroy the base deployment with an explicitly bound CDK environment:
-
-```bash
-cd infra
-CDK_DEFAULT_ACCOUNT="$ACCOUNT" CDK_DEFAULT_REGION="$REGION" AWS_REGION="$REGION" \
-  npx cdk destroy \
-    OpenWebUI-Compute OpenWebUI-Gateway OpenWebUI-Auth \
-    OpenWebUI-Data OpenWebUI-Network \
-    --profile "$PROFILE"
-```
-
-For a metering deployment, include the Metering stack and context:
-
-```bash
-cd infra
-CDK_DEFAULT_ACCOUNT="$ACCOUNT" CDK_DEFAULT_REGION="$REGION" AWS_REGION="$REGION" \
-  npx cdk destroy \
-    OpenWebUI-Compute OpenWebUI-Metering OpenWebUI-Gateway \
-    OpenWebUI-Auth OpenWebUI-Data OpenWebUI-Network \
-    --context metering=on \
-    --profile "$PROFILE"
-```
-
-A deployment with [`terminationProtection`](#stacks-termination-protection)
-on refuses the deletion. Turn the protection off first, for each stack, which
-changes nothing else:
-
-```bash
-aws cloudformation update-termination-protection \
-    --no-enable-termination-protection \
-    --stack-name OpenWebUI-Compute \
-    --profile "$PROFILE"
-```
-
-A deploy with the setting `off` does the same, and also rolls out whatever
-else differs between the checkout and the deployment.
-
-Read the region-bound change prompt and confirm every named stack; do not use
-forced/noninteractive deletion in an environment you have not independently
+For each stack the loop prints its name, its status and the reason
+CloudFormation gave for it (`None` where it gave none), and deletes it only
+when you type its name. A stack that is not there is passed, with
+CloudFormation's "does not exist". The loop stops at the first answer that is
+not the stack's name, at a stack it cannot read (credentials, permissions) and
+at the first stack that does not delete, so that no stack is deleted before
+one that reads from it. It can be run again at any time: it passes what is
+gone and waits for a deletion that is still in progress, also one that took
+longer than the hour `wait` allows ("Max attempts exceeded"). Do not replace
+the question with a fixed answer in an environment you have not independently
 verified.
+
+**Exclusions from VPC Block Public Access.** Where
+[VPC Block Public Access](#vpc-block-public-access) is on and exclusions
+were made for the deployment, they are in none of these stacks and stay
+until someone deletes them. In the measured run (us-east-1, 2026-12-15) they
+were deleted after `OpenWebUI-Compute` was gone and before
+`OpenWebUI-Network` was asked, both read `delete-complete`, and the network
+stack's subnets were then deleted. Whether `OpenWebUI-Network` deletes while
+an exclusion of its subnets or VPC still stands is not measured. To keep
+that order, answer the loop's question for `OpenWebUI-Network` with anything
+but its name: the loop stops, and the subnets are still there to be read.
+List the deployment's subnets with their VPC, and the Region's exclusions:
+
+```bash
+aws ec2 describe-subnets \
+  --profile "$PROFILE" --region "$REGION" \
+  --filters "Name=tag:aws:cloudformation:stack-name,Values=${STACK_PREFIX}Network" \
+  --query 'Subnets[].[SubnetId,VpcId]' --output text
+aws ec2 describe-vpc-block-public-access-exclusions \
+  --profile "$PROFILE" --region "$REGION" --max-results 100 \
+  --query 'VpcBlockPublicAccessExclusions[].[ExclusionId,ResourceArn,State]' \
+  --output text
+```
+
+An exclusion is this deployment's when its `ResourceArn` ends in one of
+those subnet ids or in the VPC's id. Delete each of them, with its id in the
+first line:
+
+```bash
+EXCLUSION=vpcbpa-exclude-XXXXXXXXXXXXXXXXX
+aws ec2 delete-vpc-block-public-access-exclusion \
+  --profile "$PROFILE" --region "$REGION" --exclusion-id "$EXCLUSION"
+```
+
+List them again until each reads `delete-complete`, then run the loop again
+and type the network stack's name. Do not delete them while
+`OpenWebUI-Compute` stands: by AWS's statement CloudFront's connections to
+the load balancer end when its subnets come under the block.
+
+When it stops on a stack, read what CloudFormation could not delete:
+
+```bash
+aws cloudformation describe-stack-events \
+  --profile "$PROFILE" --region "$REGION" --stack-name "$stack" \
+  --query 'StackEvents[?ResourceStatus==`DELETE_FAILED`].[LogicalResourceId,ResourceStatusReason]' \
+  --output text
+```
+
+- **`OpenWebUI-Data` on the database's security group** ("has a dependent
+  object"). The database is retained when its stack is deleted and still
+  uses the group, so on a deployment that has its database the stack ends in
+  `DELETE_FAILED`, with `OpenWebUI-Network` still standing. Decide what
+  happens to the data first (the list below), then run the loop again.
+- **`OpenWebUI-Network` on its two private subnets** ("The subnet
+  'subnet-…' has dependencies and cannot be deleted"), where Amazon GuardDuty
+  manages the Runtime Monitoring agent for Fargate
+  ([Amazon GuardDuty Runtime Monitoring](#amazon-guardduty-runtime-monitoring)).
+  GuardDuty made an interface endpoint and a security group in the VPC for
+  the agent; they are in no stack, and AWS states that GuardDuty deletes
+  them only after Runtime Monitoring is disabled, and gives this error as
+  what a CDK stack then shows
+  ([Using Infrastructure as Code (IaC) with GuardDuty automated security agents](https://docs.aws.amazon.com/guardduty/latest/ug/using-iac-with-gdu-automated-agents-runtime-monitoring.html)).
+  Measured in one run (us-east-1, 2026-12-15): the stack ended in
+  `DELETE_FAILED` on both private subnets, and was deleted at the next ask
+  once the endpoint and then the group had been deleted by hand. By then
+  `OpenWebUI-Compute` is gone, so no task of the deployment uses the
+  endpoint. Read the two, by the tag GuardDuty gives them:
+
+  ```bash
+  VPC=$(aws ec2 describe-vpcs \
+    --profile "$PROFILE" --region "$REGION" \
+    --filters "Name=tag:aws:cloudformation:stack-name,Values=${STACK_PREFIX}Network" \
+    --query 'Vpcs[0].VpcId' --output text)
+  aws ec2 describe-vpc-endpoints \
+    --profile "$PROFILE" --region "$REGION" \
+    --filters "Name=vpc-id,Values=$VPC" "Name=tag:GuardDutyManaged,Values=true" \
+    --query 'VpcEndpoints[].[VpcEndpointId,ServiceName,State]' --output text
+  aws ec2 describe-security-groups \
+    --profile "$PROFILE" --region "$REGION" \
+    --filters "Name=vpc-id,Values=$VPC" "Name=tag:GuardDutyManaged,Values=true" \
+    --query 'SecurityGroups[].[GroupId,GroupName]' --output text
+  ```
+
+  The endpoint's service ends in `guardduty-data` and the group is named
+  `GuardDutyManagedSecurityGroup-<vpc id>`. Delete the endpoint, with its id
+  in the first line:
+
+  ```bash
+  ENDPOINT=vpce-XXXXXXXXXXXXXXXXX
+  aws ec2 delete-vpc-endpoints \
+    --profile "$PROFILE" --region "$REGION" --vpc-endpoint-ids "$ENDPOINT"
+  ```
+
+  Run the reads again until the endpoint is no longer listed (it read
+  `deleting` for about two minutes in that run); the group cannot be deleted
+  before. Then delete the group, and run the loop again:
+
+  ```bash
+  GROUP=sg-XXXXXXXXXXXXXXXXX
+  aws ec2 delete-security-group \
+    --profile "$PROFILE" --region "$REGION" --group-id "$GROUP"
+  ```
+
+- **`OpenWebUI-Metering` on one `AWS::Lambda::Permission`** ("The function
+  could not be updated due to a concurrent update operation", status code
+  409). Nothing has to be changed: run the loop again. Measured in the same
+  run: the stack read `DELETE_FAILED` at the first ask and was deleted at
+  the second, about a minute after it was asked.
+- **A stack of your own reads from one of these.** Where a stack outside this
+  list imports an export of the stack, CloudFormation cancels the deletion
+  and the stack keeps the status it had, so nothing is listed above. The
+  `wait` then ends with an error at once for a stack in `UPDATE_COMPLETE`;
+  for one in `CREATE_COMPLETE` it does not return (it gives up after an
+  hour): interrupt it. Run the loop again: the stack's line then reads
+  "Delete canceled. Cannot delete export … as it is in use by …", with the
+  name of the stack to remove or change first.
+- **A stack with [`terminationProtection`](#stacks-termination-protection)
+  on** refuses the deletion. Turn the protection off first, for every stack
+  of the deployment (a stack that is not there answers "does not exist"),
+  which changes nothing else:
+
+  ```bash
+  for name in Compute Metering Gateway Auth Data Network; do
+    aws cloudformation update-termination-protection \
+        --no-enable-termination-protection \
+        --stack-name "$STACK_PREFIX$name" \
+        --profile "$PROFILE" --region "$REGION"
+  done
+  ```
+
+  A deploy with the setting `off` does the same, and also rolls out whatever
+  else differs between the checkout and the deployment.
+
+The profile needs these permissions, one for each kind of call the section
+makes, and nothing else. The Amazon EC2 ones are needed only for the two
+cases their rows name:
+
+| Permission | Which command |
+|---|---|
+| `cloudformation:DescribeStacks` | The inventory; the loop's read of each stack; `wait stack-delete-complete`, which polls the same call. |
+| `cloudformation:ListStacks` | The inventory only: it names no stack, so it reads every stack of the Region, and CloudFormation asks for this permission as well ([DescribeStacks, `StackName`](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DescribeStacks.html)). |
+| `cloudformation:DeleteStack` | The loop. |
+| `cloudformation:DescribeStackEvents` | The read of what CloudFormation could not delete. |
+| `cloudformation:UpdateTerminationProtection` | The protection step, only for a deployment that has it on. |
+| `ec2:DescribeSubnets` | The deployment's subnets and VPC, only where exclusions from VPC Block Public Access were made for it. |
+| `ec2:DescribeVpcBlockPublicAccessExclusions` | The list of exclusions, in the same case. |
+| `ec2:DeleteVpcBlockPublicAccessExclusion` | The delete of each of them. |
+| `ec2:DescribeVpcs` | The VPC's id, only where the network stack stops on GuardDuty's endpoint and group. |
+| `ec2:DescribeVpcEndpoints` | The read of the endpoint, in the same case. |
+| `ec2:DescribeSecurityGroups` | The read of the group. |
+| `ec2:DeleteVpcEndpoints` | The delete of the endpoint. |
+| `ec2:DeleteSecurityGroup` | The delete of the group. |
+
+`aws sts get-caller-identity` needs no permission.
+
+CloudFormation deletes each stack under the role that deployed it: `cdk
+deploy` hands every stack the CloudFormation execution role of the CDK
+bootstrap stack (`CDKToolkit`), and CloudFormation keeps using the role a
+stack was given for every later operation on it, for anyone who is allowed
+that operation, whether or not they may pass the role
+([CloudFormation service role](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-iam-servicerole.html)).
+So the profile needs neither `iam:PassRole` nor any permission on the
+resources in the stacks, and the commands name no role. The exclusions and
+GuardDuty's endpoint and group are in no stack, which is why their rows are
+in the table. Leave the bootstrap
+stack in place until these are gone. A stack that was created with no role
+(`aws cloudformation describe-stacks --profile "$PROFILE" --region "$REGION"
+--stack-name <stack> --query 'Stacks[0].RoleARN' --output text` answers
+`None`) is deleted with the profile's own permissions instead
+([DeleteStack, `RoleARN`](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DeleteStack.html)),
+and the profile then needs the delete permission of every resource in it.
 
 After stack removal, inventory and deliberately handle:
 

@@ -946,7 +946,8 @@ adds:
 
 Projects can be archived but not deleted, and an archived project refuses
 inference. When the provisioner's resource is deleted (the Gateway stack is
-deleted, a full deploy omits `--metering`, or the environment prefix changes),
+deleted, the module is taken out
+([De-wire the module](#de-wire-the-module)), or the environment prefix changes),
 it archives only the projects it names exactly (the environment prefix plus each
 configured group, and the catch-all); any other project is left as it is,
 whatever its name starts with. One it could not list or archive is named in the
@@ -1535,8 +1536,9 @@ After deployment:
 
 Keep `--metering` on every full deploy that should retain the integration
 (and `--self-signup` and `--waf` where the deployment uses them).
-Omitting it removes metering wiring from newly synthesized Gateway/Compute
-resources but does not automatically delete an already-existing metering stack.
+Omitting it is how the module is taken out, but on a deployment that has the
+Metering stack that deploy does not complete by itself, and it never deletes
+the stack: [De-wire the module](#de-wire-the-module) has the three steps.
 
 ## Common operations
 
@@ -1708,15 +1710,119 @@ retained table is not. Then decide what becomes of the old table:
 
 ### De-wire the module
 
-A full deploy without `--metering` restores the base gateway interceptor and
-omits metering assets/environment from the new task definition. It also
-archives the Mantle Projects of the configured groups
-([Team attribution](#team-attribution)); a later deploy with `--metering`
-creates new ones. The existing
-Metering stack is not automatically destroyed and can keep billing. Resource
-deletion is a separate, destructive operation; follow the deployment guide's
-[cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup) warnings. Deleting the Metering
-stack does not delete the metering table (above).
+On a deployment that never had the Metering stack, a full deploy without
+`--metering` (and without `METERING=on` in `.env`) is all there is to it.
+
+A deployment made with `--metering` has the Metering stack, and there the
+module is taken out in three steps, in this order. The order is needed because
+the stacks hold each other through CloudFormation exports. The Metering stack
+reads two values that the other stacks export only for it: the user pool's ARN
+from the Auth stack and the canaries' app client from the Gateway stack. The
+Compute stack reads the event bus and the table from the Metering stack.
+CloudFormation deletes neither an export that a deployed stack reads nor a
+stack that publishes one.
+
+Take `METERING=on` out of `.env` first: `deploy.sh` stops at step 1 while
+the line is there, because the deploy of step 3 would read it. Both deploys
+keep every other option the deployment uses. The last deploy printed them as
+its "Redeploy" command: use that command without `--metering` and
+`--metering-mode` (`--profile`, `--region`, `--environment`, `--cpu`,
+`--memory`, `--self-signup`, `--waf` and `--no-gateway-group-check` stay; a
+deploy without `--waf` takes the web ACL off). The commands below show a
+deployment that uses none of them.
+
+1. **Deploy with `--metering-detach`** (`-c metering=detach` for a plain
+   `cdk deploy`):
+
+   ```bash
+   ./deploy.sh --metering-detach
+   ```
+
+   Every stack is deployed as it is without metering: the Gateway stack gets
+   the base interceptor back and loses the canaries' group, and the Compute
+   stack's new task definition has no metering assets or environment. This
+   step also archives the Mantle Projects of the configured groups
+   ([Team attribution](#team-attribution)); a later deploy with `--metering`
+   creates new ones. The only difference from a deploy without metering is
+   that the Auth and Gateway stacks keep the two exports the Metering stack
+   reads (and the canaries' app client, which the gateway no longer admits),
+   so both updates complete. The Metering stack is not touched. When the step
+   ends nothing reads it any more.
+
+2. **Delete the Metering stack.** For a named environment, change the
+   `stack=` line to `OpenWebUI-Dev-Metering` or `OpenWebUI-Prod-Metering`;
+   the messages quoted below then name that environment's stacks:
+
+   ```bash
+   PROFILE=YOUR_PROFILE
+   REGION=YOUR_DEPLOYMENT_REGION
+   ACCOUNT=$(aws sts get-caller-identity \
+     --profile "$PROFILE" --query Account --output text)
+   stack=OpenWebUI-Metering
+   aws cloudformation describe-stacks \
+     --profile "$PROFILE" --region "$REGION" --stack-name "$stack" \
+     --query 'Stacks[0].[StackName,StackStatus,StackStatusReason]' \
+     --output text &&
+   printf 'Type %s to delete it from account %s in %s: ' "$stack" "$ACCOUNT" "$REGION" &&
+   read -r answer &&
+   [ "$answer" = "$stack" ] &&
+   aws cloudformation delete-stack \
+     --profile "$PROFILE" --region "$REGION" --stack-name "$stack" &&
+   aws cloudformation wait stack-delete-complete \
+     --profile "$PROFILE" --region "$REGION" --stack-name "$stack"
+   ```
+
+   The stack is deleted only when you type its name. Deleting the Metering
+   stack does not delete the metering table (above), which keeps billing for
+   what it stores. A stack with termination protection on refuses the
+   deletion, and a deletion that fails is read as the deployment guide's
+   [cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup) says, which also names the
+   permissions these commands need.
+
+   A deletion that CloudFormation cancels leaves the stack as it was, and
+   the `wait` then ends with an error at once (a stack last updated) or polls
+   for up to an hour (a stack never updated since it was created): stop it
+   and run the `describe-stacks` command again. "Delete canceled. Cannot delete export …
+   as it is in use by OpenWebUI-Compute" means step 1 did not complete:
+   CloudFormation cancelled the deletion and the stack is as it was. The
+   stack keeps that sentence from a deletion tried before step 1, so the
+   block may print it before it asks for the name; it counts only when it is
+   read after the attempt.
+
+3. **Deploy without either option:**
+
+   ```bash
+   ./deploy.sh
+   ```
+
+   The Auth and Gateway stacks drop the two exports and the canaries' app
+   client. Nothing else changes. Run before step 2, this deploy changes
+   nothing: the Auth stack's update rolls back with "Delete canceled. Cannot
+   delete export … as it is in use by OpenWebUI-Metering" and `cdk deploy`
+   stops there.
+
+Between step 1 and step 2 the Metering stack still stands and still bills.
+Its canaries fail at every run, because step 1 deleted the group they put
+their user in and the gateway no longer admits their app client, so their
+alarms ([Assurance and failure posture](#assurance-and-failure-posture)) go
+to `ALARM` and notify until the stack is deleted: do step 2 right after
+step 1. Inside step 1 the Gateway
+stack is updated before the Compute stack, so until the new tasks are running
+the old ones still carry the metering environment while the gateway no longer
+enforces a quota.
+
+If step 1 rolls back at the Gateway stack with "Cannot delete export … as it
+is in use by OpenWebUI-Metering", the Metering stack was last deployed from an
+earlier version of the sample that read more from the Gateway stack: deploy
+this version once with `--metering`, then start again.
+
+> [!NOTE]
+> The order is measured on scratch stacks only: stacks that hold nothing but
+> the same exports and imports as the sample's, which CloudFormation updated
+> and deleted in this order, and refused in the others. The sample has not
+> yet run the three steps on a deployment of the application, so how a chat
+> request is answered between the steps is read from the templates, not
+> measured.
 
 ## Known limits
 
