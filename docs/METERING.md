@@ -1260,10 +1260,12 @@ says that this user's events have no model call behind them
 ([what each canary leaves in the books](#what-each-canary-leaves-in-the-books)).
 
 Each canary signs in as a user of the pool that it makes itself, with the
-stack's generated password, which it sets only then
+stack's generated password, which it sets at every run
 (`metering-block-canary@example.invalid`,
 `metering-capture-canary@example.invalid`,
-`metering-served-canary@example.invalid`). At every run it also puts that
+`metering-served-canary@example.invalid`), so a user left in the pool by an
+earlier Metering stack signs in with the new stack's password. At every run
+it also puts that
 user in the Cognito group `metering-canary`, which the Gateway stack makes
 with the canary app client. The gateway's group check lets that group through
 ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups));
@@ -1799,9 +1801,7 @@ next deploy, as an update in place; the table and its data are not touched.
 
 Because the name is fixed, a Metering stack created later in the same account
 and Region does not adopt a retained table. Take an on-demand backup of the
-retained table before you deploy metering again. (The canaries' users of the
-earlier deployment may stay in the user pool for that deploy:
-[De-wire the module](#de-wire-the-module), "What the three steps leave".)
+retained table before you deploy metering again.
 CloudFormation refuses to
 create a table whose name exists and rolls the stack creation back; it is
 documented to delete on rollback only what that operation created, which the

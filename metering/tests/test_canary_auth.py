@@ -156,6 +156,7 @@ def test_every_run_gives_the_user_the_secrets_password_whether_it_made_the_user_
     pool, secrets, ran = _Pool(left), _Secrets("new-secret-password"), []
     monkeypatch.setattr(canary, "idp", pool)
     monkeypatch.setattr(canary, "sm", secrets)
+    monkeypatch.setattr(canary, "_metric", lambda name, value=1: pytest.fail(f"the run reported {name}"))
     monkeypatch.setattr(canary, "_sub", lambda token: "sub")
     monkeypatch.setitem(canary.RUNS, "block", lambda sub, token: ran.append((sub, token)))
 
@@ -183,4 +184,28 @@ def test_a_run_that_cannot_read_its_password_reports_failure_and_calls_nothing_i
         canary.handler({}, None)
 
     assert pool.calls == [] and pool.users == {}
+    assert metrics == ["BlockCanaryFailure"]
+
+
+def test_a_run_whose_password_the_pool_refuses_reports_failure_and_does_not_sign_in(monkeypatch):
+    """The call is made for a user that exists too, so a pool that refuses it
+    (a policy the secret's password does not meet, a throttled call) fails
+    the run, as any step before the verdict does: reported, not passed over."""
+    canary = _load(monkeypatch)
+    pool, metrics = _Pool({USER: "password-of-the-deleted-stack"}), []
+    monkeypatch.setattr(canary, "idp", pool)
+    monkeypatch.setattr(canary, "sm", _Secrets("new-secret-password"))
+    monkeypatch.setattr(canary, "_metric", lambda name, value=1: metrics.append(name))
+
+    def refused(**kwargs):
+        pool.calls.append("admin_set_user_password")
+        raise RuntimeError("InvalidPasswordException")
+
+    monkeypatch.setattr(pool, "admin_set_user_password", refused)
+
+    with pytest.raises(RuntimeError):
+        canary.handler({}, None)
+
+    assert pool.calls == ["admin_get_user", "admin_set_user_password"]
+    assert pool.users == {USER: "password-of-the-deleted-stack"}
     assert metrics == ["BlockCanaryFailure"]

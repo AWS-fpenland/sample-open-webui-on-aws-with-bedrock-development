@@ -931,7 +931,12 @@ describe('the guide\'s Cleanup section', () => {
       expect(flat).toContain('each canary sets its user\'s password from the new secret at every run');
       expect(flat).not.toContain('Delete the users before a later deploy');
       expect(flat).not.toContain('`NotAuthorizedException`');
-      expect(METERING.replace(/\s+/g, ' ')).toContain('The canaries\' users of the earlier deployment may stay in the user pool for that deploy');
+      // Nor does any other passage: "The table outlives the stack" asked for it, and the
+      // canaries' own passage said the password is set only when the user is made.
+      const whole = METERING.replace(/\s+/g, ' ');
+      expect(whole).not.toContain('Delete the canaries\' users');
+      expect(whole).not.toContain('which it sets only then');
+      expect(whole).toContain('with the stack\'s generated password, which it sets at every run');
 
       // The filter: the name and ID the seeder writes, and the two names the filter reads from the
       // task's environment, which only a task with metering has.

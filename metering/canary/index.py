@@ -33,9 +33,9 @@ a model answers.
 The canary manages its own Cognito user at runtime (AdminGetUser →
 AdminCreateUser for a user that is not there), sets its password from the
 stack's Secrets Manager secret at every run, not only for a user it creates
-(AdminSetUserPassword; the secret is read once a run, before any call to the
-pool: the user stays in the pool when the Metering stack is deleted, and a
-stack made later has another password), puts
+(AdminSetUserPassword: the user stays in the pool when the Metering stack is
+deleted, and a stack made later has another password; the secret is read
+once a run, before any call to the pool), puts
 it in the canaries' group at every run (AdminAddUserToGroup: the gateway's
 group check lets that group through, and it gives no role in the application
 and no cost-center group) and
