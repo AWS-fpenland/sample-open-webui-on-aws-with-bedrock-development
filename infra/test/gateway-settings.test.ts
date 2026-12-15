@@ -47,6 +47,14 @@ describe('the permitted groups', () => {
     expect(permittedGroups(true, settings('admin,metering-canary'))).toEqual(['admin', 'metering-canary']);
   });
 
+  test('the served check\'s group is last, and only with the check on', () => {
+    expect(permittedGroups(false, undefined, true)).toEqual([...permittedGroups(false), 'served-check']);
+    expect(permittedGroups(true, undefined, true)).toEqual([...permittedGroups(false), 'metering-canary', 'served-check']);
+    expect(permittedGroups(false, settings('admin,user'), false)).toEqual(['admin', 'user']);
+    // A deployment whose own list already names it gets it once.
+    expect(permittedGroups(false, settings('served-check,admin'), true)).toEqual(['served-check', 'admin']);
+  });
+
   test('split as Open WebUI splits it: white space around a name and empty entries are dropped', () => {
     expect(permittedGroups(false, settings(' admin , user,,power-users, '))).toEqual(['admin', 'user', 'power-users']);
     expect(permittedGroups(false, settings('admin,admin'))).toEqual(['admin']);
