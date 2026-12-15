@@ -1255,9 +1255,9 @@ list of names that would say. Two things follow:
   Responses API on Amazon Bedrock
   ([How the Responses API stores conversation state](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html),
   [Data retention](https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html)).
-  The sample's maintainers measured one gateway, which kept less than the
-  pages say (**Measured against one gateway**, below); the pages stay the
-  rule for your own:
+  That is the rule to plan by. The sample's maintainers measured one
+  gateway, and found less kept there than the pages say (**Measured
+  against one gateway**, below):
   - **What is kept, how long, where.** `store` is `true` by default. Amazon
     Bedrock then keeps the response, its input and its output, for 30 days,
     in the calling AWS account's Project, where it can be read back by its
@@ -1319,28 +1319,35 @@ list of names that would say. Two things follow:
       that, or Amazon Bedrock did for that model under that mode, the
       measurement does not tell apart.
     - **The gateway took `store: false`**, which is what the sample sends:
-      the request was answered 200, and its reply said `store: false`.
+      both requests that said it were answered 200, and each reply said
+      `store: false`. Neither was streamed, as a chat usually is (**Still
+      not measured**, below).
     - **A kept reply was in the gateway owner's account**, in its default
       Project. A principal of that account allowed `bedrock:GetInvoke` on
       that Project read it by its id on `bedrock-runtime`, outside the
-      gateway, and deleted it with `bedrock:DeleteInvoke`; without those
-      actions both were refused. What was read back had the reply's output
+      gateway, and deleted it with `bedrock:DeleteInvoke`. The same
+      principal without those actions was refused both, tried on a reply
+      that had not been kept. What was read back had the reply's output
       and instructions. Whether the input can be read back too was not
       asked.
     - **Nobody read or deleted a reply through the gateway with a person's
-      token**: each try was refused (403), a person's own reply like
-      another's, a kept one like one that was not. The gateway's
+      token**: each try was refused (403). A read was tried by the person
+      who sent the request and by another person, a delete by the sender
+      alone, each on a kept reply and on one that was not. The gateway's
       resource-based policy allowed tokens to send requests and to list
       models, and nothing else. So the gateway's owner decides, by that
       policy, whether a token can read a reply back or delete one. Do not
-      allow it for this sample: Open WebUI reads no reply back, and
-      whether a gateway that allowed it would hold each person to their
-      own replies is not measured.
+      allow it for this sample: it sends the whole conversation at each
+      turn and has no use for a reply read back, and whether a gateway
+      that allowed it would hold each person to their own replies is not
+      measured.
     - **The gateway's request records in S3 held no reply id**, nothing of
       `store`, and no prompt or reply text, with the gateway's logging set
-      to leave input and output out. They held the person, the model, the
-      tokens and the cost. A reply's id reaches only whoever sent the
-      request.
+      to leave input and output out. The records were on for the last two
+      of the seven requests, one of each kind. They held the person, the
+      model, the tokens and the cost. The reply carries its id to whoever
+      sent the request; whether stored replies can be listed was not
+      looked for.
   - **What to do with that.** It is seven requests, one model, one account,
     one retention mode and one day, on a preview feature: it says what one
     gateway did, not what yours will. Read AWS's pages as the rule for your
@@ -1350,8 +1357,8 @@ list of names that would say. Two things follow:
     none may be kept. In the gateway's account, give
     `bedrock:GetInvoke` and `bedrock:DeleteInvoke` only to a principal
     that has to read or delete a stored reply.
-  - **Still not measured.** A streamed reply, which is how Open WebUI
-    sends a chat unless streaming is turned off. Any other model. Any
+  - **Still not measured.** A streamed reply, which is how a chat from
+    Open WebUI usually goes. Any other model. Any
     other retention mode than `inherit`. The Region a reply is kept in:
     the model was called under a cross-Region name, so a request can be
     served in another Region than the gateway's; the replies were looked
@@ -1360,7 +1367,10 @@ list of names that would say. Two things follow:
     one Region, beside three kept replies found from that same Region, and
     not proof that nothing was kept elsewhere. What a model keeps for
     abuse detection (the Data retention page) cannot be read back by id
-    and was not looked at.
+    and was not looked at. Nor were `store` on a gateway's Chat
+    Completions lane, a request that names an earlier reply
+    (`previous_response_id`), or a read by any other principal of the
+    account than the one that measured.
 - **`gatewayGroupCheck` does not apply.** That check is the sample's own
   gateway's ([Review registration and groups](#4-review-registration-and-groups)).
   Who may call the Bedrock Gateway is decided by that gateway's authorizer
