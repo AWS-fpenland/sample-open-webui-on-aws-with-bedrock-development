@@ -1810,8 +1810,10 @@ deployment uses (`--self-signup`, `--waf`, `--environment`) on both deploys.
    [cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup) says, which also names the
    permissions these commands need.
 
-   If the `wait` ends with an error at once or does not return, run the
-   `describe-stacks` command again. "Delete canceled. Cannot delete export …
+   A deletion that CloudFormation cancels leaves the stack as it was, and
+   the `wait` then ends with an error at once (a stack last updated) or polls
+   for up to an hour (a stack never updated since it was created): stop it
+   and run the `describe-stacks` command again. "Delete canceled. Cannot delete export …
    as it is in use by OpenWebUI-Compute" means step 1 did not complete:
    CloudFormation cancelled the deletion and the stack is as it was. The
    stack keeps that sentence from a deletion tried before step 1, so the
