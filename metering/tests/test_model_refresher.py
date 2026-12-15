@@ -275,15 +275,17 @@ def test_the_probes_of_the_two_openai_lanes_say_store_false(core, monkeypatch):
     core.probe_matrix(REGION, creds=Creds(), max_workers=1)
 
     hi = [{"role": "user", "content": "hi"}]
-    chat = {"model": "m", "messages": hi, "max_tokens": 1024, "store": False}
-    responses = {"model": "m", "input": hi, "max_output_tokens": 1024, "store": False}
+    limit = core.PROBE_MAX_TOKENS
+    chat = {"model": "m", "messages": hi, "max_tokens": limit, "store": False}
+    responses = {"model": "m", "input": hi, "max_output_tokens": limit, "store": False}
     assert bodies == {
         "/v1/chat/completions": chat,
         "/openai/v1/chat/completions": chat,
         "/v1/responses": responses,
         "/openai/v1/responses": responses,
         "/anthropic/v1/messages": {
-            "model": "m", "anthropic_version": "bedrock-2023-05-31", "max_tokens": 1024, "messages": hi},
+            "model": "m", "anthropic_version": core.ANTHROPIC_BEDROCK_VERSION, "max_tokens": limit,
+            "messages": hi},
     }
 
 
