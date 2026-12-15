@@ -2073,9 +2073,20 @@ gateway made as this sample makes it (below).
   Completions on `bedrock-mantle` took `store: false` from one model of
   each of nine providers. Not measured: a gateway with the metering module
   (its interceptor's code leaves `store` as it is), and other Regions.
-- **Not covered by the default:** the metering module's served canary
-  sends one Responses request an hour with no `store`; its input is the
-  one word `canary`.
+- **Not covered by the default:** two parts of the sample send Responses
+  requests of their own, with no `store` and no person's text in them.
+  Each such request that a model answers is kept for the 30 days like any
+  other.
+  1. The metering module's served canary sends one Responses request an
+     hour; its input is the one word `canary`.
+  2. The scheduled model refresher, where it is turned on
+     (`ENABLE_MODEL_REFRESH=true`, off by default), sends at each run
+     (every 24 hours unless `MODEL_REFRESH_RATE_HOURS` says otherwise) one
+     request with the input `hi` to each model of the catalog on each of
+     the two Responses paths, straight to `bedrock-mantle` as the
+     refresher's own role and not through the gateway.
+     `scripts/probe-model-capabilities.py` sends the same requests, as
+     whoever runs it, each time it is run.
 
 Aurora keeps automated backups for 7 days, and the Redis node is not
 snapshotted, unless the deployment sets otherwise
