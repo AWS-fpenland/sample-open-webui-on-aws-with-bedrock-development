@@ -1906,6 +1906,54 @@ deployment that uses none of them.
    delete export … as it is in use by OpenWebUI-Metering" and `cdk deploy`
    stops there.
 
+**What the three steps leave.** Besides the metering table
+([The table outlives the stack](#the-table-outlives-the-stack)), three things
+stay that no stack owns:
+
+- **The canaries' three users**, in the user pool:
+  `metering-block-canary@example.invalid`,
+  `metering-capture-canary@example.invalid` and
+  `metering-served-canary@example.invalid`. Each canary made its own with
+  calls to Cognito, so CloudFormation deletes none of them. After step 1 they
+  are in no group (the group `metering-canary` is deleted, and their
+  membership with it); after step 2 nothing holds their password, which was
+  in a secret of the Metering stack. They count as users of the pool and do
+  nothing else. Delete them, with the pool's ID from the Auth stack's
+  `UserPoolId` output:
+
+  ```bash
+  for mode in block capture served; do
+    aws cognito-idp admin-delete-user \
+      --profile YOUR_PROFILE --region YOUR_DEPLOYMENT_REGION \
+      --user-pool-id YOUR_USER_POOL_ID \
+      --username "metering-$mode-canary@example.invalid"
+  done
+  ```
+
+  Do it before a later deploy with `--metering`. That deploy generates a new
+  password, and a canary sets the password only of a user it creates: with
+  the old users still in the pool, every run of all three canaries fails at
+  the sign-in (`NotAuthorizedException`) and their alarms go to `ALARM`.
+- **The filter `Usage Metering`** (function ID `metering`) in Open WebUI's
+  database, active and global, as the seeder wrote it. The tasks of step 1
+  no longer run the seeder and no longer have `METERING_BUS` and
+  `METERING_TABLE` in their environment. The filter reads both names from
+  there, so it stays loaded, sends no usage event and reads no counter. The
+  exception is a name an administrator saved in the filter's valves
+  (`METERING_BUS`, `METERING_TABLE`): the database keeps it, and the filter
+  then goes on sending each reply's usage event to a bus that is gone and
+  logs each one as dropped (`METERING_USAGE_DROP`). Delete the filter in
+  **Admin Panel → Functions**. Delete it there, not only switch it off: a
+  later deploy with `--metering` writes a filter that is missing as active,
+  and changes only the code of one that exists, so a filter left switched off
+  stays off and the module records no usage of the application until an
+  administrator switches it on.
+- **The log groups of the Metering stack's functions**
+  (`/aws/lambda/<function name>`), which CloudFormation does not delete. The
+  stack set 30 days of retention on those of the module's own functions, so
+  their records expire; the empty groups stay until you delete them, and so
+  does the group of the CDK helper that set the retention.
+
 Between step 1 and step 2 the Metering stack still stands and still bills.
 Its canaries fail at every run, because step 1 deleted the group they put
 their user in and the gateway no longer admits their app client, so their
