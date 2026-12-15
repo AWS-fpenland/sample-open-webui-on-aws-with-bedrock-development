@@ -1465,10 +1465,15 @@ list of names that would say. Two things follow:
     or inside a stream, leaves no session of the function open: the
     function closes the session and lets go of the answer on every way
     out of its own code. Two cases are not the function's to close. A
-    stream that Open WebUI was handed and never began to read is closed
-    when Python collects it, and aiohttp then writes a line that starts
-    `Unclosed` to the log. A stream that its reader stopped reading and
-    still holds stays open for as long as it is held.
+    stream that Open WebUI was handed and never began to read stays
+    open, with its connection, until the gateway ends the answer, and
+    not when the chat stops: against a stub that held its answer for 20
+    seconds, the session was open at 19 seconds and closed once the
+    stub ended the answer. aiohttp then writes lines that start
+    `Unclosed` to the log. How long a gateway holds such an answer was
+    not measured, nor whether the function's limit of 600 seconds for
+    one answer ends it sooner. A stream that its reader stopped reading
+    and still holds stays open for as long as it is held.
 - **The `Bedrock Gateway: …` names depend on an internal of Open WebUI.**
   Open WebUI gives a function no request when it asks for its models, so
   the function takes the request, and with it the person, from the code
