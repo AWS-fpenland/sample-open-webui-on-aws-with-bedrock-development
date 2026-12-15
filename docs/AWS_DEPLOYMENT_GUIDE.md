@@ -1154,19 +1154,30 @@ list of names that would say. Two things follow:
   Gateway's own policy and records, which its owner sets. The module's
   warning that a person is near their limit can still appear in such a
   chat: it speaks of that person's use of the sample's own gateway.
-  One case is still reported, read in Open WebUI's code at v0.14.0 and not
-  exercised here: a router model (**Admin Panel → Settings → Models**) whose
-  routes hold one of these models. Open WebUI names the router, not the
-  model it chose, to the filter, so such a reply is sent under the router's
-  id and stored as an unpriced record. Keep these models out of a router's
-  routes while metering is on.
-  A deployment whose tasks still run the filter of before this (1.3.0 or
+  A router model (**Admin Panel → Settings → Models**) that passes a chat to
+  one of these models is treated the same from filter 1.5.0: the reply is
+  the chosen model's, and nothing is sent for it. This was run on Open
+  WebUI v0.14.0 with stand-ins for the models and the event bus, not in a
+  deployment. A workspace model on one of these
+  models is known as such only where the filter kept its record for the
+  reply
+  ([Usage capture and settlement](METERING.md#usage-capture-and-settlement)
+  says where it does not). A call through a router that is not made from
+  a chat is one of those: its reply is sent under the workspace model's id
+  and stored as an unpriced record at USD 0, with its tokens and one
+  request on the person's counter and the alarm
+  `open-webui-metering-unpriced-model`. Keep such a workspace model out of
+  the routes of a router that is called so while metering is on. The same
+  record, under the router's id, is what a reply leaves where Open WebUI
+  does not tell the filter which model was called.
+  Filter 1.4.0 sent every reply through a router so.
+  A deployment whose tasks still run a filter before 1.4.0 (1.3.0 or
   earlier; [the seeder's log line](METERING.md#usage-capture-and-settlement)
   has the hash of the file a task installed) reports each such reply: an
   unpriced record at USD 0, its tokens and one request on the person's
   counter, and the alarm `open-webui-metering-unpriced-model` within 15
   minutes of the first one and for as long as the connections are used.
-  Deploying the Compute stack with this filter, which replaces the tasks,
+  Deploying the Compute stack with filter 1.4.0 or later, which replaces the tasks,
   ends it; the records already written stay as they are.
 - **The gateway's owner can see who called.** Each call carries the
   person's own token. Which of its claims the gateway keeps (the subject,

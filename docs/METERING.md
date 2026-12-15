@@ -401,7 +401,9 @@ When metering is enabled, the Compute stack delivers and seeds
 [`pipe/metering_filter.py`](../pipe/metering_filter.py). It is a global Open
 WebUI filter with two fail-soft hooks:
 
-- **inlet:** reads the user's counter for a rate-limited soft-limit warning;
+- **inlet:** reads the user's counter for a rate-limited soft-limit warning
+  and, from filter 1.5.0, keeps a router model's choice for the outlet
+  (below);
 - **outlet:** reads normalized usage persisted on the latest assistant message
   and emits one EventBridge usage event. From filter 1.4.0 it emits none for
   a reply through the opt-in
@@ -409,6 +411,30 @@ WebUI filter with two fail-soft hooks:
   (a model id that begins `bgw.` or `bedrock_gateway_anthropic.`, or a
   workspace model on one): those calls do not pass the interceptor, and the
   module holds nothing of them.
+  From filter 1.5.0 a reply through a router model (**Admin Panel → Settings
+  → Models**: a model that passes each chat to one of several) is sent under
+  the model the router chose, the one that was called: that model's price,
+  its admission estimate settled, and no event where it is on a Bedrock
+  Gateway connection. Open WebUI (v0.14.0) hands the outlet the router's
+  id and record, not the chosen model's. The outlet reads the id of the
+  model that was called from its own metadata (`model_id`). The chosen
+  model's record, which says what a workspace model is built on, is given
+  only to the inlet of the same turn (with the choice as
+  `selected_model_id`), which keeps the two in the task's memory for the
+  outlet: up to 4,096 turns at once, the oldest dropped first. Where
+  nothing was kept, the reply is judged by the id alone, as a workspace
+  model without its record is. That is a call with no message id (one not
+  made from a chat), a turn whose choice was dropped, a reply whose
+  usage reaches a task other than the one that took the request, or a
+  reply for which another model was kept than the one its metadata names. A
+  workspace model on a Bedrock Gateway connection is then sent under its
+  own id and stored as an unpriced record. Where neither the metadata nor
+  the inlet names the model, an Open WebUI that no longer gives it under
+  these names, the event is sent under the router's id with one warning
+  line (`a reply through a router model whose choice the outlet was not
+  given`). A router's id has no price, so such a reply is an unpriced
+  record at USD 0 and raises `open-webui-metering-unpriced-model`. A filter before 1.5.0 sent every
+  reply through a router so.
 
 Neither hook holds Open WebUI's event loop: each AWS call runs in a worker
 thread of the filter's own (four for events, two for the counter read, apart
@@ -1661,7 +1687,10 @@ and is settled whole. A line whose `model` begins `bgw.` or
 `bedrock_gateway_anthropic.`, or is the id of a workspace model on such a
 model, was written by a filter before 1.4.0 for a reply through a Bedrock
 Gateway connection, which the module does not record: leave it out, or it
-is settled as an unpriced record. As with a redrive, in the default
+is settled as an unpriced record. A line whose `model` is a router's id
+(filter 1.5.0 writes one only where it was not told which model was called,
+an earlier filter for every reply through a router) is settled as an
+unpriced record too. As with a redrive, in the default
 `refund` mode the sweeper has refunded the reservation and the replayed usage
 is the only debit; in `settle` mode the sweeper has already debited the
 estimate, so compare the swept rows of the period first.

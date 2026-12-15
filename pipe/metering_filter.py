@@ -4,7 +4,7 @@
 title: Usage Metering
 id: metering
 description: Captures per-message token usage to the metering EventBridge bus and shows soft-quota warnings. Part of the opt-in metering module (docs/METERING.md); enforcement lives at the gateway, not here.
-version: 1.4.0
+version: 1.5.0
 license: MIT-0
 """
 
@@ -42,17 +42,29 @@ license: MIT-0
 #     own gateway, so the module neither admits nor prices them, and the
 #     outlet sends nothing for them: no event, so no ledger row, no counter
 #     change and no metric.
+#     A reply through a router model (Open WebUI's own: a model that passes
+#     each chat to one of several) is sent under the model the router chose,
+#     the model that was called: its price, its estimate, and for a chosen
+#     model on a Bedrock Gateway connection, nothing. Open WebUI hands the
+#     outlet the router's id and record, with the id of the model that was
+#     called in its metadata; the inlet keeps the chosen model's base model
+#     for the outlet of the same turn (ROUTER_OWNER and what follows it, below).
+#     A reply whose model neither names is sent under the router's id,
+#     which has no price: a row at USD 0 and the unpriced-model alarm, with
+#     one log line, not an event left out.
 #
 #   inlet() — the SOFT-WARN UX. Reads a cached quota snapshot from DynamoDB
 #     (own counter row only) and emits a toast at >= the warn threshold.
 #     WARN-ONLY BY DESIGN: the inlet never raises — the gateway interceptor is
 #     the sole enforcement wall (a raise here from a stale snapshot would
 #     outlive operator resets; see 02-DESIGN §4.2 E3).
+#     It also keeps a router's choice for the outlet (above), before the
+#     warning and whatever becomes of it.
 #
 # Failure contract: metering must never break chat. Every code path swallows
 # its own exceptions and logs one line.
 
-__filter_version__ = "1.4.0"
+__filter_version__ = "1.5.0"
 
 import asyncio
 import json
@@ -197,6 +209,48 @@ def _around_the_module(model_id, model=None) -> bool:
     return isinstance(lane_of, str) and lane_of.startswith(_AROUND_THE_MODULE)
 
 
+# A router model, read and run at Open WebUI v0.14.0. Its record is
+# `owned_by: "router"` (utils/models.py). utils/middleware.py
+# process_chat_payload resolves it before the inlet filters run: the inlet is
+# given the chosen model's id as `selected_model_id` in the metadata
+# (`__metadata__`) and the chosen model's record as `__model__`. After the
+# inlet filters it writes the id of the model it calls as `model_id` into the
+# same metadata. outlet_filter_handler hands the outlet the router's id and
+# record, with that metadata: `model_id` is there in a chat and in a call
+# without one, `selected_model_id` only in a chat, and the chosen model's
+# record, which a workspace model's lane is read from, never. So the outlet
+# takes the id from its own metadata and the base model from what the inlet
+# kept for the same turn; where its metadata names no other model than the
+# router it stands on what the inlet kept alone. The inlet and the outlet of
+# one turn run in one process, with the same chat and message id. These are
+# names read from Open WebUI: nothing is imported from it and no table of it
+# is read.
+ROUTER_OWNER = "router"
+ROUTER_CHOICE_KEY = "selected_model_id"
+ROUTER_CALLED_KEY = "model_id"
+# Choices kept between an inlet and its outlet. A turn whose outlet does not
+# come, or comes with no usage or with no bus to send to, leaves one behind;
+# past this many the oldest goes, and a reply whose choice went is judged by
+# the id in the outlet's metadata alone.
+ROUTER_CHOICES_KEPT = 4096
+
+
+def _is_router(model) -> bool:
+    return isinstance(model, dict) and model.get("owned_by") == ROUTER_OWNER
+
+
+def _turn_key(user, meta):
+    """What an inlet and the outlet of the same turn both hold: the user, the
+    chat and the reply's message id. None where there is no message id (a
+    call that is not a chat's) or anything is not text. Raises nothing."""
+    if not isinstance(meta, dict) or not isinstance(user, dict):
+        return None
+    key = (user.get("id"), meta.get("chat_id") or "", meta.get("message_id"))
+    if not all(isinstance(part, str) for part in key) or not key[0] or not key[2]:
+        return None
+    return key
+
+
 class _DeadlinePassed(Exception):
     """A send that waited for a worker thread until after its deadline."""
 
@@ -266,6 +320,10 @@ class Filter:
         self._events = None
         self._ddb = None
         self._warned_at: dict[str, float] = {}
+        # A router's choice, from the inlet to the outlet of the same turn:
+        # _turn_key -> (the chosen model's id, its base model's id or "").
+        # Read and written on the event loop only.
+        self._router_choices: dict[tuple, tuple] = {}
         self._usage_scope = None  # read once, at the first usage event
         self._snapshot_retry_at = 0.0
         # Strong references: the event loop holds a task only weakly.
@@ -377,7 +435,54 @@ class Filter:
     # inlet — soft-warn toast only; NEVER raises
     # ------------------------------------------------------------------ #
 
-    async def inlet(self, body: dict, __user__: dict | None = None, __event_emitter__=None) -> dict:
+    def _keep_router_choice(self, user, meta, model):
+        """The model a router chose for this turn, kept for the outlet. Does
+        nothing where the metadata names no choice, which in Open WebUI
+        v0.14.0 is every turn that is not a router's. Raises nothing."""
+        try:
+            chosen = meta.get(ROUTER_CHOICE_KEY) if isinstance(meta, dict) else None
+            key = _turn_key(user, meta)
+            if key is None or not isinstance(chosen, str) or not chosen:
+                return
+            # The record is the chosen model's only when it says so itself.
+            base = _base_model_id(model) if isinstance(model, dict) and model.get("id") == chosen else ""
+            self._router_choices.pop(key, None)  # a turn run again is the newest
+            self._router_choices[key] = (chosen, base)
+            while len(self._router_choices) > ROUTER_CHOICES_KEPT:
+                del self._router_choices[next(iter(self._router_choices))]
+        except Exception as e:  # noqa: BLE001
+            self._emit_capture_failure(e, "inlet (router choice)")
+
+    def _router_choice(self, user, meta, model):
+        """For the outlet of a reply through a router: the id of the model
+        that was called and its base model's ("" where it has none or none
+        was kept), or None where neither the metadata nor the inlet says
+        which it was. What the inlet kept is taken out either way. None for
+        a record that is no router's. Raises nothing."""
+        try:
+            key = _turn_key(user, meta)
+            kept = self._router_choices.pop(key, None) if key is not None else None
+            if not _is_router(model):
+                return None
+            called = meta.get(ROUTER_CALLED_KEY) if isinstance(meta, dict) else None
+            if isinstance(called, str) and called and called != model.get("id"):
+                # The metadata is this reply's own. What was kept adds the
+                # base model only where it is of the same model.
+                return kept if kept and kept[0] == called else (called, "")
+            return kept
+        except Exception as e:  # noqa: BLE001
+            self._emit_capture_failure(e, "outlet (router choice)")
+            return None
+
+    async def inlet(
+        self,
+        body: dict,
+        __user__: dict | None = None,
+        __event_emitter__=None,
+        __metadata__: dict | None = None,
+        __model__: dict | None = None,
+    ) -> dict:
+        self._keep_router_choice(__user__, __metadata__, __model__)
         try:
             if not (self.valves.METERING_TABLE and __user__ and __event_emitter__):
                 return body
@@ -455,8 +560,14 @@ class Filter:
                 if not usage:
                     continue
                 model_id = body.get("model") or msg.get("model") or "unknown"
+                record = __model__
+                # Taken out by the outlet that has the reply's usage, not by one before it.
+                choice = self._router_choice(__user__, __metadata__, __model__)
+                if choice:
+                    # The model that was called, and the record's one field the lane is read from.
+                    model_id, record = choice[0], {"info": {"base_model_id": choice[1]}}
                 # A reply the module never admitted is none of its books' (top of the file).
-                if _around_the_module(model_id, __model__):
+                if _around_the_module(model_id, record):
                     continue
                 whole, read, written = _input_counts(usage)
                 detail = {
@@ -484,6 +595,11 @@ class Filter:
                 }
                 if detail["input_tokens"] == 0 and detail["output_tokens"] == 0:
                     continue
+                if not choice and _is_router(__model__):
+                    log.warning(
+                        "metering_filter: a reply through a router model whose choice the outlet "
+                        "was not given; its usage is sent under the router's id, which has no price"
+                    )
                 detail["usage_scope"] = self._scope()
                 entries.append(
                     {
