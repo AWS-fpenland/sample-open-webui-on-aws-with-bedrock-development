@@ -828,7 +828,9 @@ def test_the_connection_from_before_the_lane_is_the_one_that_gave_no_reply(monke
 def test_a_chat_and_open_webui_s_own_request_over_the_seeded_connection_say_store_false_and_none_is_kept(monkeypatch):
     """The Responses lane keeps a request and its answer unless the request
     says `store: false`. The stub keeps as the public page says the service
-    does; that a real gateway does the same is not measured here."""
+    does, which is the rule the sample plans by; the one real gateway
+    measured kept less (docs/AWS_DEPLOYMENT_GUIDE.md, "Measured against
+    one gateway")."""
     db = _base_seeded(monkeypatch)
     gateway = OpenAIGateway()
 
