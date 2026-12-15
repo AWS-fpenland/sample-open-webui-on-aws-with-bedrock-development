@@ -421,11 +421,12 @@ def test_the_seeder_waits_for_the_base_seeder_s_connections_before_it_writes_its
     assert db.config["openai.api_keys"] == ["", "", ""]
 
 
-@pytest.mark.parametrize("written", [1, 2, 3])
+@pytest.mark.parametrize("written", [1, 2, 3, 4, 5])
 def test_a_base_seeder_stopped_between_two_of_its_writes_has_written_none_and_is_still_waited_for(monkeypatch, written, caplog):
-    """pipe/seed.py writes the switch, the addresses, the keys and the
-    settings in one transaction: stopped before its end, none of them is
-    there, and this seeder goes on waiting for `gw` and `gwr`."""
+    """pipe/seed.py writes the switch, the addresses, the keys, the
+    settings and the two sets of defaults in one transaction: stopped
+    before its end, none of them is there, and this seeder goes on waiting
+    for `gw` and `gwr`."""
     db = Database()
     base, _ = _seeder(monkeypatch, db, name="seed", BEDROCK_GATEWAY_OPENAI_URL=None, SEED_TIMEOUT="30")
     state = _stop_config_writes(monkeypatch, base, db, after=written)
@@ -583,6 +584,9 @@ def test_seeders_that_start_together_with_their_reads_and_writes_interleaved_los
         assert all(conf["auth_type"] == "system_oauth" for _, conf in _connections(db)), where
         assert db.config["openai.api_keys"] == [""] * len(expected), where
         assert db.config["openai.enable"] is True and db.locks == {}, where
+        # `store: false` in each set of defaults, written once, whichever seeder held the lock first.
+        assert {key: db.config[key] for key in STORE_DEFAULTS} == STORE_DEFAULTS, where
+        assert sorted(key for _, key in db.config_writes if key in STORE_DEFAULTS) == sorted(STORE_DEFAULTS), where
         assert set(db.functions) == {"gateway_anthropic" if name == "seed" else "bedrock_gateway_anthropic" for name in seeders}, where
         waited += schedule.waited_for_the_lock
     # The orders are not all one seeder after another: in some, a seeder asked for the lock while another held it.
@@ -877,6 +881,10 @@ def test_the_store_default_is_added_to_the_defaults_an_administrator_has_and_eve
         {"custom_params": "store=true"},
         ["store"],
         "store",
+        [],
+        "",
+        0,
+        False,
     ],
 )
 def test_a_store_an_administrator_named_and_defaults_that_are_no_set_are_left_as_they_are(monkeypatch, theirs, caplog):

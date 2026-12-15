@@ -507,6 +507,10 @@ THEIR_DEFAULTS = [
     {"custom_params": "store=true"},
     ["store"],
     "store",
+    [],
+    "",
+    0,
+    False,
 ]
 
 

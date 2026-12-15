@@ -300,7 +300,9 @@ def seed_store_default(cur) -> str:
     connections_transaction, with the connection: both or neither."""
     written = []
     for key in STORE_DEFAULTS:
-        params = _cfg_get(cur, key, None) or {}
+        params = _cfg_get(cur, key, None)
+        if params is None:  # no row, or a row that holds null: no defaults yet
+            params = {}
         if not isinstance(params, dict) or "store" in params:
             continue
         custom = params.get("custom_params") or {}

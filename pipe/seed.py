@@ -53,7 +53,8 @@ by pipe/bedrock_gateway_seed.py, each with the same rule (seed_store_default):
 whichever comes second finds it named and writes nothing.
 
 Environment (set by the CDK compute stack):
-  GATEWAY_INFERENCE_URL  - gateway …/inference base URL (required to seed connections)
+  GATEWAY_INFERENCE_URL  - gateway …/inference base URL (required to seed connections
+                           and the `store` default; the compute stack always sets it)
   DATABASE_URL           - composed by the container command
 """
 
@@ -230,7 +231,9 @@ def seed_store_default(cur) -> str:
     pipe/bedrock_gateway_seed.py, so that neither writes over the other."""
     written = []
     for key in STORE_DEFAULTS:
-        params = _cfg_get(cur, key, None) or {}
+        params = _cfg_get(cur, key, None)
+        if params is None:  # no row, or a row that holds null: no defaults yet
+            params = {}
         if not isinstance(params, dict) or "store" in params:
             continue
         custom = params.get("custom_params") or {}
