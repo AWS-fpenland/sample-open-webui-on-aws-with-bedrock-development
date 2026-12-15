@@ -4,7 +4,7 @@
 title: Usage Metering
 id: metering
 description: Captures per-message token usage to the metering EventBridge bus and shows soft-quota warnings. Part of the opt-in metering module (docs/METERING.md); enforcement lives at the gateway, not here.
-version: 1.5.0
+version: 1.6.0
 license: MIT-0
 """
 
@@ -52,6 +52,14 @@ license: MIT-0
 #     A reply whose model neither names is sent under the router's id,
 #     which has no price: a row at USD 0 and the unpriced-model alarm, with
 #     one log line, not an event left out.
+#     A reply through a workspace model (Workspace > Models: a name, a prompt
+#     and settings on top of a base model) is sent under its base model, the
+#     model the connection was called with: its price, its estimate. The
+#     workspace model's own id, a name its maker chose, goes beside it as
+#     `workspace_model`. The base is read from the record Open WebUI hands
+#     the outlet (`__model__`, `info.base_model_id`); for a workspace model a
+#     router chose, from what the inlet kept. Where the base is not known the
+#     event goes under the workspace model's id, with no price.
 #
 #   inlet() — the SOFT-WARN UX. Reads a cached quota snapshot from DynamoDB
 #     (own counter row only) and emits a toast at >= the warn threshold.
@@ -64,7 +72,7 @@ license: MIT-0
 # Failure contract: metering must never break chat. Every code path swallows
 # its own exceptions and logs one line.
 
-__filter_version__ = "1.5.0"
+__filter_version__ = "1.6.0"
 
 import asyncio
 import json
@@ -228,6 +236,14 @@ def _around_the_module(model_id, model=None) -> bool:
 ROUTER_OWNER = "router"
 ROUTER_CHOICE_KEY = "selected_model_id"
 ROUTER_CALLED_KEY = "model_id"
+# The base model of each model a router chose, by the chosen model's id, as
+# the last inlet that was handed its record read it: "" for a model that has
+# none. It serves a reply that has no turn to keep its choice under (a call
+# that is not a chat's, with no message id): the inlet of the same call wrote
+# it. Past this many ids the oldest goes.
+ROUTER_BASES_KEPT = 4096
+# Longest id sent as `workspace_model`: a name a person chose, not a price key.
+WORKSPACE_MODEL_ID_MAX = 256
 # Choices kept between an inlet and its outlet. A turn whose outlet does not
 # come, or comes with no usage or with no bus to send to, leaves one behind;
 # past this many the oldest goes, and a reply whose choice went is judged by
@@ -324,6 +340,9 @@ class Filter:
         # _turn_key -> (the chosen model's id, its base model's id or "").
         # Read and written on the event loop only.
         self._router_choices: dict[tuple, tuple] = {}
+        # The base model of a model a router chose: its id -> its base
+        # model's id or "" (ROUTER_BASES_KEPT). The event loop only.
+        self._router_bases: dict[str, str] = {}
         self._usage_scope = None  # read once, at the first usage event
         self._snapshot_retry_at = 0.0
         # Strong references: the event loop holds a task only weakly.
@@ -441,11 +460,20 @@ class Filter:
         v0.14.0 is every turn that is not a router's. Raises nothing."""
         try:
             chosen = meta.get(ROUTER_CHOICE_KEY) if isinstance(meta, dict) else None
-            key = _turn_key(user, meta)
-            if key is None or not isinstance(chosen, str) or not chosen:
+            if not isinstance(chosen, str) or not chosen:
                 return
             # The record is the chosen model's only when it says so itself.
-            base = _base_model_id(model) if isinstance(model, dict) and model.get("id") == chosen else ""
+            its_record = isinstance(model, dict) and model.get("id") == chosen
+            base = _base_model_id(model) if its_record else ""
+            if its_record:
+                # By the model's id, for a call with no turn to keep it under.
+                self._router_bases.pop(chosen, None)  # the newest reading is the last to go
+                self._router_bases[chosen] = base
+                while len(self._router_bases) > ROUTER_BASES_KEPT:
+                    del self._router_bases[next(iter(self._router_bases))]
+            key = _turn_key(user, meta)
+            if key is None:
+                return
             self._router_choices.pop(key, None)  # a turn run again is the newest
             self._router_choices[key] = (chosen, base)
             while len(self._router_choices) > ROUTER_CHOICES_KEPT:
@@ -455,8 +483,8 @@ class Filter:
 
     def _router_choice(self, user, meta, model):
         """For the outlet of a reply through a router: the id of the model
-        that was called and its base model's ("" where it has none or none
-        was kept), or None where neither the metadata nor the inlet says
+        that was called and its base model's ("" where it has none, None where
+        no inlet kept the model's record, for the turn or under its id), or None where neither the metadata nor the inlet says
         which it was. What the inlet kept is taken out either way. None for
         a record that is no router's. Raises nothing."""
         try:
@@ -468,7 +496,10 @@ class Filter:
             if isinstance(called, str) and called and called != model.get("id"):
                 # The metadata is this reply's own. What was kept adds the
                 # base model only where it is of the same model.
-                return kept if kept and kept[0] == called else (called, "")
+                if kept and kept[0] == called:
+                    return kept
+                # None: no inlet of this task read the model's record.
+                return (called, self._router_bases.get(called))
             return kept
         except Exception as e:  # noqa: BLE001
             self._emit_capture_failure(e, "outlet (router choice)")
@@ -569,6 +600,12 @@ class Filter:
                 # A reply the module never admitted is none of its books' (top of the file).
                 if _around_the_module(model_id, record):
                     continue
+                # A workspace model: the connection was called with its base
+                # model, and the module's books hold the call under that id.
+                workspace_model = ""
+                base = _base_model_id(record)
+                if base and base != model_id:
+                    workspace_model, model_id = model_id, base
                 whole, read, written = _input_counts(usage)
                 detail = {
                     "sub": self._oauth_sub(user),
@@ -595,11 +632,20 @@ class Filter:
                 }
                 if detail["input_tokens"] == 0 and detail["output_tokens"] == 0:
                     continue
+                if choice and choice[1] is None:
+                    log.warning(
+                        "metering_filter: a reply through a router model whose chosen model's record "
+                        "no inlet of this task kept; its usage is sent under the chosen model's id, "
+                        "which has no price if that is a workspace model"
+                    )
                 if not choice and _is_router(__model__):
                     log.warning(
                         "metering_filter: a reply through a router model whose choice the outlet "
                         "was not given; its usage is sent under the router's id, which has no price"
                     )
+                if workspace_model and isinstance(workspace_model, str):
+                    # The model the person picked, or a router chose for them.
+                    detail["workspace_model"] = workspace_model[:WORKSPACE_MODEL_ID_MAX]
                 detail["usage_scope"] = self._scope()
                 entries.append(
                     {
