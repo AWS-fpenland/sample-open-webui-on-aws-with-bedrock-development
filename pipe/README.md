@@ -12,11 +12,11 @@ source.
 | File | Installed when | Responsibility |
 |---|---|---|
 | [`gateway_anthropic_pipe.py`](gateway_anthropic_pipe.py) | Always | Global Claude manifold pipe: direct task-role catalog discovery, per-user gateway invocation, OpenAI↔Anthropic Messages translation, streaming/tools/images/usage. |
-| [`seed.py`](seed.py) | Always | Waits for required schema tables, then idempotently installs the Claude pipe and native `gw`/`gwr` connections. Uses owner `system` when no admin exists. |
+| [`seed.py`](seed.py) | Always | Waits for required schema tables, then idempotently installs the Claude pipe and native `gw`/`gwr` connections, and adds `store: false` to Open WebUI's default request parameters where they do not name it (Amazon Bedrock keeps a Responses request for 30 days without it; see [the deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md#gwr-store)). Uses owner `system` when no admin exists. |
 | [`metering_filter.py`](metering_filter.py) | `--metering` | Global inlet/outlet filter: soft-limit snapshot and fail-soft emission of persisted normalized usage to EventBridge. |
 | [`metering_seed.py`](metering_seed.py) | `--metering` | Idempotently installs/refreshes the metering filter while preserving operator valve state. |
 | [`bedrock_gateway_anthropic_pipe.py`](bedrock_gateway_anthropic_pipe.py) | `bedrockGatewayId` | The part of the function `bedrock_gateway_anthropic` that is its own; the seeder installs the Claude pipe's source with this file after it. Lists and serves an Amazon Bedrock Gateway's Anthropic address with the signed-in person's token; never the task role. A person the gateway refused reads a sentence without the gateway's ARN; the gateway's answer goes to the log. |
-| [`bedrock_gateway_seed.py`](bedrock_gateway_seed.py) | `bedrockGatewayId` | Idempotently installs that function and the native `bgw` connection (Responses API, held to it at every start), after `seed.py`'s connections are there. Adds `store: false` to Open WebUI's default request parameters where they do not name it (the Responses API keeps a request for 30 days without it). Touches no other row. See [the deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md#connections-for-an-amazon-bedrock-gateway). |
+| [`bedrock_gateway_seed.py`](bedrock_gateway_seed.py) | `bedrockGatewayId` | Idempotently installs that function and the native `bgw` connection (Responses API, held to it at every start), after `seed.py`'s connections are there. Writes `store: false` into Open WebUI's default request parameters by the same rule as `seed.py`, which runs first: where `seed.py` wrote it or left an administrator's value, this seeder writes nothing. Touches no other row. See [the deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md#connections-for-an-amazon-bedrock-gateway). |
 
 ## Container-start behavior
 
@@ -28,8 +28,10 @@ The gateway seeder waits for schema readiness—not a first-admin login. It:
 
 1. upserts the active/global Claude pipe;
 2. inserts/reasserts native connection `gw` for Chat Completions;
-3. inserts/reasserts native connection `gwr` for Responses; and
-4. leaves model visibility and pipe valve choices under normal Open WebUI
+3. inserts/reasserts native connection `gwr` for Responses;
+4. adds `store: false` to the two sets of default request parameters where
+   they do not name `store` (a value an administrator gave stays); and
+5. leaves model visibility and pipe valve choices under normal Open WebUI
    administration.
 
 `seed.py` and `bedrock_gateway_seed.py` each read Open WebUI's connection
@@ -37,6 +39,8 @@ lists, add to them and write them in one database transaction, under one
 PostgreSQL advisory transaction lock (`CONNECTIONS_LOCK`, the same number in
 both files). Tasks that start together therefore add each connection once. A
 seeder added later that writes those lists must take that lock in the same way.
+The key `store` of the default request parameters is written inside the same
+transaction by both, each with the same `seed_store_default`.
 
 Seeder failure is logged but does not intentionally stop application startup.
 Validate the integrations separately from the container health check.

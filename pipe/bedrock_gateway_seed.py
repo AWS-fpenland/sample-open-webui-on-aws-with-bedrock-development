@@ -32,8 +32,11 @@ Runs in the background at container start, like seed.py, and upserts:
      connection has no setting for a field of the request body (Open WebUI
      v0.14.0, routers/openai.py), so the defaults are the one place the
      sample can say it, and they go with every model of every connection,
-     not with `bgw` alone. Written only where neither set names `store`
+     not with `bgw` alone. Written only where a set does not name `store`
      yet: a value an administrator gave it, `true` too, stays.
+     pipe/seed.py writes the same default by the same rule, under the same
+     lock, and runs first: at a start this seeder as a rule finds it named
+     and writes nothing.
 
 Which rows are this seeder's: the function of that id, a connection whose
 prefix is "bgw" AND whose address has the shape of a Bedrock Gateway's
@@ -297,7 +300,9 @@ def seed_store_default(cur) -> str:
     connections_transaction, with the connection: both or neither."""
     written = []
     for key in STORE_DEFAULTS:
-        params = _cfg_get(cur, key, None) or {}
+        params = _cfg_get(cur, key, None)
+        if params is None:  # no row, or a row that holds null: no defaults yet
+            params = {}
         if not isinstance(params, dict) or "store" in params:
             continue
         custom = params.get("custom_params") or {}

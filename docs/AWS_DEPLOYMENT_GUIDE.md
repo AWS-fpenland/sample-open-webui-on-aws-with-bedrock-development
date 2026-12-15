@@ -1035,10 +1035,12 @@ Opt-in, off by default. For a deployment whose operator already has an
 [Amazon Bedrock Gateway](https://docs.aws.amazon.com/bedrock/latest/userguide/gateway.html),
 this adds connections for it **beside** the ones the sample seeds (`gw`,
 `gwr` and the Claude pipe, which go through the sample's own AgentCore
-gateway). Nothing present is removed, and one thing present is added to:
-Open WebUI's default request parameters get `store: false`
-([below](#bgw-store)). Without the setting no template and no seeded row
-differs from a deployment that never had it.
+gateway). Nothing present is removed. Open WebUI's default request
+parameters carry `store: false` with or without this setting
+([Data protection and retention](#gwr-store)); with it, this seeder
+writes the same default by the same rule ([below](#bgw-store)). Without the
+setting no template and no seeded row differs from a deployment that never
+had it.
 
 Two settings, given like the data layer's: keys of
 `infra/deploy.config.json` (`devBedrockGatewayId`, `prodBedrockGatewayId`
@@ -1070,7 +1072,8 @@ https://bedrock-runtime.<region>.amazonaws.com/gateway/<id>/anthropic
 **What the deployment gets.** At the next start of the task, a seeder of its
 own (`pipe/bedrock_gateway_seed.py`, log lines that start with
 `bedrock-gateway-connections-seeder:`) adds two things to Open WebUI, and
-`store: false` to its default request parameters:
+`store: false` to its default request parameters where the base seeder
+has not already:
 
 | Added | In Open WebUI | Calls |
 |---|---|---|
@@ -1203,7 +1206,9 @@ list of names that would say. Two things follow:
     promise that nothing is retained (some models keep data for abuse
     detection, not readable by id), and that mode `none` makes a model
     that requires retention unavailable.
-  - **What the sample does.** The seeder writes `store: false` as a custom
+  - **What the sample does.** The base seeder (`pipe/seed.py`) and this
+    one each write `store: false`, by one rule and under the lock they
+    share, so the second finds it named and writes nothing. It goes as a custom
     parameter into Open WebUI's two sets of default request parameters:
     the one for chats (the configuration key `models.default_params`) and
     the one for the requests Open WebUI makes itself, such as titles, tags
@@ -1216,8 +1221,9 @@ list of names that would say. Two things follow:
     a list of models, and they are not `bgw`'s alone: **every model of
     every connection of the deployment gets `store: false`**, `gw` and
     `gwr` too. For `gwr`, the sample's own Responses lane, it stops the
-    same keeping. Amazon Bedrock's Chat Completions accepted the field on
-    both of its endpoints (one model, 2026-12-15). The functions send
+    same keeping ([measured](#gwr-store)). Amazon Bedrock's Chat
+    Completions accepted the field on both of its endpoints (one model,
+    2026-12-15). The functions send
     named fields only, so it does not reach Anthropic Messages, which has
     no `store` and keeps nothing this way.
   - **Your own value stays.** The seeder adds `store` only where a set of
@@ -1346,8 +1352,9 @@ rows stay in Open WebUI's database, as rows of the other seeders do:
 - The function `bedrock_gateway_anthropic` stays and lists nothing, because
   its address is gone; delete it in **Admin Panel → Functions**.
 - `store: false` stays in the default request parameters, for every model
-  of the deployment, and nothing puts it back once you take it out. Leave
-  it while the `bgw` connection is there.
+  of the deployment. The base seeder writes it too, and puts it back at
+  each start where a set of defaults does not name `store`
+  ([Data protection and retention](#gwr-store)).
 
 What stops the calls whatever the deployment's state: the gateway's owner
 activates a policy version whose authorizer no longer admits the
@@ -1800,7 +1807,8 @@ aws logs tail /ecs/open-webui \
 ```
 
 Confirm it installed/refreshed the Claude pipe and native `gw`/`gwr`
-connections. With `bedrockGatewayId`, the lines of
+connections, and that a line of it names `store`
+([Data protection and retention](#gwr-store)). With `bedrockGatewayId`, the lines of
 `bedrock-gateway-connections-seeder:` say the same of the `bgw` connection
 and its function
 ([Connections for an Amazon Bedrock Gateway](#connections-for-an-amazon-bedrock-gateway)). An application health check alone does not prove the integrations
@@ -1996,6 +2004,89 @@ referrer, the status and the user agent; no cookies and no request bodies.
 The query string of the sign-in callback carries the one-time authorization
 code. Objects expire after 90 days. Treat the bucket as personal data, and
 decide who may read it.
+
+<a id="gwr-store"></a>**Amazon Bedrock keeps a chat on the Responses lane
+for 30 days unless the request says not to.** The connection `gwr` sends a
+chat to the gateway's `/inference/v1/responses`, and the gateway's target
+calls the Responses API on `bedrock-mantle`. AWS's pages
+([How the Responses API stores conversation state](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html),
+[Data retention](https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html))
+say what that API keeps, and the sample's maintainers measured it through a
+gateway made as this sample makes it (below).
+
+- **What is kept, where, how long.** `store` is `true` by default. Amazon
+  Bedrock then keeps the response, its input and its output, for 30 days,
+  in the deployment's own account, in the gateway's Region, in the Project
+  the request ran in: `default`, or with the metering module the Project
+  of the person's group. For a chat the input is the whole conversation so
+  far.
+- **Who can read one back.** A principal of the account that is allowed
+  `bedrock-mantle:GetInference` on that Project, with
+  `GET /v1/responses/{id}` on `bedrock-mantle`. Not a person who signs in
+  here: the gateway answers a `GET` or a `DELETE` of
+  `/inference/v1/responses/{id}` with 400 before the interceptor or a model
+  is called, and its role is allowed `ListModels` and `CreateInference`
+  only. Decide who in the account holds `bedrock-mantle:GetInference`.
+- **What the sample does.** The seeder (`pipe/seed.py`) writes
+  `store: false` as a custom parameter into Open WebUI's two sets of
+  default request parameters: the one for chats (the configuration key
+  `models.default_params`) and the one for the requests Open WebUI makes
+  itself, such as titles, tags and follow-ups (`system_model.params`). A
+  connection has no setting for a field of the request body (Open WebUI
+  v0.14.0), so the defaults are the one place the sample can say it, and
+  **every model of every connection of the deployment gets
+  `store: false`**, `gw` too. The gateway and both interceptors pass the
+  field on as it is given. The seeder adds `store` only where a set of
+  defaults does not name it, and puts it back at the next start where it
+  was taken out: to keep the stored responses, give `store` the value
+  `true` there; to send none, the value `null`. What the defaults do not
+  reach, and their one side effect on a title request, is the same as for
+  a Bedrock Gateway ([What it does not reach](#bgw-store)).
+- **The two ways it is stopped, and what each costs.**
+  1. `store: false` on each request, which is what the sample's default
+     does. It costs the sample nothing: Open WebUI sends the whole
+     conversation at each turn and names no earlier response (the sample
+     does not set `ENABLE_RESPONSES_API_STATEFUL`; do not set it with
+     `store: false`, because a request that names a response sent with
+     `store: false` is answered 404). It is a default, so a model's own
+     parameters or a person's chat controls can say otherwise, and it does
+     not promise that nothing is retained: the Data retention page says
+     some models keep data for abuse detection, not readable by id.
+  2. The account's data retention mode set to `none`
+     (`PUT /v1/data_retention` on `bedrock-mantle`, the action
+     `bedrock-mantle:PutAccountDataRetention`), or the same for one
+     Project. It holds whatever a request says. It costs more: it is for
+     every caller of `bedrock-mantle` in the account and Region (or the
+     Project), a request with `store: true` is refused, and a model that
+     requires retention is no longer available. `bedrock-runtime` has a
+     setting of its own, which the sample's gateway does not use.
+- **A deployment from before this default.** Its next start writes the
+  default. Responses already sent stay for their 30 days, or until someone
+  allowed `bedrock-mantle:DeleteInference` deletes them by id.
+- **How it was measured** (2026-12-15, `us-east-1`, one model, a gateway
+  made as this sample makes it without the metering module, with requests
+  of the maintainers' own). A Responses request with no `store`: read back
+  from `bedrock-mantle` by its id, 200. The same with `store: false`: 404,
+  and a follow-up naming it as `previous_response_id`: 404. With
+  `store: true`: 200. A `GET` and a `DELETE` of the response through the
+  gateway: 400 each time, and the interceptor was not called. Chat
+  Completions on `bedrock-mantle` took `store: false` from one model of
+  each of nine providers. Not measured: a gateway with the metering module
+  (its interceptor's code leaves `store` as it is), and other Regions.
+- **Not covered by the default:** two parts of the sample send Responses
+  requests of their own, with no `store` and no person's text in them.
+  Each such request that a model answers is kept for the 30 days like any
+  other.
+  1. The metering module's served canary sends one Responses request an
+     hour; its input is the one word `canary`.
+  2. The scheduled model refresher, where it is turned on
+     (`ENABLE_MODEL_REFRESH=true`, off by default), sends at each run
+     (every 24 hours unless `MODEL_REFRESH_RATE_HOURS` says otherwise) one
+     request with the input `hi` to each model of the catalog on each of
+     the two Responses paths, straight to `bedrock-mantle` as the
+     refresher's own role and not through the gateway.
+     `scripts/probe-model-capabilities.py` sends the same requests, as
+     whoever runs it, each time it is run.
 
 Aurora keeps automated backups for 7 days, and the Redis node is not
 snapshotted, unless the deployment sets otherwise
