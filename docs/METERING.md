@@ -1799,8 +1799,8 @@ next deploy, as an update in place; the table and its data are not touched.
 
 Because the name is fixed, a Metering stack created later in the same account
 and Region does not adopt a retained table. Take an on-demand backup of the
-retained table before you deploy metering again. (Delete the canaries' users
-of the earlier deployment before that deploy too:
+retained table before you deploy metering again. (The canaries' users of the
+earlier deployment may stay in the user pool for that deploy:
 [De-wire the module](#de-wire-the-module), "What the three steps leave".)
 CloudFormation refuses to
 create a table whose name exists and rolls the stack creation back; it is
@@ -1956,11 +1956,12 @@ stack owns them:
   ```
 
   "User does not exist" for one of the three means that canary never ran;
-  the loop goes on to the next. Delete the users before a later deploy with
-  `--metering`. That deploy generates a new password, and a canary sets the
-  password only of a user it creates: with the old users still in the pool,
-  every run of all three canaries fails at the sign-in
-  (`NotAuthorizedException`) and their alarms go to `ALARM`.
+  the loop goes on to the next. Deleting them is tidying, not a condition of
+  a later deploy with `--metering`. That deploy generates a new password, and
+  each canary sets its user's password from the new secret at every run,
+  for a user it finds in the pool as for one it creates: with the old users
+  still in the pool, each canary's first run gives its user the new password
+  and signs in with it.
 - **The filter `Usage Metering`** (function ID `metering`) in Open WebUI's
   database, active and global, as the seeder wrote it. The tasks that step 1
   starts no longer run the seeder and no longer have `METERING_BUS` and
