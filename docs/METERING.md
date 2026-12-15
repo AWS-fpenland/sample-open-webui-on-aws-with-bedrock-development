@@ -1813,7 +1813,10 @@ deployment uses (`--self-signup`, `--waf`, `--environment`) on both deploys.
    If the `wait` ends with an error at once or does not return, run the
    `describe-stacks` command again. "Delete canceled. Cannot delete export …
    as it is in use by OpenWebUI-Compute" means step 1 did not complete:
-   CloudFormation cancelled the deletion and the stack is as it was.
+   CloudFormation cancelled the deletion and the stack is as it was. The
+   stack keeps that sentence from a deletion tried before step 1, so the
+   block may print it before it asks for the name; it counts only when it is
+   read after the attempt.
 
 3. **Deploy without either option:**
 
