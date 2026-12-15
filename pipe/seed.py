@@ -18,6 +18,21 @@ app's migrations, then idempotently upserts:
         - "gw"  → Chat Completions lane  (flavor: chat_completions)
         - "gwr" → Responses lane          (flavor: responses, api_type: responses)
 
+  3. `store: false` as a default request parameter, in Open WebUI's two
+     sets of defaults: the one for chats (config `models.default_params`)
+     and the one for its own requests, titles and the like
+     (`system_model.params`). Amazon Bedrock keeps a Responses request and
+     its answer for 30 days, readable by its id in the deployment's
+     account, unless the request says `store: false`; the gateway passes
+     the field on as it is given (docs/AWS_DEPLOYMENT_GUIDE.md says what
+     was measured). Open WebUI sends the whole conversation at each turn,
+     so the kept copy serves nothing. A connection has no setting for a
+     field of the request body (Open WebUI v0.14.0, routers/openai.py), so
+     the defaults are the one place the sample can say it, and they go
+     with every model of every connection, not with `gwr` alone. Written
+     only where a set does not name `store` yet: a value an administrator
+     gave it, `true` too, stays.
+
 Together the three lanes expose the native capability snapshot plus dynamically
 discovered Claude models through one user-authenticated gateway. Availability
 still depends on the deployment account, region, and current service state.
@@ -25,13 +40,17 @@ still depends on the deployment account, region, and current service state.
 Upsert semantics: INSERT the full row/config on a fresh install; on an existing
 install, refresh only the pipe `content` and (re)assert the two connections if
 absent — admin edits to valves, model visibility, or connection settings are
-preserved. Idempotent; failure never blocks the app.
+preserved. `store` is put back where it is missing from a set of defaults.
+Idempotent; failure never blocks the app.
 
 The connection lists (`openai.api_base_urls`, `openai.api_keys`,
 `openai.api_configs`) are read, added to and written back in one transaction,
 under a lock that each seeder of this sample that writes them takes first
 (CONNECTIONS_LOCK): tasks that start together, each with its seeders, add each
-connection once.
+connection once. The key `store` of the two sets of defaults is read and
+written inside the same transaction, under the same lock, by this seeder and
+by pipe/bedrock_gateway_seed.py, each with the same rule (seed_store_default):
+whichever comes second finds it named and writes nothing.
 
 Environment (set by the CDK compute stack):
   GATEWAY_INFERENCE_URL  - gateway …/inference base URL (required to seed connections)
@@ -59,6 +78,10 @@ GATEWAY_INFERENCE_URL = os.environ.get("GATEWAY_INFERENCE_URL", "").strip()
 # "owuiconn". An advisory lock and not a lock on the rows, because on a new
 # database the rows are not there yet to be locked.
 CONNECTIONS_LOCK = 8032017555938831982
+
+# Open WebUI's two sets of default request parameters (v0.14.0): the one for
+# chats, and the one for the requests it makes itself (titles and the like).
+STORE_DEFAULTS = ("models.default_params", "system_model.params")
 
 
 def connect():
@@ -150,7 +173,7 @@ def seed_connections(cur) -> str:
     if not GATEWAY_INFERENCE_URL:
         return "connections skipped (no GATEWAY_INFERENCE_URL)"
     with connections_transaction(cur):
-        return _seed_connections(cur)
+        return f"{_seed_connections(cur)}; {seed_store_default(cur)}"
 
 
 def _seed_connections(cur) -> str:
@@ -197,6 +220,28 @@ def _seed_connections(cur) -> str:
         _cfg_set(cur, "openai.api_configs", configs)
         return f"connections added: {', '.join(added)}"
     return "connections already present"
+
+
+def seed_store_default(cur) -> str:
+    """`store: false` in Open WebUI's two sets of default request
+    parameters, as a custom parameter, where a set does not name `store`
+    yet. Every other default is left as it is. Called inside
+    connections_transaction. The same rule as the function of this name in
+    pipe/bedrock_gateway_seed.py, so that neither writes over the other."""
+    written = []
+    for key in STORE_DEFAULTS:
+        params = _cfg_get(cur, key, None) or {}
+        if not isinstance(params, dict) or "store" in params:
+            continue
+        custom = params.get("custom_params") or {}
+        if not isinstance(custom, dict) or "store" in custom:
+            continue
+        params["custom_params"] = {**custom, "store": False}
+        _cfg_set(cur, key, params)
+        written.append(key)
+    if written:
+        return f"store: false set as a default request parameter ({', '.join(written)})"
+    return "store: the default request parameters name it already, or are not a set this seeder can add to; left as they are"
 
 
 def main():

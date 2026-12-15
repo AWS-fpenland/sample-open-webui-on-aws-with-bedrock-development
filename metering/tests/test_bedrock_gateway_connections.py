@@ -80,13 +80,22 @@ def _seeder(monkeypatch, db, name="bedrock_gateway_seed", **env):
     return module, clock
 
 
-def _base_seeded(monkeypatch):
-    """A database as pipe/seed.py leaves it: the Claude pipe, `gw` and `gwr`."""
+def _base_seeded(monkeypatch, store_default=False):
+    """A database as pipe/seed.py leaves it: the Claude pipe, `gw` and `gwr`,
+    and (`store_default`) `store: false` in the two sets of default request
+    parameters. Without `store_default` the two sets are as they are once
+    `store` was taken out of them since, so that what this file's seeder
+    writes there itself is seen."""
     db = Database()
     db.admins = ["admin-1"]
     module, _ = _seeder(monkeypatch, db, name="seed", BEDROCK_GATEWAY_OPENAI_URL=None)
     module.main()
     assert set(db.functions) == {"gateway_anthropic"} and len(db.config["openai.api_base_urls"]) == 2
+    assert {key: db.config[key] for key in STORE_DEFAULTS} == STORE_DEFAULTS
+    if not store_default:
+        for key in STORE_DEFAULTS:
+            del db.config[key]
+        db.config_writes.clear()
     return db
 
 
@@ -188,6 +197,35 @@ def test_the_seeder_adds_one_function_and_one_connection_and_changes_nothing_tha
     assert db.config["openai.enable"] is True
     # And `store: false` in the two sets of defaults; no other key of the configuration.
     assert {key: db.config[key] for key in set(db.config) - set(config_before)} == STORE_DEFAULTS
+
+
+def test_after_the_base_seeder_s_store_default_the_seeder_writes_none_and_a_chat_on_gwr_says_store_false(monkeypatch, caplog):
+    """A start as it goes in a deployment: pipe/seed.py first, with its
+    `store: false`, then this seeder, which finds it named and adds its
+    connection alone. A chat on `gwr`, the sample's own Responses connection,
+    says `store: false` with or without this seeder."""
+    db = _base_seeded(monkeypatch, store_default=True)
+    gateway = OpenAIGateway()
+    assert _open_webui_chat(db, gateway, "gwr.example-model-a", address=f"{SAMPLE_GATEWAY}/v1") == ("reply", "hi")
+    assert _open_webui_chat(db, gateway, "gwr.example-model-a", address=f"{SAMPLE_GATEWAY}/v1", own_request=True) == ("reply", "hi")
+    assert [(path, body["store"]) for path, _, body in gateway.requests] == [("/responses", False)] * 2 and gateway.kept == []
+    # The same connection where the defaults do not say it: the request names no `store`, and it is kept.
+    without = copy.deepcopy(db)
+    for key in STORE_DEFAULTS:
+        del without.config[key]
+    assert _open_webui_chat(without, gateway, "gwr.example-model-a", address=f"{SAMPLE_GATEWAY}/v1") == ("reply", "hi")
+    assert "store" not in gateway.requests[-1][2] and len(gateway.kept) == 1
+
+    config_before = copy.deepcopy(db.config)
+    writes = len(db.config_writes)
+    module, _ = _seeder(monkeypatch, db)
+    caplog.clear()  # the base seeder's own lines
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert {key: db.config[key] for key in STORE_DEFAULTS} == {key: config_before[key] for key in STORE_DEFAULTS}
+    assert not {key for _, key in db.config_writes[writes:]} & set(STORE_DEFAULTS)
+    assert "store: the default request parameters name it already" in caplog.text
+    assert _connections(db)[2:] == [(OPENAI_URL, OWN_CONNECTION)]
 
 
 def test_a_second_run_refreshes_the_function_s_content_and_leaves_what_an_administrator_set(monkeypatch):
@@ -681,7 +719,7 @@ class OpenAIGateway:
         return 200, {"object": "response", "model": model, "status": "completed", "output": output}
 
 
-def _open_webui_chat(db, gateway, model, tools=None, token="token-of-a", own_request=False):
+def _open_webui_chat(db, gateway, model, tools=None, token="token-of-a", own_request=False, address=OPENAI_URL):
     """A chat on a model of a native connection, as open_webui/routers/openai.py
     sends it at v0.14.0 (generate_chat_completion): the connection is the one
     whose prefix the model's name carries; its `api_type` "responses" sends
@@ -700,7 +738,7 @@ def _open_webui_chat(db, gateway, model, tools=None, token="token-of-a", own_req
     prefix, _, name = model.partition(".")
     [(idx, conf)] = [(idx, conf) for idx, conf in db.config["openai.api_configs"].items() if conf.get("prefix_id") == prefix]
     url = db.config["openai.api_base_urls"][int(idx)]
-    assert url == OPENAI_URL and conf["enable"] and conf["auth_type"] == "system_oauth" and db.config["openai.api_keys"][int(idx)] == ""
+    assert url == address and conf["enable"] and conf["auth_type"] == "system_oauth" and db.config["openai.api_keys"][int(idx)] == ""
     payload = {"model": name, "messages": [{"role": "user", "content": "What time is it?"}], "stream": False}
     if tools:
         # Open WebUI's default for a chat with tools: the tools go to the model as function tools.
@@ -849,6 +887,7 @@ def test_a_store_an_administrator_named_and_defaults_that_are_no_set_are_left_as
     for key in STORE_DEFAULTS:
         db.config[key] = copy.deepcopy(theirs)
     module, _ = _seeder(monkeypatch, db)
+    caplog.clear()  # the base seeder's own lines
     with caplog.at_level(logging.INFO):
         module.main()
     assert {key: db.config[key] for key in STORE_DEFAULTS} == {key: theirs for key in STORE_DEFAULTS}
