@@ -1709,13 +1709,19 @@ it as a key of `infra/deploy.config.json` (`devCommandLineClientPort`,
 `prodCommandLineClientPort` for a deployment made with `--environment`) or as
 context (`-c commandLineClientPort=8976`). The Auth stack's outputs
 `CommandLineClientId` and `CommandLineClientCallbackUrl` give the tool what
-it needs. Unset, there is no such client. What the client is, and is not:
+it needs. Unset, there is no such client. It needs
+`appClientIdentityProviders`, so like that setting it comes after the first
+deploy, once the provider is in the pool. What the client is, and is not:
 
 - **No secret, and the authorization code grant alone.** The tool opens the
   browser at the pool's `/oauth2/authorize` with a PKCE challenge and
-  exchanges the code at `/oauth2/token` with the verifier. Cognito has no
-  setting that requires PKCE of a client, so a tool that leaves it out is
-  not refused: use one that sends it.
+  exchanges the code at `/oauth2/token` with the verifier. An app client has
+  no property that requires PKCE, so a tool that leaves it out is not
+  refused: use one that sends it.
+- **`localhost`, by name.** Cognito takes a callback without TLS for
+  `localhost` only, so the callback names the host and not `127.0.0.1`. A
+  browser may resolve the name to `::1`: a tool that listens on `127.0.0.1`
+  alone can miss the answer.
 - **Your identity provider only.** The client offers the providers of
   `appClientIdentityProviders` and never the pool's own directory: the
   setting is refused when that list is not given or names `COGNITO`. A client
@@ -1723,25 +1729,34 @@ it needs. Unset, there is no such client. What the client is, and is not:
   puts no password form behind one. It also has no sign-in through the API:
   no SRP, no password and no administrator flow, only the refresh of a token
   it issued.
-- **A small token.** The one scope is `openid`. Without
+- **Accounts.** As with the application's client, whoever the provider
+  authenticates gets an account in the pool at their first sign-in, here
+  without ever opening the application. Such an account is in none of the
+  role groups.
+- **What its tokens carry.** The one scope is `openid`. Without
   `aws.cognito.signin.user.admin` the access token cannot read or change the
-  person's account in the pool. It lasts 60 minutes; the refresh token lasts
-  one day and can be revoked (`/oauth2/revoke`), after which the person signs
-  in again.
+  person's account in the pool. It lasts 60 minutes, and so does the ID token
+  issued with it, which carries the person's attributes as the pool has
+  them (the address among them). The refresh token lasts one day and can be
+  revoked (`/oauth2/revoke`); the person then signs in again. A service that
+  checks only a token's signature still takes an access token issued before
+  the revocation until it expires.
 - **No way into the sample's own gateway.** The inference gateway's
-  authorizer names the application's client (and the module's own), not this
-  one, so a token of `open-webui-cli` gets no model there. Which service
-  accepts it is yours to set, on that service.
+  authorizer lists the application's client and the clients of the
+  deployment's own checks, not this one, so a token of `open-webui-cli` gets
+  no model there. Which service accepts it is yours to set, on that service.
 - **No page of its own.** The stack gives Managed Login no style for this
   client. Have the tool name the provider on the authorize request
-  (`identity_provider=<name>`): the pool then sends the browser straight to
-  the provider and shows no page of its own. What the pool shows for this
-  client when the request names no provider was not tried for this sample.
+  (`identity_provider=<name>`), which asks the pool to send the browser
+  straight to the provider. Neither that request nor one that names no
+  provider was tried on this client for this sample: try the sign-in once
+  before people depend on it.
 
-To take the client away, remove the setting and deploy: CloudFormation
-deletes it, and its refresh tokens stop working. An access token it issued
-before stays valid until it expires, 60 minutes at most, for a service that
-checks the token's signature and not the client.
+Another port is an update of the same client: its id and the tokens it
+issued stay. To take the client away, remove the setting and deploy:
+CloudFormation deletes it, and its refresh tokens stop working. An access
+token it issued before stays valid until it expires, 60 minutes at most, for
+a service that checks the token's signature and not the client.
 
 A deployment made before this setting existed has registration open. Its next
 deploy closes it unless `--self-signup` is passed; the pool is updated in

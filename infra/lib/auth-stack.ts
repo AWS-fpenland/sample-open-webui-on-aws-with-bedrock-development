@@ -173,8 +173,10 @@ export class AuthStack extends cdk.Stack {
     // - an access token of an hour, a refresh token of a day, and a refresh
     //   token that can be revoked.
     //
-    // It is the L1 resource: the L2 client leaves `ExplicitAuthFlows` out
-    // when no flow is on, and Cognito then turns its default flows on.
+    // It is the L1 resource, so that each property is the one written here
+    // and none is a default of the L2 construct. With it comes an ID token,
+    // also of an hour, which carries the person's attributes as the pool
+    // has them.
     if (props?.commandLineClient) {
       this.commandLineClient = new cognito.CfnUserPoolClient(this, 'CommandLineClient', {
         userPoolId: this.userPool.userPoolId,

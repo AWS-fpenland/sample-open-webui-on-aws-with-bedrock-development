@@ -145,14 +145,31 @@ describe('with metering and the served check on, so that every app client and au
     expect(withoutCommandLineClient(withSetting)).toEqual(without);
   });
 
-  test('no authorizer and no other resource names the new client', () => {
-    // The comparison above holds it too; this one says it by the reference.
-    const copy = withoutCommandLineClient(withSetting);
-    expect(JSON.stringify(copy)).not.toContain(`"${CLI_CLIENT_ID}"`);
-    const authorizers = Object.values(withSetting)
-      .flatMap((t) => Object.values(t.Resources))
-      .filter((r) => JSON.stringify(r.Properties ?? {}).includes('AllowedClients'));
-    expect(authorizers.length).toBeGreaterThan(0);
+  test('the lists of clients the gateway and the admin API accept are the same, and neither is empty', () => {
+    // The comparison above holds it too; this one reads the lists.
+    const accepted = (templates: Record<string, Template>): unknown[] => {
+      const found: unknown[] = [];
+      const walk = (value: unknown): void => {
+        if (Array.isArray(value)) value.forEach(walk);
+        else if (value && typeof value === 'object') {
+          for (const [key, inner] of Object.entries(value)) {
+            if (key === 'AllowedClients' || key === 'Audience') found.push(inner);
+            walk(inner);
+          }
+        }
+      };
+      walk(templates);
+      return found;
+    };
+    const lists = accepted(withSetting);
+    expect(lists.length).toBeGreaterThanOrEqual(2);
+    for (const list of lists) expect((list as unknown[]).length).toBeGreaterThan(0);
+    expect(lists).toEqual(accepted(without));
+    // No stack but Auth holds a reference to the client, by id or by export.
+    for (const [stack, template] of Object.entries(withSetting)) {
+      if (stack !== 'OpenWebUI-Auth') expect(JSON.stringify(template)).not.toContain(CLI_CLIENT_ID);
+    }
+    expect(JSON.stringify(withoutCommandLineClient(withSetting)['OpenWebUI-Auth'])).not.toContain(CLI_CLIENT_ID);
   });
 });
 
@@ -201,6 +218,18 @@ describe('the setting is one deployment\'s own', () => {
     expect(templates['OpenWebUI-Dev-Auth'].Resources[CLI_CLIENT_ID].Properties)
       .toEqual(COMMAND_LINE_CLIENT('dev-open-webui-cli', 49152, ['ProviderOne', 'ProviderTwo']));
   }, 240_000);
+
+  test('a named environment: its own context key, then the plain context key, then the file', () => {
+    const config = { devCommandLineClientPort: 2001, devAppClientIdentityProviders: ['ExampleProvider'] };
+    const port = (templates: Record<string, Template>) =>
+      templates['OpenWebUI-Dev-Auth'].Resources[CLI_CLIENT_ID].Properties.CallbackURLs;
+    const plain = succeeded(synthesizeWithConfig(config, ['-c', 'environment=dev', '-c', `${SETTING}=2002`]));
+    expect(port(plain)).toEqual(['http://localhost:2002/callback']);
+    const scoped = succeeded(synthesizeWithConfig(config, [
+      '-c', 'environment=dev', '-c', `${SETTING}=2002`, '-c', 'devCommandLineClientPort=2003',
+    ]));
+    expect(port(scoped)).toEqual(['http://localhost:2003/callback']);
+  }, 480_000);
 
   test('and not the plain key, which is the default deployment\'s', () => {
     const templates = succeeded(synthesizeWithConfig(
