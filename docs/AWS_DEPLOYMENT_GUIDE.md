@@ -1474,6 +1474,30 @@ list of names that would say. Two things follow:
     not measured, nor whether the function's limit of 600 seconds for
     one answer ends it sooner. A stream that its reader stopped reading
     and still holds stays open for as long as it is held.
+- **A gateway that cannot be reached, or does not answer.** For the
+  function and for the Claude pipe it is made on, from version 1.2.1 of
+  each (the pipe's sentences start `Claude gateway error:` and its log
+  lines `gateway_anthropic:`). When the request gets no answer at all, the
+  person reads one of three sentences and nothing of the HTTP client's own
+  error, whose text names the host and port and, for a connection that is
+  not made in time, the whole address with the gateway's id and Region:
+  - `Bedrock Gateway error: the gateway could not be reached.` No
+    connection was made: nothing listens, the name does not resolve, TLS
+    fails, or the connection is not made within 15 seconds.
+  - `Bedrock Gateway error: the gateway did not answer in time.` A
+    connection was made and no answer began within the function's limit
+    of 600 seconds. Before 1.2.1 this error had no text, for which
+    Open WebUI shows its own `Error submitting message` (read in its
+    source at v0.14.0, not run).
+  - `Bedrock Gateway error: the request to the gateway failed.` Anything
+    else of the client's, for example a connection the other side closes
+    at once.
+
+  The error's class and text go to `/ecs/open-webui`, in a line that
+  starts `bedrock_gateway_anthropic: the request got no answer:`. Open
+  WebUI writes the sentence there too (`Error: …`). A stream that is cut
+  after it began, and a body that does not come whole, are the client's
+  errors as before; their texts name no address.
 - **The `Bedrock Gateway: …` names depend on an internal of Open WebUI.**
   Open WebUI gives a function no request when it asks for its models, so
   the function takes the request, and with it the person, from the code
