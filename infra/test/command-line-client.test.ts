@@ -8,7 +8,9 @@
 //  1. Without the setting there is no such client and no output of it: the
 //     Auth stack has the application's client alone.
 //  2. With it the Auth stack gains one client, whose every property is
-//     pinned here, and two outputs. Nothing else changes in any stack: the
+//     pinned here, its Managed Login style (Cognito's own values) and two
+//     outputs. Nothing else changes in any stack (but CDK's own record of
+//     the Auth stack's constructs, `CDKMetadata`): the
 //     application's client, the pool, the other clients and the inference
 //     gateway's authorizer, which does not name the new client.
 //  3. Taking the setting out gives the templates of (1) again.
@@ -34,6 +36,8 @@ const PROVIDERS = 'appClientIdentityProviders';
 const CLIENT = 'AWS::Cognito::UserPoolClient';
 const APP_CLIENT_ID = 'OpenWebUIClient5DCC942E';
 const CLI_CLIENT_ID = 'CommandLineClient';
+const CLI_STYLE_ID = 'CommandLineClientManagedLoginBranding';
+const STYLE = 'AWS::Cognito::ManagedLoginBranding';
 const CLI_OUTPUTS = ['CommandLineClientId', 'CommandLineClientCallbackUrl'];
 
 /** Every property of the command-line client. A property more or less fails. */
@@ -64,13 +68,30 @@ function authClientIds(templates: Record<string, Template>, authStack = 'OpenWeb
   return resourcesOfType(templates[authStack], CLIENT).map((c) => c.id).sort();
 }
 
-/** The templates with the command-line client and its outputs taken out. */
+/** The templates with the command-line client, its style and its outputs taken out. */
 function withoutCommandLineClient(
   templates: Record<string, Template>, authStack = 'OpenWebUI-Auth',
 ): Record<string, Template> {
   const copy: Record<string, Template> = JSON.parse(JSON.stringify(templates));
   delete copy[authStack].Resources[CLI_CLIENT_ID];
+  delete copy[authStack].Resources[CLI_STYLE_ID];
   for (const name of CLI_OUTPUTS) delete copy[authStack].Outputs?.[name];
+  return copy;
+}
+
+/**
+ * The templates without the one line the style changes outside itself: the
+ * Auth stack's `CDKMetadata` is CDK's packed list of the constructs in the
+ * stack, and the style's is one more. It is no resource of the account.
+ */
+function withoutAuthAnalytics(
+  templates: Record<string, Template>, authStack = 'OpenWebUI-Auth',
+): Record<string, Template> {
+  const copy: Record<string, Template> = JSON.parse(JSON.stringify(templates));
+  const metadata = copy[authStack].Resources.CDKMetadata;
+  expect(metadata.Type).toBe('AWS::CDK::Metadata');
+  expect(Object.keys(metadata.Properties)).toEqual(['Analytics']);
+  delete metadata.Properties.Analytics;
   return copy;
 }
 
@@ -119,6 +140,20 @@ describe('with metering and the served check on, so that every app client and au
     expect(Object.keys(client).sort()).toEqual(['Metadata', 'Properties', 'Type']);
   });
 
+  test('and one Managed Login style, of Cognito\'s own values, beside the application\'s', () => {
+    const styles = (t: Record<string, Template>) =>
+      resourcesOfType(t['OpenWebUI-Auth'], STYLE).map((r) => r.id).sort();
+    expect(styles(withSetting)).toEqual([...styles(without), CLI_STYLE_ID].sort());
+    expect(styles(without)).toHaveLength(1);
+    const style = withSetting['OpenWebUI-Auth'].Resources[CLI_STYLE_ID];
+    expect(style.Properties).toEqual({
+      UserPoolId: withSetting['OpenWebUI-Auth'].Resources[CLI_CLIENT_ID].Properties.UserPoolId,
+      ClientId: { Ref: CLI_CLIENT_ID },
+      UseCognitoProvidedValues: true,
+    });
+    expect(Object.keys(style).sort()).toEqual(['Metadata', 'Properties', 'Type']);
+  });
+
   test('it has no secret, so nothing reads one: no secret resource and no attribute of it', () => {
     const text = JSON.stringify(withSetting);
     expect(text).not.toContain(`"${CLI_CLIENT_ID}","ClientSecret"`);
@@ -142,7 +177,11 @@ describe('with metering and the served check on, so that every app client and au
     const names = Object.values(without)
       .flatMap((t) => resourcesOfType(t, CLIENT).map((c) => c.resource.Properties.ClientName));
     expect(names.sort()).toEqual(['metering-canary', 'metering-console', 'open-webui-app', 'served-check']);
-    expect(withoutCommandLineClient(withSetting)).toEqual(without);
+    // One line is left out on both sides, and it is the only one that
+    // differs: CDK's own record of the stack's constructs.
+    expect(withoutAuthAnalytics(withoutCommandLineClient(withSetting))).toEqual(withoutAuthAnalytics(without));
+    expect(withSetting['OpenWebUI-Auth'].Resources.CDKMetadata.Properties.Analytics)
+      .not.toEqual(without['OpenWebUI-Auth'].Resources.CDKMetadata.Properties.Analytics);
   });
 
   test('the lists of clients the gateway and the admin API accept are the same, and neither is empty', () => {

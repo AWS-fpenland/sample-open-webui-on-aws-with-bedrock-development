@@ -195,6 +195,14 @@ export class AuthStack extends cdk.Stack {
         enableTokenRevocation: true,
         preventUserExistenceErrors: 'ENABLED',
       });
+      // The pool's domain serves the newer Managed Login, which has pages
+      // (an error, a provider's refusal) for a client only once the client
+      // has a style. Cognito's own values: the same as the application's.
+      new cognito.CfnManagedLoginBranding(this, 'CommandLineClientManagedLoginBranding', {
+        userPoolId: this.userPool.userPoolId,
+        clientId: this.commandLineClient.ref,
+        useCognitoProvidedValues: true,
+      });
       new cdk.CfnOutput(this, 'CommandLineClientId', {
         value: this.commandLineClient.ref,
         description: 'Cognito app client ID of the command-line client (no secret)',

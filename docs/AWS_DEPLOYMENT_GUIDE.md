@@ -1745,12 +1745,13 @@ deploy, once the provider is in the pool. What the client is, and is not:
   authorizer lists the application's client and the clients of the
   deployment's own checks, not this one, so a token of `open-webui-cli` gets
   no model there. Which service accepts it is yours to set, on that service.
-- **No page of its own.** The stack gives Managed Login no style for this
-  client. Have the tool name the provider on the authorize request
-  (`identity_provider=<name>`), which asks the pool to send the browser
-  straight to the provider. Neither that request nor one that names no
-  provider was tried on this client for this sample: try the sign-in once
-  before people depend on it.
+- **Its pages are Cognito's own.** The stack gives the client a Managed
+  Login style of Cognito's values, as the application's client has, so the
+  pool has a page to show for it (an error, for one). Have the tool name
+  the provider on the authorize request (`identity_provider=<name>`), which
+  asks the pool to send the browser straight to the provider. Neither that
+  request nor one that names no provider was tried on this client for this
+  sample: try the sign-in once before people depend on it.
 
 Another port is an update of the same client: its id and the tokens it
 issued stay. To take the client away, remove the setting and deploy:
