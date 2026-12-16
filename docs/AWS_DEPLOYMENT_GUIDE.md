@@ -1697,6 +1697,52 @@ it:
   console has an app client of its own, which this setting does not change
   and which offers the pool's own directory alone.
 
+A tool that runs in a terminal on a person's own machine cannot sign in
+through `open-webui-app`: that client has a secret, which the application
+keeps, and its one callback is the application's address. Where such a tool
+needs a token of the pool (for a service of yours that trusts the pool, the
+sample itself has none), the setting `commandLineClientPort` makes a second
+app client, `open-webui-cli`. Its value is the port the tool listens on, from
+`1024` to `65535`; the client's one callback is
+`http://localhost:<port>/callback`. The setting has no `deploy.sh` flag: give
+it as a key of `infra/deploy.config.json` (`devCommandLineClientPort`,
+`prodCommandLineClientPort` for a deployment made with `--environment`) or as
+context (`-c commandLineClientPort=8976`). The Auth stack's outputs
+`CommandLineClientId` and `CommandLineClientCallbackUrl` give the tool what
+it needs. Unset, there is no such client. What the client is, and is not:
+
+- **No secret, and the authorization code grant alone.** The tool opens the
+  browser at the pool's `/oauth2/authorize` with a PKCE challenge and
+  exchanges the code at `/oauth2/token` with the verifier. Cognito has no
+  setting that requires PKCE of a client, so a tool that leaves it out is
+  not refused: use one that sends it.
+- **Your identity provider only.** The client offers the providers of
+  `appClientIdentityProviders` and never the pool's own directory: the
+  setting is refused when that list is not given or names `COGNITO`. A client
+  without a secret can be used by anyone who knows its id, and the sample
+  puts no password form behind one. It also has no sign-in through the API:
+  no SRP, no password and no administrator flow, only the refresh of a token
+  it issued.
+- **A small token.** The one scope is `openid`. Without
+  `aws.cognito.signin.user.admin` the access token cannot read or change the
+  person's account in the pool. It lasts 60 minutes; the refresh token lasts
+  one day and can be revoked (`/oauth2/revoke`), after which the person signs
+  in again.
+- **No way into the sample's own gateway.** The inference gateway's
+  authorizer names the application's client (and the module's own), not this
+  one, so a token of `open-webui-cli` gets no model there. Which service
+  accepts it is yours to set, on that service.
+- **No page of its own.** The stack gives Managed Login no style for this
+  client. Have the tool name the provider on the authorize request
+  (`identity_provider=<name>`): the pool then sends the browser straight to
+  the provider and shows no page of its own. What the pool shows for this
+  client when the request names no provider was not tried for this sample.
+
+To take the client away, remove the setting and deploy: CloudFormation
+deletes it, and its refresh tokens stop working. An access token it issued
+before stays valid until it expires, 60 minutes at most, for a service that
+checks the token's signature and not the client.
+
 A deployment made before this setting existed has registration open. Its next
 deploy closes it unless `--self-signup` is passed; the pool is updated in
 place and confirmed accounts keep working. With metering on, the same deploy
