@@ -10,8 +10,9 @@
 # (`bedrockGatewayId`, docs/AWS_DEPLOYMENT_GUIDE.md).
 #
 # What it takes from the Claude pipe: the translation between Chat
-# Completions and the Messages API, and the way to the signed-in person's
-# OAuth token. What is its own:
+# Completions and the Messages API, the way to the signed-in person's OAuth
+# token, and the sentences for an answer that is no reply and for a request
+# that gets no answer. What is its own:
 #
 #   - Where it calls. The gateway's Anthropic address and nothing else:
 #     <address>/v1/models for the list, <address>/v1/messages for a chat
@@ -355,7 +356,16 @@ class Pipe(_BedrockMantlePipe):
 
         session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=600, connect=15))  # noqa: F821
         try:
-            resp = await session.post(f"{address}/v1/messages", data=data, headers=headers, allow_redirects=False)
+            no_answer = None
+            try:
+                resp = await session.post(f"{address}/v1/messages", data=data, headers=headers, allow_redirects=False)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:  # noqa: F821
+                no_answer = _no_answer(BEDROCK_GATEWAY_FUNCTION, e)  # noqa: F821
+            if no_answer:
+                # Nothing of the client's error, whose text can hold the
+                # gateway's address: raised here, so that the chat's error
+                # does not hold that error either.
+                raise Exception(f"Bedrock Gateway error: {no_answer}")
             if resp.status != 200:
                 raise Exception(await _bedrock_gateway_refused(resp))
             if not stream:

@@ -105,7 +105,7 @@ FRONT_MATTER = f'''"""
 title: {FUNCTION_NAME}
 id: {FUNCTION_ID}
 description: Anthropic Messages models of an Amazon Bedrock Gateway, listed and called with each person's own sign-in token.
-version: 1.2.0
+version: 1.2.1
 license: MIT-0
 """
 '''
