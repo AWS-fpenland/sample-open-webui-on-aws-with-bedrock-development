@@ -31,45 +31,52 @@ const FORM = `a JSON list of provider names, such as '["${COGNITO_PROVIDER}","My
 
 /**
  * @param raw a list, or the JSON text of one (context gives text).
+ * @param setting the setting's name in an error; the command-line client's
+ *   list (lib/cli-client-settings.ts) is checked by the same rules.
  * @returns the names in the order given, or undefined when the setting is not given.
  */
-export function checkedAppClientIdentityProviders(raw: unknown): string[] | undefined {
+export function checkedAppClientIdentityProviders(
+  raw: unknown,
+  setting: string = SETTING,
+): string[] | undefined {
   if (absent(raw)) return undefined;
   let list: unknown = raw;
   if (typeof raw === 'string') {
     try {
       list = JSON.parse(raw);
     } catch {
-      throw new Error(`${SETTING} must be ${FORM}, got ${JSON.stringify(raw)}.`);
+      throw new Error(`${setting} must be ${FORM}, got ${JSON.stringify(raw)}.`);
     }
   }
   if (!Array.isArray(list)) {
-    throw new Error(`${SETTING} must be ${FORM}, got ${JSON.stringify(raw)}.`);
+    throw new Error(`${setting} must be ${FORM}, got ${JSON.stringify(raw)}.`);
   }
   if (list.length === 0) {
     throw new Error(
-      `${SETTING} is an empty list: nobody could sign in through the app client. `
-      + `Name at least one provider, or leave the setting out for ${COGNITO_PROVIDER} alone.`,
+      `${setting} is an empty list: nobody could sign in through the app client. `
+      + (setting === SETTING
+        ? `Name at least one provider, or leave the setting out for ${COGNITO_PROVIDER} alone.`
+        : 'Name at least one provider, or leave the setting out.'),
     );
   }
   const seen = new Set<string>();
   for (const name of list) {
     if (typeof name !== 'string') {
-      throw new Error(`${SETTING}: each provider name is a string, got ${JSON.stringify(name)}.`);
+      throw new Error(`${setting}: each provider name is a string, got ${JSON.stringify(name)}.`);
     }
     if (name.length === 0 || name.length > MAX_NAME_LENGTH || /\s/.test(name)) {
       throw new Error(
-        `${SETTING}: a provider name has 1 to ${MAX_NAME_LENGTH} characters and no white space, `
+        `${setting}: a provider name has 1 to ${MAX_NAME_LENGTH} characters and no white space, `
         + `got ${JSON.stringify(name)}.`,
       );
     }
     if (name !== COGNITO_PROVIDER && name.toUpperCase() === COGNITO_PROVIDER) {
       throw new Error(
-        `${SETTING}: the pool's own directory is written ${COGNITO_PROVIDER}, got ${JSON.stringify(name)}.`,
+        `${setting}: the pool's own directory is written ${COGNITO_PROVIDER}, got ${JSON.stringify(name)}.`,
       );
     }
     if (seen.has(name)) {
-      throw new Error(`${SETTING} names ${JSON.stringify(name)} twice.`);
+      throw new Error(`${setting} names ${JSON.stringify(name)} twice.`);
     }
     seen.add(name);
   }

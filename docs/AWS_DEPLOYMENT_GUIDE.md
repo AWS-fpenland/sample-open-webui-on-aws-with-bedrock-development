@@ -1513,6 +1513,61 @@ log and not in **Connections**, the application may have read its settings
 before the row was written: start the task again (`aws ecs update-service
 --force-new-deployment`).
 
+### A client for command-line tools
+
+Opt-in, off by default. For a deployment whose people also use a terminal
+client, such as Claude Code, against an Amazon Bedrock Gateway the operator
+already has ([above](#connections-for-an-amazon-bedrock-gateway)), with
+their own sign-in and no key. Without the setting no template differs.
+
+| Setting | Default | Values | What it does |
+|---|---|---|---|
+| `cliClient` | not given: `off` | `on`, `off` | On, the Auth stack makes a second app client in the pool, `open-webui-cli`, and the output `CliClientId`. |
+| `cliClientIdentityProviders` | The application's own list (`appClientIdentityProviders`) | A JSON list of provider names, by that setting's rules | The providers a person may sign in with through this client. Refused without `cliClient` on. |
+
+Both are keys of `infra/deploy.config.json` (`devCliClient`,
+`prodCliClient` and the same for the list, for a deployment made with
+`--environment`) or context with bare CDK (`-c cliClient=on`). There is no
+`deploy.sh` flag.
+
+**The client.** A program on a person's machine cannot keep a secret, so
+the client has none, and it is narrowed to what such a program needs:
+
+| Property | Value |
+|---|---|
+| Secret | none |
+| Grant | authorization code. Send a PKCE challenge (`S256`) with it: Cognito then holds the token request to the verifier |
+| Callback | `http://localhost:8976/callback`, and no other |
+| Scope | `openid` |
+| Sign-in by API | none: no password and no SRP flow, so a person signs in on the pool's page in their browser. The refresh token flow alone is on |
+| Access and ID token | 60 minutes |
+| Refresh token | 12 hours, and it can be revoked (`/oauth2/revoke`) |
+
+**What it does not do.** Nothing the sample runs uses this client. The
+sample's own gateway names the clients it admits and does not name this
+one, so a token of this client is refused there. Your Amazon Bedrock
+Gateway admits it only once its policy names the client's id among the
+authorizer's allowed clients: that is a change to the gateway, which the
+sample does not make. A person's token of this client carries the same
+`sub` and the same groups as their token from the application, so a
+gateway that counts by person counts both together.
+
+**Before you turn it on.**
+
+- Anyone who can reach the pool's sign-in page and has an account can get a
+  token of this client. What the token can do is decided by the gateway
+  that admits it; require the application's groups there.
+- Port 8976 on the person's machine must be free at sign-in. Another
+  program of the same machine that listens there first could receive the
+  code; PKCE keeps it from turning the code into a token.
+- The helper that signs a person in is not part of the sample. It should
+  keep the refresh token in the operating system's keychain, keep no access
+  token, and never write either to a log.
+- Turning the setting off deletes the client: every refresh token of it
+  stops working, and an access token already issued is good until it ends,
+  up to 60 minutes, at any gateway that still names the client's id.
+
+
 ### 4. Review registration and groups
 
 Self-registration is a deployment setting and is off by default: the Cognito

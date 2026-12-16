@@ -20,6 +20,7 @@ import { checkedHealthCheckGraceSeconds, checkedServiceStopped } from '../lib/se
 import { checkedAuthSettings } from '../lib/auth-settings';
 import { checkedAdminApiSettings } from '../lib/admin-api-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
+import { checkedCliClient } from '../lib/cli-client-settings';
 import { checkedServedCanaryLanes } from '../lib/served-canary-settings';
 import { checkedServedCheck } from '../lib/served-check-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
@@ -241,6 +242,12 @@ const authSettings = checkedAuthSettings(
   { passwordMinLength: getDataSetting('passwordMinLength'), mfa: getDataSetting('mfa') },
   { metering: meteringEnabled, servedCheck },
 );
+// The command-line client (lib/cli-client-settings.ts), opt-in and off
+// unless asked for: a second app client without a secret, in the Auth stack.
+const cliClient = checkedCliClient({
+  cliClient: getDataSetting('cliClient'),
+  cliClientIdentityProviders: getDataSetting('cliClientIdentityProviders'),
+});
 const authStack = new AuthStack(app, `${prefix}Auth`, {
   env,
   callbackUrls: effectiveAppUrl
@@ -254,6 +261,7 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
   appClientIdentityProviders,
   passwordMinLength: authSettings.passwordMinLength,
   mfa: authSettings.mfa,
+  cliClient,
   environmentPrefix: envConfig?.environment,
 });
 if (meteringDetach) {

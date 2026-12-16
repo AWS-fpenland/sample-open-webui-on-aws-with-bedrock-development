@@ -5,6 +5,13 @@ import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
 import { AUTH_SETTING_DEFAULTS, AuthSettings } from './auth-settings';
+import {
+  CLI_CLIENT_ACCESS_TOKEN_MINUTES,
+  CLI_CLIENT_CALLBACK,
+  CLI_CLIENT_NAME,
+  CLI_CLIENT_REFRESH_TOKEN_HOURS,
+  CliClientSettings,
+} from './cli-client-settings';
 
 export interface AuthStackProps extends cdk.StackProps {
   callbackUrls?: string[];
@@ -36,6 +43,12 @@ export interface AuthStackProps extends cdk.StackProps {
    * (lib/auth-settings.ts). Not given: optional.
    */
   mfa?: AuthSettings['mfa'];
+  /**
+   * The command-line client, the settings `cliClient` and
+   * `cliClientIdentityProviders` (lib/cli-client-settings.ts). Not given, or
+   * not enabled: the stack has the application's client alone.
+   */
+  cliClient?: CliClientSettings;
   /** Environment name for resource name prefixing (e.g., "dev", "prod"). Undefined for backward compat. */
   environmentPrefix?: string;
 }
@@ -46,6 +59,8 @@ export class AuthStack extends cdk.Stack {
   public readonly userPoolDomain: cognito.UserPoolDomain;
   /** The app client's secret, in Secrets Manager; the task's OAUTH_CLIENT_SECRET reads it. */
   public readonly appClientSecret: secretsmanager.Secret;
+  /** The command-line client, where `cliClient` is on. */
+  public readonly cliClient?: cognito.UserPoolClient;
 
   constructor(scope: Construct, id: string, props?: AuthStackProps) {
     super(scope, id, props);
@@ -162,6 +177,48 @@ export class AuthStack extends cdk.Stack {
       clientId: this.userPoolClient.userPoolClientId,
       useCognitoProvidedValues: true,
     });
+
+    // The command-line client (lib/cli-client-settings.ts), only where the
+    // setting is on. It has no secret, so nothing of it goes to Secrets
+    // Manager, and nothing the sample runs is given its id.
+    if (props?.cliClient?.enabled) {
+      const providers = props.cliClient.identityProviders ?? props.appClientIdentityProviders;
+      this.cliClient = new cognito.UserPoolClient(this, 'CliClient', {
+        userPool: this.userPool,
+        userPoolClientName: `${envPrefix}${CLI_CLIENT_NAME}`,
+        generateSecret: false,
+        // No sign-in by API. CDK then writes no ExplicitAuthFlows and Cognito
+        // would apply its default set, so the one flow is written below.
+        authFlows: {},
+        oAuth: {
+          flows: { authorizationCodeGrant: true },
+          scopes: [cognito.OAuthScope.OPENID],
+          callbackUrls: [CLI_CLIENT_CALLBACK],
+        },
+        accessTokenValidity: cdk.Duration.minutes(CLI_CLIENT_ACCESS_TOKEN_MINUTES),
+        idTokenValidity: cdk.Duration.minutes(CLI_CLIENT_ACCESS_TOKEN_MINUTES),
+        refreshTokenValidity: cdk.Duration.hours(CLI_CLIENT_REFRESH_TOKEN_HOURS),
+        enableTokenRevocation: true,
+        preventUserExistenceErrors: true,
+        supportedIdentityProviders: providers?.map(
+          (name) => cognito.UserPoolClientIdentityProvider.custom(name),
+        ),
+      });
+      (this.cliClient.node.defaultChild as cognito.CfnUserPoolClient).explicitAuthFlows = [
+        'ALLOW_REFRESH_TOKEN_AUTH',
+      ];
+      // With the newer managed login a client shows a sign-in page only once
+      // it has a branding of its own.
+      new cognito.CfnManagedLoginBranding(this, 'CliClientManagedLoginBranding', {
+        userPoolId: this.userPool.userPoolId,
+        clientId: this.cliClient.userPoolClientId,
+        useCognitoProvidedValues: true,
+      });
+      new cdk.CfnOutput(this, 'CliClientId', {
+        value: this.cliClient.userPoolClientId,
+        description: 'App client ID of the command-line client (no secret)',
+      });
+    }
 
     // User Pool Groups for role mapping
     new cognito.CfnUserPoolGroup(this, 'AdminGroup', {
