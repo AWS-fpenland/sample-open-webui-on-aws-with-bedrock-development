@@ -359,11 +359,15 @@ class Pipe(_BedrockMantlePipe):
             if resp.status != 200:
                 raise Exception(await _bedrock_gateway_refused(resp))
             if not stream:
-                try:
-                    return self._openai_response(await resp.json(), model_id)
-                finally:
-                    await session.close()
-        except Exception:
+                answer = await _messages_answer(resp, BEDROCK_GATEWAY_FUNCTION)  # noqa: F821
+                if answer is None:
+                    raise Exception(f"Bedrock Gateway error 200: {_NO_REPLY}")  # noqa: F821
+                reply = self._openai_response(answer, model_id)
+                await session.close()
+                return reply
+        except BaseException:
+            # Every way out but a stream handed back, a cancelled chat too
+            # (asyncio.CancelledError is no Exception).
             await session.close()
             raise
 
@@ -377,18 +381,31 @@ class Pipe(_BedrockMantlePipe):
         # is cumulative and, where it holds one of them too, is the later word.
         input_usage = {}
         tool_index = -1
+        events = 0  # events of the Messages API read
+        start = ""  # the answer's first characters, kept until one is read
+        text = False  # some text of the reply was handed on
         try:
             yield self._chunk(cid, model_id, {"role": "assistant", "content": ""})
             async for raw_line in resp.content:
                 line = raw_line.decode("utf-8", "ignore").strip()
-                if not line.startswith("data:"):
-                    continue
                 try:
-                    event = json.loads(line[5:].strip())  # noqa: F821
-                except (ValueError, TypeError):
+                    event = json.loads(line[5:].strip()) if line.startswith("data:") else None  # noqa: F821
+                except (ValueError, TypeError, RecursionError):
+                    event = None
+                # An event of the Messages API is an object with a `type`.
+                if not (isinstance(event, dict) and isinstance(event.get("type"), str)):
+                    if not events and len(start) < _ANSWER_LOGGED:  # noqa: F821
+                        start += line[:_ANSWER_LOGGED] + " "  # noqa: F821
                     continue
-                etype = event.get("type", "")
+                events += 1
+                etype = event["type"]
 
+                if etype == "error":
+                    # The text so far stays; then the function's own sentence.
+                    # Nothing of the event's message, which can name the gateway.
+                    said = _cut_off(BEDROCK_GATEWAY_FUNCTION, "the Amazon Bedrock Gateway", line, event)  # noqa: F821
+                    yield self._chunk(cid, model_id, {"content": f"\n\n{said}" if text else said})
+                    return
                 if etype == "message_start":
                     input_usage = dict((event.get("message", {}) or {}).get("usage", {}) or {})
                 elif etype == "content_block_start":
@@ -405,6 +422,7 @@ class Pipe(_BedrockMantlePipe):
                 elif etype == "content_block_delta":
                     delta = event.get("delta", {}) or {}
                     if delta.get("type") == "text_delta" and delta.get("text"):
+                        text = True
                         yield self._chunk(cid, model_id, {"content": delta["text"]})
                     elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
                         yield self._chunk(cid, model_id, {"reasoning_content": delta["thinking"]})
@@ -428,5 +446,13 @@ class Pipe(_BedrockMantlePipe):
                             "choices": [],
                             "usage": self._openai_usage({**input_usage, "output_tokens": usage["output_tokens"]}),
                         }
+            if not events:
+                _no_event(BEDROCK_GATEWAY_FUNCTION, start)  # noqa: F821
+                yield self._chunk(cid, model_id, {"content": f"Bedrock Gateway error 200: {_NO_REPLY}"})  # noqa: F821
         finally:
-            await session.close()
+            # Also when the reader stops before the end (a chat stopped or
+            # cancelled): the answer is let go of, then the session.
+            try:
+                resp.close()
+            finally:
+                await session.close()

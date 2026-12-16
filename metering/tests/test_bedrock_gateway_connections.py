@@ -951,19 +951,34 @@ class Gateway:
         self.fail = None  # an exception the gateway's answer raises
         self.timeouts = []
         self.open = 0
+        self.lines = None  # the lines of a streamed answer, where they are not `events`
+        self.hang = False  # a POST is read and never answered
+        self.stall = False  # a streamed answer's lines are sent and no more comes
+        self.let_go = 0  # answers to a POST that were closed
 
     def aiohttp(self):
         gateway = self
 
+        class NotJson(Exception):
+            """aiohttp's ContentTypeError as its text is: the status, the reason, the request's address."""
+
         class Response:
-            def __init__(self, status, answer, events=(), headers=None):
+            def __init__(self, status, answer, events=(), headers=None, url=""):
                 self.status = status
                 self.headers = dict(headers or {})
                 self._answer = answer
+                self._url = url
                 self._lines = [f"data: {json.dumps(e)}\n".encode() for e in events]
+                if url and gateway.lines is not None:
+                    self._lines = list(gateway.lines)
 
             async def json(self):
+                if isinstance(self._answer, str):
+                    raise NotJson(f"200, message='Attempt to decode JSON with unexpected mimetype: text/html', url='{self._url}'")
                 return self._answer
+
+            def close(self):
+                gateway.let_go += 1
 
             async def text(self):
                 return self._answer if isinstance(self._answer, str) else json.dumps(self._answer)
@@ -973,6 +988,8 @@ class Gateway:
                 async def lines():
                     for line in self._lines:
                         yield line
+                    if gateway.stall:
+                        await asyncio.Event().wait()
 
                 return lines()
 
@@ -998,7 +1015,9 @@ class Gateway:
                 # (The Claude pipe, which one test runs beside the function, calls the sample's own gateway.)
                 assert allow_redirects is False or not url.startswith(BASE), "an answer that points to another host is not followed"
                 gateway.requests.append(("POST", url, dict(headers or {}), json.loads(data)))
-                return Response(gateway.status, gateway.answer, gateway.events, gateway.headers)
+                if gateway.hang:
+                    await asyncio.Event().wait()
+                return Response(gateway.status, gateway.answer, gateway.events, gateway.headers, url)
 
             async def close(self):
                 gateway.open -= 1
@@ -1044,7 +1063,7 @@ def test_the_function_s_content_begins_with_a_front_matter_of_its_own(monkeypatc
         "id": "bedrock_gateway_anthropic",
         "description": "Anthropic Messages models of an Amazon Bedrock Gateway, listed and called with each person's "
         "own sign-in token.",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "license": "MIT-0",
     }
     # No `requirements`: Open WebUI installs what a front matter asks for.
@@ -1659,6 +1678,193 @@ def test_an_answer_that_cannot_be_read_is_still_a_sentence(function, monkeypatch
         _chat(_pipe(module))
     assert str(raised.value) == "Bedrock Gateway error 502: (the answer could not be read: TypeError)"
     assert gateway.open == 0
+
+
+# ── both functions: a chat that is cancelled, a 200 that is no reply, an
+#    error event inside a stream. The Claude pipe is the function's first
+#    half, so each case runs for the two. ──────────────────────────────────
+
+FUNCTIONS = ["bedrock_gateway_anthropic", "gateway_anthropic"]
+SAYS = {
+    "bedrock_gateway_anthropic": ("Bedrock Gateway error 200", "the Amazon Bedrock Gateway", ANTHROPIC_URL),
+    "gateway_anthropic": ("Claude gateway error 200", "the gateway", SAMPLE_GATEWAY),
+}
+NOT_A_REPLY = "the answer was not a reply of the Messages API."
+# Nothing of where the request went: the address, the gateway's id, its Region, an ARN, an account id.
+NOTHING_OF_THE_ADDRESS = re.compile(r"https?:|amazonaws|example\.com|gw_|us-east-1|arn:|\d{12}")
+
+
+def _either(module, name):
+    """The function, or the Claude pipe it is made on, with a person's token."""
+    if name == "bedrock_gateway_anthropic":
+        return _pipe(module)
+    claude = module._BedrockMantlePipe()
+    claude.valves.GATEWAY_INFERENCE_URL = SAMPLE_GATEWAY
+
+    async def bearer(user, request):
+        return "token-of-a"
+
+    claude._user_bearer = bearer
+    return claude
+
+
+def _call(pipe, stream):
+    return pipe.pipe({**BODY, "stream": stream}, __user__={"id": "user-a"}, __request__="a request")
+
+
+async def _cancel(task):
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("name", FUNCTIONS)
+def test_a_chat_cancelled_before_the_gateway_s_first_byte_leaves_no_session_open(function, name, stream):
+    module, gateway = function
+    gateway.hang = True
+
+    async def go():
+        task = asyncio.ensure_future(_call(_either(module, name), stream))
+        while not gateway.requests:
+            await asyncio.sleep(0)
+        assert gateway.open == 1
+        await _cancel(task)
+
+    asyncio.run(go())
+    assert gateway.open == 0
+
+
+@pytest.mark.parametrize("name", FUNCTIONS)
+def test_a_stream_whose_reader_stops_or_is_cancelled_lets_go_of_the_answer_and_closes_the_session(function, name):
+    module, gateway = function
+    gateway.events, gateway.stall = EVENTS, True
+
+    async def stops():
+        chunks = await _call(_either(module, name), True)
+        assert [(await chunks.__anext__())["choices"][0]["delta"].get("content") for _ in range(2)] == ["", "hi"]
+        assert gateway.open == 1
+        await chunks.aclose()
+
+    asyncio.run(stops())
+    assert (gateway.open, gateway.let_go) == (0, 1)
+
+    async def cancelled():
+        read = []
+
+        async def reader():
+            async for chunk in await _call(_either(module, name), True):
+                read.append(chunk)
+
+        task = asyncio.ensure_future(reader())
+        while len(read) < 3:  # every chunk the gateway sent before it stalled
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert gateway.open == 1
+        await _cancel(task)
+
+    asyncio.run(cancelled())
+    assert (gateway.open, gateway.let_go) == (0, 2)
+
+
+NO_REPLY = [
+    "<html><body>503 Service Unavailable</body></html>",  # not JSON: aiohttp's own error names the address
+    '{"content": [',  # JSON that ends early
+    ["not", "an", "answer"],
+    {"message": f"no model answered for {GATEWAY_ARN}"},  # JSON with no content
+    {"content": "hi"},  # content that is no list of blocks
+    {"content": ["hi", 5]},
+]
+
+
+@pytest.mark.parametrize("answer", NO_REPLY)
+@pytest.mark.parametrize("name", FUNCTIONS)
+def test_a_200_that_is_no_reply_is_the_function_s_sentence_with_no_address_and_its_start_is_logged(function, caplog, name, answer):
+    module, gateway = function
+    start, _, address = SAYS[name]
+    gateway.answer = answer
+    with caplog.at_level(logging.INFO), pytest.raises(Exception) as raised:
+        _chat(_either(module, name))
+    assert str(raised.value) == f"{start}: {NOT_A_REPLY}"
+    assert not NOTHING_OF_THE_ADDRESS.search(str(raised.value))
+    assert gateway.open == 0
+    # The request did go to the address that must not be shown.
+    assert gateway.requests[0][1] == f"{address}/v1/messages"
+    [line] = [r.getMessage() for r in caplog.records if "no reply of the Messages API" in r.getMessage()]
+    assert line.startswith(f"{name}: the gateway answered 200 with no reply of the Messages API: ")
+    assert (answer if isinstance(answer, str) else json.dumps(answer)) in line
+    assert "token-of-a" not in caplog.text
+
+
+@pytest.mark.parametrize("name", FUNCTIONS)
+def test_a_long_200_that_is_no_reply_is_logged_in_part(function, caplog, name):
+    module, gateway = function
+    gateway.answer = "x" * 9000
+    with caplog.at_level(logging.INFO), pytest.raises(Exception, match="error 200: the answer was not a reply"):
+        _chat(_either(module, name))
+    [line] = [r.getMessage() for r in caplog.records if "no reply of the Messages API" in r.getMessage()]
+    assert 4000 < len(line) < 4200
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        [b"<html><body>503 Service Unavailable</body></html>\n"],
+        [b'{"content": [{"type": "text", "text": "an answer that is whole where a stream was asked for"}]}\n'],
+        [b"data: [DONE]\n", b"data: 5\n", b'data: "text"\n', b"\n"],
+        # Objects that are no event of the Messages API: none has a `type`.
+        [b'data: {"message": "Internal server error"}\n', b'data: {"type": 5}\n'],
+        [],
+    ],
+)
+@pytest.mark.parametrize("name", FUNCTIONS)
+def test_a_streamed_200_with_no_event_in_it_is_the_function_s_sentence_and_its_start_is_logged(function, caplog, name, lines):
+    module, gateway = function
+    start, _, _ = SAYS[name]
+    gateway.lines = lines
+    with caplog.at_level(logging.INFO):
+        chunks = _chat(_either(module, name), stream=True)
+    assert [c["choices"][0]["delta"].get("content") for c in chunks] == ["", f"{start}: {NOT_A_REPLY}"]
+    assert gateway.open == 0
+    [line] = [r.getMessage() for r in caplog.records if "no event of the Messages API" in r.getMessage()]
+    assert line.startswith(f"{name}: the gateway answered 200 with no event of the Messages API: ")
+    for sent in lines:
+        assert sent.decode().strip() in line
+
+
+ERROR_EVENT = {"type": "error", "error": {"type": "overloaded_error", "message": f"Overloaded: {GATEWAY_ARN}"}}
+
+
+@pytest.mark.parametrize(
+    "before, error, reads",
+    [
+        (EVENTS[:2], ERROR_EVENT, "hi\n\nThe reply was cut off: {gateway} reported an error while it was being written (overloaded_error)."),
+        ([], ERROR_EVENT, "The reply was cut off: {gateway} reported an error while it was being written (overloaded_error)."),
+        (EVENTS[:1], ERROR_EVENT, "The reply was cut off: {gateway} reported an error while it was being written (overloaded_error)."),
+        # A kind that is not one plain word is not shown: it is the gateway's text, as the message is.
+        (EVENTS[:2], {"type": "error", "error": {"type": GATEWAY_ARN, "message": "no"}},
+         "hi\n\nThe reply was cut off: {gateway} reported an error while it was being written."),
+        (EVENTS[:2], {"type": "error", "error": f"limit of {GATEWAY_ARN}"},
+         "hi\n\nThe reply was cut off: {gateway} reported an error while it was being written."),
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("name", FUNCTIONS)
+def test_an_error_event_inside_a_stream_is_the_text_so_far_then_the_function_s_sentence_and_the_event_is_logged(
+    function, caplog, name, before, error, reads
+):
+    module, gateway = function
+    _, called, _ = SAYS[name]
+    # What follows the error event is not read.
+    gateway.events = before + [error] + EVENTS[1:]
+    with caplog.at_level(logging.INFO):
+        chunks = _chat(_either(module, name), stream=True)
+    text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
+    assert text == reads.format(gateway=called)
+    assert not NOTHING_OF_THE_ADDRESS.search(text)
+    assert not any("usage" in c for c in chunks) and not any(c["choices"][0]["finish_reason"] for c in chunks)
+    assert (gateway.open, gateway.let_go) == (0, 1)
+    [line] = [r.getMessage() for r in caplog.records if "cut off" in r.getMessage()]
+    assert line == f"{name}: the reply was cut off by an error event: data: {json.dumps(error)}"
 
 
 # Every valve the function has and every valve of the Claude pipe, each with
