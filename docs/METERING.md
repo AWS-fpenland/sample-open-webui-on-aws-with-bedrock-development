@@ -1987,14 +1987,45 @@ stack owns them:
   ([Application and Lambda logs](AWS_DEPLOYMENT_GUIDE.md#application-and-lambda-logs)),
   until you delete them.
 
-> [!NOTE]
-> The order is measured on scratch stacks only: stacks that hold nothing but
-> the same exports and imports as the sample's, which CloudFormation updated
-> and deleted in this order, and refused in the others. The sample has not
-> yet run the three steps on a deployment of the application, so how a chat
-> request is answered between the steps is read from the templates, not
-> measured. What the steps leave is read from the templates and the code of
-> the canaries, the seeder and the filter, and is not measured either.
+**Measured.** The three steps were run once, in this order, on a deployment
+of the application that had the module on and the
+[served check](AWS_DEPLOYMENT_GUIDE.md#the-served-check) on all three lanes
+(2026-12-15 and 16):
+
+| Step | What happened |
+|---|---|
+| 1 | The Gateway stack and then the Compute stack were updated, two minutes apart, and nothing failed. The new tasks carry no `METERING_*` name. Each of the three canaries failed at every hourly run from its next one ("Group not found") and their alarms went to `ALARM` within the hour, as said above. |
+| 2 | The first deletion ended in `DELETE_FAILED` after three and a half minutes, with 144 of the stack's 160 resources deleted. The 16 left were the admin API's `AWS::Lambda::Permission` resources on the admin function. CloudFormation removed all 16 in the same half second and each was refused with "The function could not be updated due to a concurrent update operation" (status code 409). The stack's two exports were already gone. A second deletion that kept those 16 (`--retain-resources`) ended in `DELETE_COMPLETE` in one minute. It deleted the function, and a function's permissions go with it, so nothing of the 16 is left. |
+| 3 | The Auth stack lost the export of the user pool's ARN and nothing else. The Gateway stack's change set removed the canaries' app client and no other resource. The Network, Data and Compute stacks had no changes. |
+
+**Where step 2 ends in `DELETE_FAILED` on those permissions**, nothing is
+half done that a later step needs: the stack is still there and step 3 still
+waits for it. Read what was not deleted with the `describe-stack-events`
+command of the deployment guide's
+[cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup), then run step 2's block again:
+in the cleanup's own measured run, with one permission refused, the second
+ask deleted the stack. Where it fails again the same way, run the block once
+more with `--retain-resources` and the permissions' logical IDs added to
+its `delete-stack` line, separated by spaces, which is what was done here.
+The IDs are the first column of that read, on the rows with the reason
+quoted above; the row that names the stack itself is not one of them.
+CloudFormation takes the option only for a stack in `DELETE_FAILED`. Whether
+a plain second ask goes through with 16 refused is not measured.
+
+**How a chat was answered between the steps is not measured by a chat.** No
+person's request was sent for the measurement. The served check answered on
+all three lanes at each of its 12 hourly runs from before step 1 until after
+step 3, and the deployment's monitoring of the application's 5xx responses,
+latency and healthy hosts stayed quiet throughout.
+
+**What the steps left, as far as it was read.** The table: active, with
+deletion protection, point-in-time recovery and its time-to-live attribute as
+before, holding its items, with no write since before step 2. The log
+groups: the
+Metering stack's nine function log groups and the metering interceptor's,
+each with 30 days of retention. The canaries' three users and the filter
+`Usage Metering` were not read after the steps: what is said of them above is
+from the code of the canaries, the seeder and the filter.
 
 ## Known limits
 
