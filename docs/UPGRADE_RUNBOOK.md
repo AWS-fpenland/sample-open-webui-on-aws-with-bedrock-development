@@ -546,10 +546,14 @@ the command of step 6 without `--stopped` and without an image:
 - `deploy.sh` saved the target digest as the pin in step 6, so this run
   names the image the stack has; it is refused if it names another. With
   the same flags and the same `.env`, the count and the scaling minimum are
-  the only change, and the update holds no task definition. Bare CDK: the same context as step 6 without `serviceStopped`.
-- CloudFormation may report the update complete before the task is healthy:
-  the stop, a change of the count alone, made no deployment for ECS, and
-  whether the start makes one has not been seen. Wait for the healthy target yourself, then validate as in section 6.
+  the only change, and the update holds no task definition. Bare CDK: the
+  same context as step 6 without `serviceStopped`.
+- The deploy ends when the task runs, not when it is healthy: CloudFormation
+  waits for the service to reach a steady state, the template's count of
+  tasks running
+  ([AWS: the service does not stabilize](https://repost.aws/knowledge-center/cloudformation-ecs-service-stabilize)).
+  Wait for the healthy target yourself, then validate as in section 6. A
+  deploy that does not end is [below](#when-the-upgrade-fails).
 
 Then read every task the service has started since the time you wrote down,
 running or stopped. First the two lists into a file, then the tasks:
@@ -612,7 +616,9 @@ revision step 6 registered. For one that names an earlier revision:
 - **Read in AWS's documentation, and inferred from it:** the circuit breaker
   and the deployment alarm judge a service deployment. If raising the count
   alone makes none, as lowering it did, the first task of the new image in
-  step 8 is under neither, and nothing rolls the service back by itself
+  step 8 is under neither, and nothing ends a start whose task does not
+  stay up before CloudFormation's own wait of up to 3 hours for the service
+  to be steady, which is AWS's text too
   ([below](#when-the-upgrade-fails)). Not seen.
 
 #### The grace period covers the migration
@@ -646,16 +652,35 @@ failed deploy rolls the Compute stack back to the stopped template of step 2,
 the old image with a desired count of 0. The service stays stopped. Read the
 error, and run step 6 again.
 
-**Step 8 fails, or the new task does not become healthy.** A task that does
-not become healthy within the grace is stopped and replaced by another task
-of the new image. Once step 7 has read one deployment, the service holds no
-other task definition for a task of the old image to start from (read, not
-run: steps 6 to 8 have not been run), and the template a rollback of step 8 goes back to is
-that of step 6, the new image with a desired count of 0. As far as AWS's
-documentation says, the circuit breaker and the alarm do not end this by
-themselves ([above](#what-was-run-and-what-was-only-read)), so ECS may go on
-starting tasks of the new image against the database until you stop it. Stop
-it with the command of step 2 (`./deploy.sh --stopped`, which keeps the
+**Step 8 does not end, or the new task does not become healthy.** A task
+that stops, or that is not healthy within the grace, is replaced by another
+task of the new image. Once step 7 has read one deployment, the service
+holds no other task definition for a task of the old image to start from
+(read, not run: steps 6 to 8 have not been run).
+
+While no task stays up, the deploy of step 8 does not end: CloudFormation
+waits for the service to reach a steady state for up to 3 hours, the stack
+is `UPDATE_IN_PROGRESS` all that time, and ECS goes on starting tasks of the
+new image against the database
+([AWS: the service does not stabilize](https://repost.aws/knowledge-center/cloudformation-ecs-service-stabilize);
+read there, not seen). As far as AWS's documentation says, the circuit
+breaker and the alarm do not end it sooner
+([above](#what-was-run-and-what-was-only-read)). No deploy can start while
+the stack is in that state, `./deploy.sh --stopped` among them. End it
+yourself, with the name of your Compute stack (`OpenWebUI-Compute` for the
+default environment):
+
+```bash
+aws cloudformation cancel-update-stack --stack-name OpenWebUI-Compute \
+  --profile YOUR_PROFILE --region us-east-1
+```
+
+CloudFormation then rolls the update back to the template of step 6, the new
+image with a desired count of 0, and so does its own timeout after the 3
+hours. Wait for `UPDATE_ROLLBACK_COMPLETE`, then for the tasks as in step 3.
+
+Where the deploy of step 8 did end and the tasks fail afterwards, stop the
+service with the command of step 2 (`./deploy.sh --stopped`, which keeps the
 pinned image, now the new one), and wait for the tasks as in step 3. The
 snapshot of step 4 is from before any of it.
 
