@@ -335,8 +335,9 @@ bare CDK key `serviceStopped=on` in place of `deploy.sh --stopped`: its runs
   ten seconds later the previous one had a task. The stop, which changed the
   count alone, had made no deployment. Why ECS gave the previous deployment a
   task is in neither AWS's documentation nor those records, so steps 6 to 8
-  do not rest on a cause: when the count rises, the service has no deployment
-  of the old task definition, and the update that raises it makes none.
+  do not rest on a cause: when the count rises, step 7 has read that the
+  service has no deployment of the old task definition, and the update that
+  raises it holds no task definition.
 - The deployment alarm read `OK` from the stop to the end and has no state
   change in its history. The load balancer had no request in the window, so
   `owui-open-webui-5xx` stayed `OK` too. No scaling activity ran.
@@ -543,12 +544,12 @@ the command of step 6 without `--stopped` and without an image:
 ```
 
 - `deploy.sh` saved the target digest as the pin in step 6, so this run
-  names the image the stack has; it is refused if it names another. With the same flags and the same `.env`, the count
-  and the scaling minimum are the only change, and the update holds no task
-  definition. Bare CDK: the same context as step 6 without `serviceStopped`.
+  names the image the stack has; it is refused if it names another. With
+  the same flags and the same `.env`, the count and the scaling minimum are
+  the only change, and the update holds no task definition. Bare CDK: the same context as step 6 without `serviceStopped`.
 - CloudFormation may report the update complete before the task is healthy:
-  a change of the count alone is not a deployment for ECS (the stop made
-  none). Wait for the healthy target yourself, then validate as in section 6.
+  the stop, a change of the count alone, made no deployment for ECS, and
+  whether the start makes one has not been seen. Wait for the healthy target yourself, then validate as in section 6.
 
 Then read every task the service has started since the time you wrote down,
 running or stopped. First the two lists into a file, then the tasks:
@@ -647,8 +648,9 @@ error, and run step 6 again.
 
 **Step 8 fails, or the new task does not become healthy.** A task that does
 not become healthy within the grace is stopped and replaced by another task
-of the new image. No task of the old image starts: the service holds no
-other task definition, and the template a rollback of step 8 goes back to is
+of the new image. Once step 7 has read one deployment, the service holds no
+other task definition for a task of the old image to start from (read, not
+run: steps 6 to 8 have not been run), and the template a rollback of step 8 goes back to is
 that of step 6, the new image with a desired count of 0. As far as AWS's
 documentation says, the circuit breaker and the alarm do not end this by
 themselves ([above](#what-was-run-and-what-was-only-read)), so ECS may go on
@@ -730,8 +732,14 @@ order is:
    point in time before the new release's first task started. Connect the
    restored cluster as recorded in section 3. What people wrote after that
    point is lost.
-3. Deploy the previous digest (`--image`, or the `.env` line) without
-   `--stopped`, with the deployment's flags.
+3. Deploy the previous digest (`--image`, or the `.env` line) with
+   `--stopped` and the deployment's flags: its task definition is registered
+   while the count is 0. `deploy.sh` refuses a run that would start the
+   service and change its image at once.
+4. Read the service as in step 7 of that section: one deployment, at the
+   task definition of the previous digest, and no task.
+5. Start the service as in step 8: the same command without `--stopped`,
+   and nothing else changed.
 
 ## The inference target's hand-over
 

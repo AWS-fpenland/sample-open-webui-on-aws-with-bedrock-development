@@ -1132,6 +1132,7 @@ if [[ "$NETWORK_ONLY" != "true" ]]; then
     err "Could not read ${STACK_PREFIX}Compute to see whether its service is stopped:"
     err "$(cat "$STATE_ERR")"
     err "A run must not start a stopped service and change its image at once (docs/UPGRADE_RUNBOOK.md)."
+    err "The read is cloudformation:GetTemplate, and cloudformation:DescribeStacks once it is stopped, with this run's own credentials."
     err "Fix the error and run again."
     rm -f "$STATE_ERR"
     exit 1
@@ -1139,7 +1140,16 @@ if [[ "$NETWORK_ONLY" != "true" ]]; then
   if LIVE_COUNT=$(aws_cmd cloudformation get-template --stack-name "${STACK_PREFIX}Compute" \
       --query "TemplateBody.Resources.* | [?Type=='AWS::ECS::Service'].Properties.DesiredCount | [0]" \
       --output text 2>"$STATE_ERR"); then
-    if [[ "$LIVE_COUNT" == "0" ]]; then SERVICE_STATE=stopped; else SERVICE_STATE=running; fi
+    if [[ "$LIVE_COUNT" == "0" ]]; then
+      SERVICE_STATE=stopped
+    elif [[ "$LIVE_COUNT" =~ ^[0-9]+$ ]]; then
+      SERVICE_STATE=running
+    else
+      # Every release of this sample gives the service a count. An answer
+      # that is no number says nothing about it, and is not read as running.
+      echo "its template has no ECS service with a DesiredCount that is a number (read: ${LIVE_COUNT:-nothing})" >"$STATE_ERR"
+      state_stop
+    fi
   elif ! grep -q "does not exist" "$STATE_ERR"; then
     state_stop
   fi
@@ -1168,10 +1178,12 @@ if [[ "$SERVICE_STOPPED" != "on" && "$SERVICE_STATE" == "stopped" && "$DEPLOYED_
   # Without --stopped this run raises the count, and it would change the task
   # definition in the same update.
   err "${STACK_PREFIX}Compute has the service stopped (DesiredCount 0), and this run would start it and change its image at once:"
+  [[ "$DEPLOYED_IMAGE" == "None" ]] && DEPLOYED_IMAGE="(the stack has no AppImageUri output)"
   err "  deployed: $DEPLOYED_IMAGE"
   err "  named:    $OWUI_IMAGE"
-  err "Run it with --stopped first: the new image is then registered while nothing runs."
-  err "Read the service as docs/UPGRADE_RUNBOOK.md says, then run again without --stopped and with nothing else changed."
+  err "To deploy the named image: run this with --stopped first, so that it is registered while nothing runs,"
+  err "read the service as docs/UPGRADE_RUNBOOK.md says, then run again without --stopped and with nothing else changed."
+  err "To start the deployed image instead: run without --stopped and name it (--image with the deployed line's digest)."
   exit 1
 fi
 if [[ "$SERVICE_STOPPED" == "on" && "$SERVICE_STATE" == "stopped" && -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
