@@ -481,21 +481,39 @@ minimum back with the new image, in one CloudFormation update. Then validate
 as in section 6.
 
 That one update also started a task of the old image in
-[the run](#the-path-as-run). After it, list every task the service started,
-the stopped ones too, and read the log of any that is not of the new task
-definition:
+[the run](#the-path-as-run). So write down the time just before you start
+this step, and after it read every task the service has, running or stopped:
 
 ```bash
-aws ecs list-tasks --cluster open-webui-cluster \
-  --service-name YOUR_SERVICE_NAME --desired-status STOPPED \
+aws ecs describe-tasks --cluster open-webui-cluster \
+  --tasks $(aws ecs list-tasks --cluster open-webui-cluster \
+      --service-name YOUR_SERVICE_NAME --desired-status RUNNING \
+      --profile YOUR_PROFILE --region us-east-1 \
+      --query 'taskArns' --output text) \
+    $(aws ecs list-tasks --cluster open-webui-cluster \
+      --desired-status STOPPED \
+      --profile YOUR_PROFILE --region us-east-1 \
+      --query 'taskArns' --output text) \
   --profile YOUR_PROFILE --region us-east-1 \
-  --query 'taskArns' --output text
+  --query 'tasks[].[createdAt,group,taskDefinitionArn,lastStatus,taskArn]' --output text
 ```
 
-A task of the old image that ended on `Can't locate revision` did not start
-the application. One whose log shows the server starting ran the old release
-on the database during the migration: treat the database as suspect and
-decide on the restore.
+The second list has no `--service-name`: with it, the stopped tasks of the
+run were not returned. So it holds every stopped task of the cluster, and
+the service's are those whose group is `service:YOUR_SERVICE_NAME`. Look
+only at those whose `createdAt` is later than the time you wrote
+down. The tasks of step 1 are in the list too, for an hour or so after they
+stopped: they were created before it, their logs show the old release
+running as it should have, and they say nothing about this step. Of the
+tasks created after it, each should name the new task definition, the
+revision the upgrade registered. For one that names an earlier revision:
+
+- **Still running:** the old release is running on the database now. Stop
+  the service again (step 2) and decide on the restore.
+- **Stopped:** read its log. One that ended on `Can't locate revision` did
+  not start the application. One whose log shows the server starting ran
+  the old release on the database during the migration: treat the database
+  as suspect and decide on the restore.
 
 #### The grace period covers the migration
 
