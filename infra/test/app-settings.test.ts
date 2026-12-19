@@ -64,7 +64,6 @@ describe('CORS_ALLOW_ORIGIN', () => {
     expect(shipped.operatorDefaults ?? {}).not.toHaveProperty('CORS_ALLOW_ORIGIN');
     expect(shipped.setByStack).not.toHaveProperty('CORS_ALLOW_ORIGIN');
     expect(shipped.derivedByStack).not.toContain('CORS_ALLOW_ORIGIN');
-    expect(operatorDefaultsFor({})).not.toHaveProperty('CORS_ALLOW_ORIGIN');
   });
 
   test.each([

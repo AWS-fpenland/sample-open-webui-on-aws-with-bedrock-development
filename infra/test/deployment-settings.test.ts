@@ -386,8 +386,12 @@ describe('the guides', () => {
   test('the deployment guide names the web search settings, the metering guide the admin API\'s log group', () => {
     expect(guide).toContain('`ENABLE_WEB_SEARCH=true`');
     expect(guide).toContain('`WEB_SEARCH_ENGINE=<engine>`');
-    expect(guide).toContain('`CORS_ALLOW_ORIGIN=https://<your application\'s address>`');
     expect(read('docs', 'METERING.md')).toContain('/aws/vendedlogs/apigateway/open-webui-metering-admin');
+  });
+
+  test('the deployment guide names the browser origin setting and where its value is read', () => {
+    expect(guide).toContain('`CORS_ALLOW_ORIGIN=https://<your application\'s address>`');
+    expect(guide).toContain('Compute\nstack\'s `AppUrl` output');
   });
 
   test('the metering guide names the groups of the file', () => {

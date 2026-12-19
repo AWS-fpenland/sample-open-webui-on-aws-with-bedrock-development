@@ -296,17 +296,20 @@ in the output and not passed on, and bare CDK refuses an `appEnv` that holds
 one. Write the two names above instead.
 
 `CORS_ALLOW_ORIGIN` lists the origins a browser page may call the
-application from. Set it to the application's own address, the value the
-stacks give `WEBUI_URL`, with no trailing slash:
-`CORS_ALLOW_ORIGIN=https://<your application's address>`, for example
-`https://chat.example.com` on a custom domain. Open WebUI reads the name from
-the environment only (its `config.py` at v0.14.1), not from the Admin Panel.
-Its default is `*`, any origin, and the stacks set no value of their own.
-Several origins are separated by `;`. Each must be `http` or `https` with a
-host, or the application does not start. The application's live connection
-(Socket.IO) takes the same list, so the browser's `Origin` must match an
-entry exactly. If people also reach the application at another address, such
-as the distribution's own name beside a custom domain, list that address too.
+application from. Set it to the application's own address, the Compute
+stack's `AppUrl` output (the value the stacks give `WEBUI_URL`), with no
+trailing slash: `CORS_ALLOW_ORIGIN=https://<your application's address>`,
+for example `https://chat.example.com` on a custom domain. Without a custom
+domain that address is known only after the first deploy: leave the line out
+until then. Open WebUI reads the name from the environment only (its
+`config.py` at v0.14.1), not from the Admin Panel. Its default is `*`, any
+origin, and the stacks set no value of their own. Several origins are
+separated by `;`, with no spaces. Each must be `http` or `https` with a host,
+or the application does not start and the deployment rolls back. The
+application's live connection (Socket.IO) takes the same list and compares
+the browser's `Origin` with each entry as written: where no entry matches
+to the character (a trailing slash, a space, a capital letter), it refuses
+the connection of a page of that origin, and the application still starts.
 
 ### 2. Select the upstream image behavior
 
