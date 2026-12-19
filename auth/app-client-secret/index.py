@@ -88,8 +88,8 @@ ALPHABET = string.ascii_letters + string.digits
 VALUE_LENGTH = 56
 # The token address answers for a secret some time after it is added, and
 # `invalid_client` until then: at once, after 30 seconds and after 60 seconds
-# in three measured runs whose adds were a minute and a half apart (ops
-# checks/probes/ope2-387). Four minutes of questions at most.
+# in three measured runs on a scratch pool, whose adds were a minute and a
+# half apart. Four minutes of questions at most.
 VERIFY_TRIES = 48
 VERIFY_PAUSE_SECONDS = 5
 HTTP_TIMEOUT_SECONDS = 10
