@@ -2531,9 +2531,11 @@ is outside that: the one that sets the retention sets 1 day on its own group.
 A deployment creates a group that does not exist yet, and sets the retention
 on one that Lambda created earlier without changing its events. The
 functions' log groups are not stack resources, so they stay, with their
-retention, when a stack is removed (see [Cleanup](#cleanup)). The
-application's group, `/ecs/open-webui`, is a resource of the Compute stack,
-keeps 30 days and is deleted with that stack.
+retention, when a stack is removed (see [Cleanup](#cleanup)). Two groups are
+stack resources, keep 30 days and are deleted with their stack: the
+application's, `/ecs/open-webui`, of the Compute stack, and the group of the
+function that sets [the app client's secret](#the-app-clients-secret), of the
+Auth stack.
 
 ### Service health
 
@@ -2706,7 +2708,9 @@ holds the value and no step after the deploy copies it:
    `AppClientSecretValue`) makes a value in its own memory, adds it to the
    app client as a second secret, asks the pool's token address whether it
    knows the value, and writes it to the secret. The secret the client was
-   created with stays for now.
+   created with stays for now. The token address can take a minute or two to
+   know a new secret; the function asks for up to four minutes, so this
+   resource can take that long.
 2. The Compute stack's service starts tasks, which read the new value.
 3. When the service is steady, the Compute stack's resource
    `AppClientEarlierSecretRetired` has the same function delete the client's
@@ -2717,24 +2721,29 @@ templates deployed by CloudFormation alone. The value is in no resource
 property, no stack output, no stack event and no log line. The function's
 role may add, list and delete a secret of the pool's app clients, write this
 one secret and read which of its versions is current; it cannot read a
-secret's value. Its log group is `AppClientSecretFunctionLogs…` of the Auth
-stack (30 days): each run names the ids of the client's secrets it added or
-deleted, never a value.
+secret's value. Its log group is a resource of the Auth stack, named
+`OpenWebUI-Auth-AppClientSecretFunctionLogs…` (30 days, deleted with the
+stack): each run names the ids of the client's secrets it added or deleted,
+never a value.
 
 **A deployment made before this version.** Until then the Auth stack's secret
 took the value from the app client resource itself, and CloudFormation keeps
 what it hands to a resource in the stack's events: anyone who may read the
 events of `OpenWebUI-Auth` can read that value there, and an event cannot be
 deleted. Deploying this version is what makes it worthless. One deploy does
-the three steps above: the service replaces its tasks once, as for any new
-task definition, people stay signed in, and at the end the value in the
-events is no longer a secret of the client. Check it afterwards; the command
-prints ids and dates, not values:
+the three steps above. CloudFormation updates the secret where it is, with
+its name and ARN, and leaves its value alone until the function writes the
+new one. The service replaces its tasks once, as for any new task
+definition, people stay signed in, and at the end the value in the events is
+no longer a secret of the client. Check it afterwards; the command prints
+ids and dates, not values (it needs an AWS CLI recent enough to have the
+command):
 
 ```bash
 aws cognito-idp list-user-pool-client-secrets \
-  --user-pool-id "$USER_POOL_ID" --client-id "$CLIENT_ID" \
-  --query 'ClientSecrets[].[ClientSecretId,ClientSecretCreateDate]' --output text
+  --user-pool-id YOUR_USER_POOL_ID --client-id YOUR_CLIENT_ID \
+  --query 'ClientSecrets[].[ClientSecretId,ClientSecretCreateDate]' --output text \
+  --profile YOUR_PROFILE --region us-east-1
 ```
 
 One line, dated at the deploy, is the result. (`UserPoolId` and
@@ -2758,10 +2767,24 @@ the call that was refused or what the token address answered, and the log
 group has the run. A failed `AppClientSecretValue` leaves the client and the
 secret as they were: the function deletes the secret it added when it cannot
 verify or write it. After a failed Compute stack the client may have two
-secrets, as above. `AppClientEarlierSecretRetired` fails, and deletes
-nothing, when the secret's current version was not written by the function
-(a value put there by hand): deploy with another `appClientSecretSerial` to
-have the function write one.
+secrets, as above; the next deploy adds nothing and deletes the older one.
+
+A client can have two secrets at most. When it has two and the secret's
+current version was not written by the function (a value put there by hand,
+or a secret added to the client by hand), the function cannot tell which one
+the tasks use: both resources fail and delete nothing. Delete the one that is
+not in use, by its id from the command above, and deploy again:
+
+```bash
+aws cognito-idp delete-user-pool-client-secret \
+  --user-pool-id YOUR_USER_POOL_ID --client-id YOUR_CLIENT_ID \
+  --client-secret-id THE_ID_NOT_IN_USE \
+  --profile YOUR_PROFILE --region us-east-1
+```
+
+With one secret on the client and a value put into the secret by hand,
+`AppClientEarlierSecretRetired` has nothing to delete, and a deploy with
+another `appClientSecretSerial` has the function write a value of its own.
 
 ### Update
 

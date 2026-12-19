@@ -18,7 +18,8 @@
 //  3. The value comes from one function of the Auth stack
 //     (auth/app-client-secret), called by one custom resource whose
 //     properties name the client and the secret and whose attributes nothing
-//     reads. What the function's role may do is pinned, statement by
+//     reads. Which client, secret and token address the function works on is
+//     its environment's, not a request's. What its role may do is pinned, statement by
 //     statement: three actions on the pool, two on the secret, and no read of
 //     a secret's value. A change there is a decision, not a refactor.
 //  4. The task definition's OAUTH_CLIENT_SECRET is that secret, and the task
@@ -292,6 +293,15 @@ describe.each([
     };
     try {
       expect(check(templates.Auth)).toBe(0);
+      // Every stack's template, read from a directory as the build reads cdk.out.
+      const all = path.join(dir, 'all');
+      fs.mkdirSync(all);
+      for (const [stack, template] of Object.entries(templates)) {
+        fs.writeFileSync(path.join(all, `${stack}.template.json`), JSON.stringify(template));
+      }
+      const script = path.join(INFRA_DIR, '..', 'scripts', 'check_template_secrets.py');
+      const said = execFileSync('python3', [script, all], { encoding: 'utf-8' });
+      expect(said.split('\n').filter((line) => line.includes('.template.json'))).toHaveLength(Object.keys(templates).length);
       // What the Auth stack had until 2026-12.
       const before: Template = JSON.parse(JSON.stringify(templates.Auth));
       before.Resources[secret.id].Properties.SecretString = { 'Fn::GetAtt': [appClient.id, 'ClientSecret'] };
@@ -305,9 +315,25 @@ describe.each([
     const functions = ofType(templates, 'Auth', 'AWS::Lambda::Function');
     expect(functions).toHaveLength(1);
     const fn = functions[0];
-    // Nothing is handed to it but each request: no environment.
-    expect(fn.resource.Properties.Environment).toBeUndefined();
+    // Which pool, client, secret and token address it works on is its own
+    // environment's: a request cannot name others (auth/app-client-secret).
+    // The token address is the one of this stack's domain, written out.
+    const [domain] = ofType(templates, 'Auth', 'AWS::Cognito::UserPoolDomain');
+    const prefix = domain.resource.Properties.Domain;
+    expect(prefix).toMatch(/^open-webui-(dev-)?\d{12}$/);
+    expect(fn.resource.Properties.Environment).toEqual({
+      Variables: {
+        USER_POOL_ID: appClient.resource.Properties.UserPoolId,
+        CLIENT_ID: { Ref: appClient.id },
+        SECRET_ARN: { Ref: secret.id },
+        TOKEN_URL: {
+          'Fn::Join': ['', [`https://${prefix}.auth.`, { Ref: 'AWS::Region' }, '.amazoncognito.com/oauth2/token']],
+        },
+      },
+    });
     expect(fn.resource.Properties.Handler).toBe('index.handler');
+    // The function ends itself inside its time (RESERVE_SECONDS in index.py).
+    expect(fn.resource.Properties.Timeout).toBe(420);
 
     const roles = ofType(templates, 'Auth', 'AWS::IAM::Role');
     expect(roles).toHaveLength(1);
@@ -353,19 +379,18 @@ describe.each([
     const [fn] = ofType(templates, 'Auth', 'AWS::Lambda::Function');
     const [domain] = ofType(templates, 'Auth', 'AWS::Cognito::UserPoolDomain');
     // CloudFormation calls the function itself: no provider in between.
+    // An answer that does not come fails the resource after ten minutes.
     expect(resource.Properties).toEqual({
       ServiceToken: { 'Fn::GetAtt': [fn.id, 'Arn'] },
+      ServiceTimeout: '600',
       Action: 'rotate',
       Serial: String(APP_CLIENT_SECRET_SERIAL_DEFAULT),
       UserPoolId: appClient.resource.Properties.UserPoolId,
       ClientId: { Ref: appClient.id },
       SecretArn: { Ref: secret.id },
-      TokenUrl: { 'Fn::Join': ['', [expect.stringMatching(/^https:\/\/[a-z0-9-]+\.auth\.$/), { Ref: 'AWS::Region' }, '.amazoncognito.com/oauth2/token']] },
     });
-    // The token address is the domain's, and the resource waits for it and
-    // for the role's policy.
-    const prefix = String(resource.Properties.TokenUrl['Fn::Join'][1][0]).replace(/^https:\/\/|\.auth\.$/g, '');
-    expect(JSON.stringify(domain.resource.Properties.Domain)).toContain(prefix.replace(/111111111111$/, ''));
+    // The resource waits for the domain, whose token address the function
+    // asks, and for the role's policy.
     const [policy] = ofType(templates, 'Auth', 'AWS::IAM::Policy');
     expect(resource.DependsOn).toEqual(expect.arrayContaining([domain.id, policy.id]));
     // The resource has no value to give: nothing reads an attribute of it.
@@ -382,7 +407,7 @@ describe.each([
     expect(custom).toHaveLength(1);
     const [id, resource] = custom[0];
     const { ServiceToken, UserPoolId, ClientId, SecretArn, ...rest } = resource.Properties;
-    expect(rest).toEqual({ Action: 'retire', Serial: String(APP_CLIENT_SECRET_SERIAL_DEFAULT) });
+    expect(rest).toEqual({ Action: 'retire', Serial: String(APP_CLIENT_SECRET_SERIAL_DEFAULT), ServiceTimeout: '600' });
     // The Auth stack's function, client, pool and secret.
     const [fn] = ofType(templates, 'Auth', 'AWS::Lambda::Function');
     const serviceToken = Object.values(templates.Auth.Outputs ?? {})
@@ -473,6 +498,27 @@ describe('the setting appClientSecretSerial', () => {
     expect(text('Compute', 'Custom::AppClientEarlierSecretRetired')).toContain('"Serial":"2"');
     expect(text('Compute', 'AWS::ECS::TaskDefinition')).toContain('"open-webui.app-client-secret-serial":"2"');
     expect(JSON.stringify(two.Auth.Outputs)).toBe(JSON.stringify(one.Auth.Outputs));
+  }, 480_000);
+
+  test('is read from deploy.config.json, and under the environment\'s own key in a named environment', () => {
+    const serials = (templates: Templates) => [
+      ofType(templates, 'Auth', 'Custom::AppClientSecretValue')[0].resource.Properties.Serial,
+      ofType(templates, 'Compute', 'Custom::AppClientEarlierSecretRetired')[0].resource.Properties.Serial,
+      (ofType(templates, 'Compute', 'AWS::ECS::TaskDefinition')[0].resource.Properties.ContainerDefinitions as any[])[0]
+        .DockerLabels['open-webui.app-client-secret-serial'],
+    ];
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-client-secret-config-'));
+    try {
+      const file = path.join(dir, 'deploy.config.json');
+      fs.writeFileSync(file, JSON.stringify({ appClientSecretSerial: 4 }));
+      expect(serials(synthAll('OpenWebUI-', ['-c', `deployConfig=${file}`]))).toEqual(['4', '4', '4']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    // The unscoped key is the fallback there; the environment's own wins.
+    expect(serials(synthAll('OpenWebUI-Dev-', [
+      '-c', 'environment=dev', '-c', 'appClientSecretSerial=2', '-c', 'devAppClientSecretSerial=3',
+    ]))).toEqual(['3', '3', '3']);
   }, 480_000);
 
   test('is a whole number from 1; anything else stops the synthesis and names the setting', () => {

@@ -169,6 +169,10 @@ export class AuthStack extends cdk.Stack {
     //   secret. The value is in no resource property, in no answer to
     //   CloudFormation and in no log line. The function cannot read the
     //   secret and does not describe the client.
+    // - Which pool, client, secret and token address the function works on
+    //   is in its environment, and it refuses a request that names others:
+    //   whoever may invoke it cannot have it send a value to an address of
+    //   their own.
     // - The secret the client had stays until the Compute stack's service
     //   runs tasks that started with the new one; then a resource there has
     //   this function delete it (lib/compute-stack.ts). In a deployment made
@@ -192,10 +196,21 @@ export class AuthStack extends cdk.Stack {
       description: 'Sets the secret of the Open WebUI app client and deletes its earlier one',
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'auth', 'app-client-secret')),
-      // Six questions to the token address at most, 15 seconds each.
-      timeout: cdk.Duration.minutes(3),
+      code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'auth', 'app-client-secret'), {
+        exclude: ['__pycache__', '*.pyc'],
+      }),
+      // Four minutes of questions to the token address at most (it knows a
+      // new secret up to about two minutes after it is added), and the
+      // calls around them. The function keeps 45 seconds of this back to
+      // undo and to answer, so it ends itself.
+      timeout: cdk.Duration.minutes(7),
       memorySize: 256,
+      environment: {
+        USER_POOL_ID: this.userPool.userPoolId,
+        CLIENT_ID: this.userPoolClient.userPoolClientId,
+        SECRET_ARN: this.appClientSecret.secretArn,
+        TOKEN_URL: `https://${userPoolDomainName}.auth.${cdk.Aws.REGION}.amazoncognito.com/oauth2/token`,
+      },
       // A group of this stack with an expiry, so that the stack needs no
       // second function to set one.
       logGroup: new logs.LogGroup(this, 'AppClientSecretFunctionLogs', {
@@ -221,17 +236,19 @@ export class AuthStack extends cdk.Stack {
     }));
     // CloudFormation calls the function directly (no provider framework,
     // whose own function would log each request). The properties name which
-    // client and secret, never a value; the resource has no attribute.
+    // client and secret, never a value; the resource has no attribute. An
+    // answer that does not come fails the resource after ten minutes, not
+    // after CloudFormation's hour.
     const appClientSecretValue = new cdk.CustomResource(this, 'AppClientSecretValue', {
       resourceType: 'Custom::AppClientSecretValue',
       serviceToken: this.appClientSecretFunction.functionArn,
+      serviceTimeout: cdk.Duration.minutes(10),
       properties: {
         Action: 'rotate',
         Serial: String(props?.appClientSecretSerial ?? APP_CLIENT_SECRET_SERIAL_DEFAULT),
         UserPoolId: this.userPool.userPoolId,
         ClientId: this.userPoolClient.userPoolClientId,
         SecretArn: this.appClientSecret.secretArn,
-        TokenUrl: `https://${userPoolDomainName}.auth.${cdk.Aws.REGION}.amazoncognito.com/oauth2/token`,
       },
     });
 

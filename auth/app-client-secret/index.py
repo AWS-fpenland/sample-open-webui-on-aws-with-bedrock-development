@@ -10,6 +10,15 @@ memory, in Cognito and in the secret: it is not a resource property, not in
 the answer to CloudFormation, not in a log line and not in an exception's
 text. Nothing here reads the secret's value or describes the app client.
 
+Which pool, client, secret and token address it works on is in its own
+environment (USER_POOL_ID, CLIENT_ID, SECRET_ARN, TOKEN_URL), set by the Auth
+stack. A request names the pool, the client and the secret too, so that
+CloudFormation sends an Update when one of them changes, and a request that
+names others is refused: whoever may invoke the function cannot point it at
+another client or have it send a value to an address of their own. No request
+follows a redirect. What an invoker can still do is ask for a new value or for
+the earlier one's deletion out of turn; neither tells them a value.
+
 Two resources call it, told apart by the property `Action`:
 
 `rotate` (Auth stack). Makes a value, adds it to the app client as a second
@@ -25,17 +34,24 @@ Which of the client's secrets the secret holds is known without reading it:
 the version this function writes has an id derived from the client secret's
 id (`version_for`), and DescribeSecret names the current version.
 
-What a run finds on the client, and what `rotate` does:
+What a run finds on the client (Cognito keeps two secrets at most), and what
+`rotate` does:
 
 - one secret: the usual case. Adds a second one and writes it.
 - two, and the secret holds the newer: an earlier run added it and the
   Compute stack has not retired the older one yet (or CloudFormation is
-  rolling this stack back after that run). Nothing is added or deleted; the
-  Compute stack's `retire` finishes it.
-- two, and the secret holds the older or a value this function did not write
-  (the one CloudFormation set from the template before this function
-  existed): the newer one was never written anywhere a task reads, so it is
-  deleted, and the run goes on as with one.
+  rolling this stack back after that run, or Lambda runs this request a
+  second time). Nothing is added or deleted, whatever the serial; the
+  Compute stack's `retire` finishes it, and a new value can be asked for
+  after that.
+- two, and the secret holds the older: the newer was added by a run that
+  ended before it wrote it, so no task reads it. It is deleted, and the run
+  goes on as with one.
+- two, and the secret holds neither as this function wrote it (a value
+  written by hand, or by CloudFormation from the template before this
+  function existed): which one the tasks use is not known here. The run is
+  refused and nothing is deleted; a person deletes the one not in use
+  (docs/AWS_DEPLOYMENT_GUIDE.md, "The app client's secret").
 
 An Update whose `Serial`, pool, client and secret are what they were does
 nothing: only a new serial (the setting `appClientSecretSerial`) asks for a
@@ -48,6 +64,7 @@ The function answers CloudFormation itself (the pre-signed ResponseURL).
 import base64
 import json
 import logging
+import os
 import secrets as random_source
 import string
 import time
@@ -59,7 +76,8 @@ import uuid
 import boto3
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
-from botocore.exceptions import ClientError
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
@@ -68,10 +86,19 @@ log.setLevel(logging.INFO)
 # (`[\w+]+`, 24 to 64 characters) and needing no encoding anywhere.
 ALPHABET = string.ascii_letters + string.digits
 VALUE_LENGTH = 56
-# The pool answers for a secret a moment after it is added.
-VERIFY_TRIES = 6
+# The token address answers for a secret some time after it is added, and
+# `invalid_client` until then: at once, after 30 seconds and after 60 seconds
+# in three measured runs, each time about two minutes after its answer before
+# (ops checks/probes/ope2-387). Four minutes of questions at most.
+VERIFY_TRIES = 48
 VERIFY_PAUSE_SECONDS = 5
 HTTP_TIMEOUT_SECONDS = 10
+# Kept back of the function's time for deleting a secret again and answering
+# CloudFormation: the function ends itself, it is not ended.
+RESERVE_SECONDS = 45
+# A role's policy is in force a moment after it is attached.
+DENIED_TRIES = 4
+DENIED_PAUSE_SECONDS = 5
 # The properties that say which secret a resource is about and whether a new
 # value is asked for. Any other difference on an Update changes nothing.
 IDENTITY = ("Action", "Serial", "UserPoolId", "ClientId", "SecretArn")
@@ -89,9 +116,30 @@ def version_for(client_id, secret_id):
 
 # --- AWS calls -------------------------------------------------------------
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an error (HTTPError 3xx): no request is sent on to another address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _open(request, timeout):
     """The one place a request leaves the function (the tests stand here)."""
-    return urllib.request.urlopen(request, timeout=timeout)  # nosec B310 - https only, checked by the callers
+    if not request.full_url.startswith("https://"):
+        raise Refused("an address that is not https was not called")
+    return _OPENER.open(request, timeout=timeout)  # nosec B310 - https only, checked above
+
+
+def target():
+    """The pool, client, secret and token address this function works on: its environment's."""
+    try:
+        return {"UserPoolId": os.environ["USER_POOL_ID"], "ClientId": os.environ["CLIENT_ID"],
+                "SecretArn": os.environ["SECRET_ARN"], "TokenUrl": os.environ["TOKEN_URL"]}
+    except KeyError as missing:
+        raise Refused(f"the function's environment has no {missing.args[0]}") from None
 
 
 def cognito_call(action, payload):
@@ -110,14 +158,20 @@ def cognito_call(action, payload):
         "X-Amz-Target": f"AWSCognitoIdentityProviderService.{action}",
     })
     SigV4Auth(session.get_credentials().get_frozen_credentials(), "cognito-idp", region).add_auth(signed)
-    request = urllib.request.Request(url, data=body, headers=dict(signed.headers.items()), method="POST")
-    try:
-        with _open(request, HTTP_TIMEOUT_SECONDS) as response:
-            return json.loads(response.read() or b"{}")
-    except urllib.error.HTTPError as error:
-        raise Refused(f"{action} was refused: {_error_type(error)}") from None
-    except (urllib.error.URLError, OSError) as error:
-        raise Refused(f"{action} got no answer: {type(error).__name__}") from None
+    for attempt in range(DENIED_TRIES):
+        request = urllib.request.Request(url, data=body, headers=dict(signed.headers.items()), method="POST")
+        try:
+            with _open(request, HTTP_TIMEOUT_SECONDS) as response:
+                return json.loads(response.read() or b"{}")
+        except urllib.error.HTTPError as error:
+            refusal = _error_type(error)
+            if refusal.endswith(" AccessDeniedException") and attempt + 1 < DENIED_TRIES:
+                time.sleep(DENIED_PAUSE_SECONDS)
+                continue
+            raise Refused(f"{action} was refused: {refusal}") from None
+        except (urllib.error.URLError, OSError) as error:
+            raise Refused(f"{action} got no answer: {type(error).__name__}") from None
+    raise Refused(f"{action} was refused")
 
 
 def _error_type(error):
@@ -130,13 +184,15 @@ def _error_type(error):
 
 
 def secrets_manager():
-    return boto3.client("secretsmanager")
+    return boto3.client("secretsmanager", config=Config(
+        connect_timeout=5, read_timeout=HTTP_TIMEOUT_SECONDS, retries={"max_attempts": 2, "mode": "standard"}))
 
 
 # --- the client's secrets --------------------------------------------------
 
 def client_secrets(props):
-    """The client's secrets as (id, created), oldest first. Values are not kept."""
+    """The client's secrets as (id, created), oldest first. The answer holds
+    the values; they are not kept and the answer is not logged."""
     found, token = [], None
     while True:
         request = {"UserPoolId": props["UserPoolId"], "ClientId": props["ClientId"]}
@@ -160,6 +216,8 @@ def held_secret(props, ids):
         described = secrets_manager().describe_secret(SecretId=props["SecretArn"])
     except ClientError as error:
         raise Refused(f"DescribeSecret was refused: {_code(error)}") from None
+    except BotoCoreError as error:
+        raise Refused(f"DescribeSecret got no answer: {type(error).__name__}") from None
     current = [version for version, stages in (described.get("VersionIdsToStages") or {}).items()
                if "AWSCURRENT" in stages]
     for secret_id in ids:
@@ -180,28 +238,40 @@ def delete_client_secret(props, secret_id):
 
 # --- rotate ----------------------------------------------------------------
 
-def rotate(props):
-    ids = [secret_id for secret_id, _ in client_secrets(props)]
+def rotate(props, deadline):
+    found = client_secrets(props)
+    ids = [secret_id for secret_id, _ in found]
     if not ids:
         raise Refused("the app client has no secret: it was not created with GenerateSecret")
     if len(ids) > 1:
         held = held_secret(props, ids)
-        if held == ids[-1]:
+        if held is None:
+            raise Refused(
+                "the app client has two secrets and the secret's value is not one the Auth stack's "
+                "function wrote, so which one the tasks use is not known; none was deleted. Delete "
+                "the one that is not in use and deploy again"
+            )
+        created = dict(found)
+        if created[held] == max(created.values()):
             log.info("rotate: the secret holds the client's newest secret %s; nothing added", held)
             return
         # Never written where a task reads: left by a run that did not finish.
-        for orphan in ids[1:]:
-            log.info("rotate: deleting %s, added by a run that did not finish", orphan)
-            delete_client_secret(props, orphan)
+        for orphan in ids:
+            if orphan != held:
+                log.info("rotate: deleting %s, added by a run that did not finish", orphan)
+                delete_client_secret(props, orphan)
 
     value = "".join(random_source.choice(ALPHABET) for _ in range(VALUE_LENGTH))
     answer = cognito_call("AddUserPoolClientSecret", {
         "UserPoolId": props["UserPoolId"], "ClientId": props["ClientId"], "ClientSecret": value,
     })
     new_id = answer["ClientSecretDescriptor"]["ClientSecretId"]
+    del answer  # it repeats the value
     log.info("rotate: added %s to the client", new_id)
+    writing = False
     try:
-        verify(props["TokenUrl"], props["ClientId"], value)
+        verify(props["TokenUrl"], props["ClientId"], value, deadline)
+        writing = True
         try:
             secrets_manager().put_secret_value(
                 SecretId=props["SecretArn"],
@@ -210,7 +280,13 @@ def rotate(props):
             )
         except ClientError as error:
             raise Refused(f"PutSecretValue was refused: {_code(error)}") from None
+        except BotoCoreError as error:
+            raise Refused(f"PutSecretValue got no answer: {type(error).__name__}") from None
     except BaseException:
+        if writing and _written(props, new_id):
+            # The write got no answer here and was made all the same.
+            log.info("rotate: the secret holds %s", new_id)
+            return
         # The secret still holds what it held, so the new one goes again.
         try:
             delete_client_secret(props, new_id)
@@ -221,15 +297,30 @@ def rotate(props):
     log.info("rotate: the secret holds %s", new_id)
 
 
-def verify(token_url, client_id, value):
+def _written(props, new_id):
+    """Whether the secret holds the new client secret after a write that failed here.
+
+    Not known (DescribeSecret fails too) counts as written: the new client
+    secret is then left, and the next run sorts it out, rather than deleted
+    while the secret may hold it.
+    """
+    try:
+        return held_secret(props, [new_id]) == new_id
+    except Refused as error:
+        log.error("rotate: whether the secret holds %s is not known: %s", new_id, error)
+        return True
+
+
+def verify(token_url, client_id, value, deadline):
     """Ask the token address whether the pool knows the value.
 
     A made-up authorization code: `invalid_grant` says the client and its
     secret were accepted and the code was not; `invalid_client` says the
     secret is not the client's. No person signs in and no token is issued.
+    Any other answer, a success or a redirect included, is not acceptance.
     """
     if not token_url.startswith("https://"):
-        raise Refused("TokenUrl is not an https address")
+        raise Refused("TOKEN_URL is not an https address")
     basic = base64.b64encode(f"{client_id}:{value}".encode()).decode()
     body = urllib.parse.urlencode({
         "grant_type": "authorization_code",
@@ -239,6 +330,8 @@ def verify(token_url, client_id, value):
     seen = "no answer"
     for attempt in range(VERIFY_TRIES):
         if attempt:
+            if time.monotonic() + VERIFY_PAUSE_SECONDS + HTTP_TIMEOUT_SECONDS > deadline:
+                break
             time.sleep(VERIFY_PAUSE_SECONDS)
         request = urllib.request.Request(token_url, data=body, method="POST", headers={
             "Authorization": f"Basic {basic}",
@@ -269,7 +362,7 @@ def _oauth_error(error):
 
 # --- retire ----------------------------------------------------------------
 
-def retire(props):
+def retire(props, deadline):  # pylint: disable=unused-argument
     ids = [secret_id for secret_id, _ in client_secrets(props)]
     if len(ids) < 2:
         log.info("retire: the client has %d secret; nothing to delete", len(ids))
@@ -301,6 +394,7 @@ def handler(event, context):
     status, reason = "SUCCESS", ""
     props = event.get("ResourceProperties") or {}
     kind = event.get("RequestType")
+    deadline = time.monotonic() + context.get_remaining_time_in_millis() / 1000 - RESERVE_SECONDS
     try:
         action = ACTIONS.get(props.get("Action"))
         if action is None:
@@ -310,7 +404,10 @@ def handler(event, context):
         elif kind == "Update" and unchanged(event):
             log.info("%s: Update with the same serial, nothing to do", props["Action"])
         else:
-            action(props)
+            mine = target()
+            if any(props.get(name) != mine[name] for name in ("UserPoolId", "ClientId", "SecretArn")):
+                raise Refused("the request names another pool, client or secret than this function's")
+            action(mine, deadline)
     except Refused as error:
         status, reason = "FAILED", str(error)
         log.error("failed: %s", reason)
@@ -333,8 +430,9 @@ def respond(event, context, status, reason):
         # No Data: the resource has no attribute to read.
     }).encode()
     url = event["ResponseURL"]
-    if not url.startswith("https://"):
-        raise ValueError("ResponseURL is not an https address")
+    # An answer that is not delivered ends the invocation with an error:
+    # Lambda then runs the request again, and a second run of an action that
+    # was carried out changes nothing.
     for attempt in range(4):
         request = urllib.request.Request(url, data=body, method="PUT",
                                          headers={"Content-Type": "", "Content-Length": str(len(body))})

@@ -72,8 +72,8 @@ export interface ComputeStackProps extends cdk.StackProps {
   userPoolClient: cognito.UserPoolClient;
   userPoolDomainName: string;
   /**
-   * The app client's secret, held by the Auth stack and set there by
-   * CloudFormation. The task definition's OAUTH_CLIENT_SECRET reads it.
+   * The app client's secret, held by the Auth stack and set there by that
+   * stack's function. The task definition's OAUTH_CLIENT_SECRET reads it.
    */
   appClientSecret: secretsmanager.ISecret;
   /**
@@ -629,6 +629,7 @@ export class ComputeStack extends cdk.Stack {
     const earlierSecretRetired = new cdk.CustomResource(this, 'AppClientEarlierSecretRetired', {
       resourceType: 'Custom::AppClientEarlierSecretRetired',
       serviceToken: props.appClientSecretFunctionArn,
+      serviceTimeout: cdk.Duration.minutes(10),
       properties: {
         Action: 'retire',
         Serial: appClientSecretSerial,

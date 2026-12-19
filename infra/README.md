@@ -18,7 +18,7 @@ the corresponding stack files under [`lib/`](lib/).
 |---|---|---|
 | `OpenWebUI-Network` | VPC, two-AZ public/private subnets, NAT gateways (`natGateways`), the Amazon S3 gateway endpoint and four interface endpoints, security groups | — |
 | `OpenWebUI-Data` | Aurora PostgreSQL Serverless v2/pgvector, ElastiCache Redis, S3 uploads | Network |
-| `OpenWebUI-Auth` | Cognito user pool, app client and its secret in Secrets Manager, Managed Login, role groups | — |
+| `OpenWebUI-Auth` | Cognito user pool, app client, its secret in Secrets Manager and the function that sets it, Managed Login, role groups | — |
 | `OpenWebUI-Gateway` | AgentCore gateway, interceptor, inference target, optional capability refresher, optional served check | Auth |
 | `OpenWebUI-Metering` | Optional table, settlement/recovery/pricing/assurance, admin API, console | Gateway |
 | `OpenWebUI-Compute` | Fargate, internal ALB, CloudFront VPC origin, application secrets and runtime assets | Data, Auth, Gateway, Metering when enabled; consumes Network resources |

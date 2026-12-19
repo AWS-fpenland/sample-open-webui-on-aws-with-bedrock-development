@@ -120,7 +120,18 @@ npx tsc --noEmit
 npm test
 ../scripts/vendor-gateway-packages.sh --refresher   # only for -c enableModelRefresh=true
 npm run synth:offline
+npm run check:template-secrets
 ```
+
+The last command reads the templates the synthesis left in `cdk.out` and
+fails when one hands a secret attribute of a resource (an app client's
+`ClientSecret`, for one) to another resource's property or to an output:
+CloudFormation keeps such a value in the stack's events. Run it after each
+synthesis, the two below included. `scripts/check_template_secrets.py` is a
+copy of the check of the team that maintains this sample; the runbook its
+message names is theirs, and
+[The app client's secret](docs/AWS_DEPLOYMENT_GUIDE.md#the-app-clients-secret)
+is the passage to read here.
 
 With the model refresher on, the Gateway stack packages one function with
 its own Python packages, which are not in git, and refuses to synthesize
