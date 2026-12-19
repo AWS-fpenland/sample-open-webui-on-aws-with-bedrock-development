@@ -329,8 +329,11 @@ describe.each([
         TOKEN_URL: {
           'Fn::Join': ['', [`https://${prefix}.auth.`, { Ref: 'AWS::Region' }, '.amazoncognito.com/oauth2/token']],
         },
+        // A callback the client has: its first.
+        REDIRECT_URI: appClient.resource.Properties.CallbackURLs[0],
       },
     });
+    expect(typeof appClient.resource.Properties.CallbackURLs[0]).toBe('string');
     expect(fn.resource.Properties.Handler).toBe('index.handler');
     // The function ends itself inside its time (RESERVE_SECONDS in index.py).
     expect(fn.resource.Properties.Timeout).toBe(420);

@@ -31,6 +31,7 @@ POOL = "us-east-1_EXAMPLE"
 CLIENT = "exampleclientid"
 SECRET_ARN = "arn:aws:secretsmanager:us-east-1:111111111111:secret:open-webui/app-client-secret-AbCdEf"
 TOKEN_URL = "https://sign-in.example/oauth2/token"
+REDIRECT_URI = "https://app.example/oauth/oidc/callback"
 RESPONSE_URL = "https://cloudformation-custom-resource-response.example/answer?signature=abc"
 GENERATED = "GeneratedByCognitoWhenTheClientWasMade0000000000000"
 
@@ -183,7 +184,7 @@ class Web:
         client, _, value = base64.b64decode(request.headers["Authorization"].split()[1]).decode().partition(":")
         form = urllib.parse.parse_qs(request.data.decode())
         must(client == CLIENT and form["grant_type"] == ["authorization_code"], "the token request's client or grant")
-        must(form["redirect_uri"] == ["https://localhost/oauth/oidc/callback"] and len(form["code"][0]) > 20,
+        must(form["redirect_uri"] == [REDIRECT_URI] and len(form["code"][0]) > 20,
              "the token request's code or redirect")
         if self.says:
             status, body = self.says
@@ -211,7 +212,7 @@ def world(monkeypatch, caplog):
     monkeypatch.setattr(fn, "_open", web.open)
     monkeypatch.setattr(fn.time, "sleep", lambda seconds: None)
     for name, value in (("USER_POOL_ID", POOL), ("CLIENT_ID", CLIENT), ("SECRET_ARN", SECRET_ARN),
-                        ("TOKEN_URL", TOKEN_URL)):
+                        ("TOKEN_URL", TOKEN_URL), ("REDIRECT_URI", REDIRECT_URI)):
         monkeypatch.setenv(name, value)
     problems.clear()
     caplog.set_level(logging.DEBUG)
@@ -587,7 +588,7 @@ def test_an_error_of_another_kind_is_named_by_its_type_alone(world, caplog, monk
     pool, _, _ = world
     pool.add(GENERATED)
 
-    def broken(token_url, client_id, value, deadline):
+    def broken(token_url, client_id, redirect_uri, value, deadline):
         raise RuntimeError(f"something with {value} in it")
     monkeypatch.setattr(fn, "verify", broken)
 

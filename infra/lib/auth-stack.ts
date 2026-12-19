@@ -210,6 +210,9 @@ export class AuthStack extends cdk.Stack {
         CLIENT_ID: this.userPoolClient.userPoolClientId,
         SECRET_ARN: this.appClientSecret.secretArn,
         TOKEN_URL: `https://${userPoolDomainName}.auth.${cdk.Aws.REGION}.amazoncognito.com/oauth2/token`,
+        // The check at the token address sends a callback the client has,
+        // as a sign-in's own request does.
+        REDIRECT_URI: callbackUrls[0],
       },
       // A group of this stack with an expiry, so that the stack needs no
       // second function to set one.

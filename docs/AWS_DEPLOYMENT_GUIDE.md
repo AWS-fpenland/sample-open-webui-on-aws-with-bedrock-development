@@ -2707,7 +2707,8 @@ holds the value and no step after the deploy copies it:
    (`auth/app-client-secret/`, called by the stack's resource
    `AppClientSecretValue`) makes a value in its own memory, adds it to the
    app client as a second secret, asks the pool's token address whether it
-   knows the value, and writes it to the secret. The secret the client was
+   knows the value (with a made-up code and the client's first callback; no
+   person signs in), and writes it to the secret. The secret the client was
    created with stays for now. The token address can take a minute or two to
    know a new secret; the function asks for up to four minutes, so this
    resource can take that long.
@@ -2768,6 +2769,14 @@ group has the run. A failed `AppClientSecretValue` leaves the client and the
 secret as they were: the function deletes the secret it added when it cannot
 verify or write it. After a failed Compute stack the client may have two
 secrets, as above; the next deploy adds nothing and deletes the older one.
+
+One case on the deploy that first brings this change to a deployment made
+before it: when `AppClientSecretValue` has succeeded and the Auth stack then
+rolls back for another cause, the rollback puts the earlier template's value
+back into the secret and removes the function, and the secret the function
+added stays on the client, read by no task. The next deploy then stops on
+two secrets, neither written by the function (below). The tasks use the
+older one, so the one to delete is the newer.
 
 A change of `appClientSecretSerial` that fails for a cause that is still
 there can fail a second time when CloudFormation rolls the Auth stack back,

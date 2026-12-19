@@ -24,8 +24,9 @@ output's Value, whose attribute is a secret:
   - one of SECRET_ATTRIBUTES, the return values the CloudFormation registry schemas (2026-12-19) mark read-only
     and whose value is the secret itself;
   - any attribute of a custom resource (Custom::…, AWS::CloudFormation::CustomResource) whose name says it is a
-    secret (CUSTOM_SECRET: CDK's `userPoolClient.userPoolClientSecret` and an AwsCustomResource's
-    `getResponseField('UserPoolClient.ClientSecret')` are such), and a custom resource's `Parameter.Value` (an SSM
+    secret (CUSTOM_SECRET) and whose last segment does not end as an ARN, id, name or address does (NOT_A_VALUE).
+    CDK's `userPoolClient.userPoolClientSecret` and an AwsCustomResource's
+    `getResponseField('UserPoolClient.ClientSecret')` are such. So is a custom resource's `Parameter.Value` (an SSM
     getParameter's answer, a SecureString's value when it asks WithDecryption);
   - an output of a stack the template makes (AWS::CloudFormation::Stack, AWS::Serverless::Application) whose name
     says it is a secret, by the same CUSTOM_SECRET, and does not end as an ARN, id, name or address does
@@ -49,6 +50,8 @@ SECRET_ATTRIBUTES = {
     "AWS::IVS::StreamKey": ("Value",),
     "AWS::IVS::IngestConfiguration": ("StreamKey",),
     "AWS::Route53GlobalResolver::AccessToken": ("Value",),
+    # the token AMB Access takes to call a node
+    "AWS::ManagedBlockchain::Accessor": ("BillingToken",),
     # HlsIngest.ingestEndpoints holds each endpoint's Password
     "AWS::MediaPackage::Channel": ("HlsIngest",),
 }
@@ -56,8 +59,9 @@ CUSTOM_TYPES = ("AWS::CloudFormation::CustomResource",)
 # a stack whose outputs another template makes: GetAtt Outputs.<name>
 STACK_TYPES = ("AWS::CloudFormation::Stack", "AWS::Serverless::Application")
 CUSTOM_SECRET = re.compile(r"secret|password|passwd|private.?key|access.?key|api.?key|token|credential", re.I)
-# an output that names a secret's ARN, id or name (CDK's nested-stack outputs end Arn or Ref) is not the secret
-NOT_A_VALUE = re.compile(r"(Arn|Ids?|Name|Url|Uri|Endpoint|Ref)$")
+# a name that says a secret's ARN, id, name or address is not the secret: CDK's nested-stack outputs end Arn or Ref,
+# an AwsCustomResource's answer ends .ARN (SecretList.0.ARN). Read on the last dotted segment.
+NOT_A_VALUE = re.compile(r"(?:Arn|ARN|Ids?|IDs?|Name|Url|URL|Uri|URI|Endpoint|Ref)$")
 # an AwsCustomResource's SSM getParameter answer: a SecureString's value when it asks WithDecryption
 CUSTOM_VALUES = ("Parameter.Value",)
 SUB_NAME = re.compile(r"\$\{(?!!)([^}]+)\}")
@@ -72,7 +76,8 @@ def secret_attribute(resource_type: str, attribute: str) -> bool:
         output = attribute.split(".", 1)[-1]
         return first == "Outputs" and bool(CUSTOM_SECRET.search(output)) and not NOT_A_VALUE.search(output)
     if resource_type.startswith("Custom::") or resource_type in CUSTOM_TYPES:
-        return attribute in CUSTOM_VALUES or bool(CUSTOM_SECRET.search(attribute))
+        return attribute in CUSTOM_VALUES or (
+            bool(CUSTOM_SECRET.search(attribute)) and not NOT_A_VALUE.search(attribute.rsplit(".", 1)[-1]))
     return False
 
 
@@ -118,6 +123,9 @@ def hits(template: dict) -> list[str]:
     """One line per secret attribute the template hands to a property or an output."""
     resources = list(resources_of(template.get("Resources")))
     types = {name: body.get("Type", "") for _path, name, body in resources}
+    for name, resource_type in types.items():
+        if not isinstance(resource_type, str):
+            raise ValueError(f"not a template: the Type of {name} is a {type(resource_type).__name__}, not a string")
     found = []
     places = [(f"{path}.Properties", body.get("Properties")) for path, _name, body in resources]
     outputs = template.get("Outputs")
@@ -203,11 +211,11 @@ def main(argv: list[str]) -> int:
             template = load(path)
             if not isinstance(template, dict):
                 raise ValueError(f"not a template: its top is a {type(template).__name__}, not a mapping")
+            found = hits(template)
         except (OSError, ValueError) as error:
             print(f"template-secrets: {path}: cannot read it: {error}", file=sys.stderr)
             unread += 1
             continue
-        found = hits(template)
         total += len(found)
         print(f"template-secrets: {path}: {len(found)} secret attribute(s) handed to a property or an output")
         for line in found:

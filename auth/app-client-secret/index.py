@@ -11,8 +11,8 @@ the answer to CloudFormation, not in a log line and not in an exception's
 text. Nothing here reads the secret's value or describes the app client.
 
 Which pool, client, secret and token address it works on is in its own
-environment (USER_POOL_ID, CLIENT_ID, SECRET_ARN, TOKEN_URL), set by the Auth
-stack. A request names the pool, the client and the secret too, so that
+environment (USER_POOL_ID, CLIENT_ID, SECRET_ARN, TOKEN_URL, and REDIRECT_URI,
+the client's first callback), set by the Auth stack. A request names the pool, the client and the secret too, so that
 CloudFormation sends an Update when one of them changes, and a request that
 names others is refused: whoever may invoke the function cannot point it at
 another client or have it send a value to an address of their own. No request
@@ -134,10 +134,11 @@ def _open(request, timeout):
 
 
 def target():
-    """The pool, client, secret and token address this function works on: its environment's."""
+    """The pool, client, secret, token address and callback this function works on: its environment's."""
     try:
         return {"UserPoolId": os.environ["USER_POOL_ID"], "ClientId": os.environ["CLIENT_ID"],
-                "SecretArn": os.environ["SECRET_ARN"], "TokenUrl": os.environ["TOKEN_URL"]}
+                "SecretArn": os.environ["SECRET_ARN"], "TokenUrl": os.environ["TOKEN_URL"],
+                "RedirectUri": os.environ["REDIRECT_URI"]}
     except KeyError as missing:
         raise Refused(f"the function's environment has no {missing.args[0]}") from None
 
@@ -191,8 +192,9 @@ def secrets_manager():
 # --- the client's secrets --------------------------------------------------
 
 def client_secrets(props):
-    """The client's secrets as (id, created), oldest first. The answer holds
-    the values; they are not kept and the answer is not logged."""
+    """The client's secrets as (id, created), oldest first. By Cognito's
+    service model this answer holds no value; it is not kept or logged
+    either way."""
     found, token = [], None
     while True:
         request = {"UserPoolId": props["UserPoolId"], "ClientId": props["ClientId"]}
@@ -266,11 +268,11 @@ def rotate(props, deadline):
         "UserPoolId": props["UserPoolId"], "ClientId": props["ClientId"], "ClientSecret": value,
     })
     new_id = answer["ClientSecretDescriptor"]["ClientSecretId"]
-    del answer  # it repeats the value
+    del answer  # by the service model it holds a value only when Cognito made one; dropped either way
     log.info("rotate: added %s to the client", new_id)
     writing = False
     try:
-        verify(props["TokenUrl"], props["ClientId"], value, deadline)
+        verify(props["TokenUrl"], props["ClientId"], props["RedirectUri"], value, deadline)
         writing = True
         try:
             secrets_manager().put_secret_value(
@@ -311,13 +313,15 @@ def _written(props, new_id):
         return True
 
 
-def verify(token_url, client_id, value, deadline):
+def verify(token_url, client_id, redirect_uri, value, deadline):
     """Ask the token address whether the pool knows the value.
 
     A made-up authorization code: `invalid_grant` says the client and its
     secret were accepted and the code was not; `invalid_client` says the
     secret is not the client's. No person signs in and no token is issued.
     Any other answer, a success or a redirect included, is not acceptance.
+    The redirect sent is a callback the client has (its first), as a sign-in's
+    own request would carry: the answers were measured with such a one.
     """
     if not token_url.startswith("https://"):
         raise Refused("TOKEN_URL is not an https address")
@@ -325,7 +329,7 @@ def verify(token_url, client_id, value, deadline):
     body = urllib.parse.urlencode({
         "grant_type": "authorization_code",
         "code": "not-a-code-" + uuid.uuid4().hex,
-        "redirect_uri": "https://localhost/oauth/oidc/callback",
+        "redirect_uri": redirect_uri,
     }).encode()
     seen = "no answer"
     for attempt in range(VERIFY_TRIES):
