@@ -2769,6 +2769,19 @@ secret as they were: the function deletes the secret it added when it cannot
 verify or write it. After a failed Compute stack the client may have two
 secrets, as above; the next deploy adds nothing and deletes the older one.
 
+A change of `appClientSecretSerial` that fails for a cause that is still
+there can fail a second time when CloudFormation rolls the Auth stack back,
+because the rollback asks the function for a value under the earlier number.
+The stack is then `UPDATE_ROLLBACK_FAILED`, with the client and the secret
+as they were before the deploy. End the rollback without that resource, and
+deploy again when the cause is gone:
+
+```bash
+aws cloudformation continue-update-rollback --stack-name OpenWebUI-Auth \
+  --resources-to-skip AppClientSecretValue \
+  --profile YOUR_PROFILE --region us-east-1
+```
+
 A client can have two secrets at most. When it has two and the secret's
 current version was not written by the function (a value put there by hand,
 or a secret added to the client by hand), the function cannot tell which one
