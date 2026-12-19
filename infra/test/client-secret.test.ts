@@ -2,23 +2,32 @@
 // SPDX-License-Identifier: MIT-0
 //
 // The Cognito app client's secret reaches the task with no step after
-// `cdk deploy`, held on the synthesized templates of the REAL composition root
-// (bin/app.ts), for the default environment and for a named one:
+// `cdk deploy` and with its value in no template, held on the synthesized
+// templates of the REAL composition root (bin/app.ts), for the default
+// environment and for a named one:
 //
-//  1. The Auth stack holds one Secrets Manager secret whose value is the app
-//     client's own `ClientSecret` attribute. Its properties are pinned: an
-//     update of the resource makes CloudFormation read the secret's value
-//     back, and a deployment role that may not read secret values then rolls
-//     the stack back. A change here is a decision, not a refactor.
-//     The same holds for the value: it changes when the app client is
-//     replaced, so the client's logical id, GenerateSecret and user pool (what
-//     replaces it) are pinned too.
-//  2. The task definition's OAUTH_CLIENT_SECRET is that secret.
-//  3. The Auth stack gets the value from the resource attribute, not from a
-//     custom resource: no Custom::* resource and no Lambda function there.
-//  4. The value is in no output and no export, and is referenced nowhere but
-//     in the secret.
-//  5. The Compute stack holds no client secret of its own (its earlier
+//  1. No resource property and no output of any stack takes a `ClientSecret`
+//     attribute. CloudFormation keeps a resource's resolved properties in the
+//     stack's events, so a secret handed to a property can be read there for
+//     as long as the stack lives. Until 2026-12 the Auth stack's secret took
+//     the client's attribute; a change that brings that back fails here (and
+//     in scripts/check_template_secrets.py, which the build runs).
+//  2. The Auth stack holds one Secrets Manager secret with a name and a
+//     description and no value: no SecretString and no GenerateSecretString.
+//     Its logical id and name are pinned: the Compute stack imports its ARN.
+//  3. The value comes from one function of the Auth stack
+//     (auth/app-client-secret), called by one custom resource whose
+//     properties name the client and the secret and whose attributes nothing
+//     reads. What the function's role may do is pinned, statement by
+//     statement: three actions on the pool, two on the secret, and no read of
+//     a secret's value. A change there is a decision, not a refactor.
+//  4. The task definition's OAUTH_CLIENT_SECRET is that secret, and the task
+//     definition carries the serial the Auth stack's resource has, so that a
+//     new value starts new tasks. A resource of the Compute stack that comes
+//     after the service has the same function delete the client's earlier
+//     secret.
+//  5. The value is in no output and no export.
+//  6. The Compute stack holds no client secret of its own (its earlier
 //     `cognito-client-secret` is gone). The execution role reads the Auth
 //     secret and no other client secret; the task role reads neither.
 //
@@ -28,6 +37,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { APP_CLIENT_SECRET_SERIAL_DEFAULT, checkedAppClientSecretSerial } from '../lib/app-client-secret-settings';
 import { ADDRESS_ARGS, IMAGE_ARGS, NO_CONFIG_ARGS } from './offline';
 
 const INFRA_DIR = path.join(__dirname, '..');
@@ -122,6 +132,27 @@ function clientSecretReferences(templates: Templates): string[] {
   return found;
 }
 
+/** Every place that reads an attribute of resource `id` (Fn::GetAtt, or `${id.…}` in an Fn::Sub). */
+function attributeReads(templates: Templates, id: string): string[] {
+  const found: string[] = [];
+  const walk = (node: any, where: string) => {
+    if (typeof node === 'string') {
+      if (node.includes(`\${${id}.`) || (/\/Fn::GetAtt$/.test(where) && node.startsWith(`${id}.`))) found.push(where);
+      return;
+    }
+    if (Array.isArray(node)) {
+      if (node[0] === id && /\/Fn::GetAtt$/.test(where)) found.push(where);
+      node.forEach((item, i) => walk(item, `${where}/${i}`));
+      return;
+    }
+    if (node && typeof node === 'object') {
+      for (const [k, v] of Object.entries(node)) walk(v, `${where}/${k}`);
+    }
+  };
+  for (const [stack, template] of Object.entries(templates)) walk(template, stack);
+  return found;
+}
+
 /** Whether an IAM action pattern (`*` and `?` wildcards, any case) allows reading a secret's value. */
 function allowsSecretRead(pattern: string): boolean {
   const regex = new RegExp(
@@ -179,20 +210,21 @@ describe.each([
     taskDefinition = taskDefinitions[0].resource;
   }, 240_000);
 
-  test('the Auth stack holds it, set from the client by CloudFormation, with pinned properties', () => {
-    // Exactly these properties and values. See the header before changing one.
+  test('the Auth stack holds it, with a name and a description and no value', () => {
+    // Exactly these properties: no SecretString, and no GenerateSecretString
+    // either. The value is the function's to write (below).
     expect(secret.resource.Properties).toEqual({
       Name: secretName,
-      Description: 'Cognito app client secret of Open WebUI (set by CloudFormation)',
-      SecretString: { 'Fn::GetAtt': [appClient.id, 'ClientSecret'] },
+      Description: 'Cognito app client secret of Open WebUI (set by the function of the Auth stack)',
     });
-    // The logical id is part of what is fixed: a new one is a replacement.
+    // The logical id is part of what is fixed: a new one is a replacement,
+    // and the Compute stack imports this one's ARN.
     expect(secret.id).toBe('AppClientSecret0D509E1D');
   });
 
   test('the app client is not replaced: its logical id, GenerateSecret and user pool are pinned', () => {
-    // The secret's template text stays the same when the client is replaced,
-    // but its value does not: Fn::GetAtt then returns the new client's secret.
+    // A replaced client is a new client id: every session ends, and the
+    // function is asked for a value on a client the tasks do not use yet.
     // What replaces an AWS::Cognito::UserPoolClient is a new logical id or a
     // change of one of its create-only properties, GenerateSecret and
     // UserPoolId; and UserPoolId changes when the pool gets a new logical id
@@ -214,10 +246,9 @@ describe.each([
       });
     } catch (error) {
       (error as Error).message =
-        'This change replaces the Cognito app client. A replaced client has a new secret, so the value of ' +
-        `${secretName} changes with its template unchanged, and CloudFormation must write it. A deployment ` +
-        'role that may not read secret values cannot make that update: the stack update fails and may not ' +
-        'roll back. Replacing the client is planned as a change of its own, not made in passing.\n\n' +
+        'This change replaces the Cognito app client. A replaced client has a new id and a new secret: ' +
+        `everyone is signed out, and ${secretName} is written for a client the running tasks do not use. ` +
+        'Replacing the client is planned as a change of its own, not made in passing.\n\n' +
         (error as Error).message;
       throw error;
     }
@@ -240,18 +271,135 @@ describe.each([
     }
   });
 
-  test('the Auth stack has no custom resource and no Lambda function', () => {
-    const types = Object.values(templates.Auth.Resources).map((r) => r.Type);
-    expect(types.filter((t) => t.startsWith('Custom::') || t === 'AWS::CloudFormation::CustomResource')).toEqual([]);
-    expect(types).not.toContain('AWS::Lambda::Function');
-    expect(types).not.toContain('AWS::IAM::Role');
-    expect(types).not.toContain('AWS::IAM::Policy');
+  test('no resource property and no output takes a ClientSecret attribute', () => {
+    expect(clientSecretReferences(templates)).toEqual([]);
   });
 
-  test('the value is in no output and no export, and nowhere but in the secret', () => {
-    expect(clientSecretReferences(templates)).toEqual([
-      `Auth/Resources/${secret.id}/Properties/SecretString/Fn::GetAtt`,
+  test('the check the build runs passes on these templates and stops the attribute in a property', () => {
+    // scripts/check_template_secrets.py: exit 0 with no hit, 1 with one.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-template-secrets-'));
+    const check = (template: Template) => {
+      const file = path.join(dir, 'Auth.template.json');
+      fs.writeFileSync(file, JSON.stringify(template));
+      try {
+        execFileSync('python3', [path.join(INFRA_DIR, '..', 'scripts', 'check_template_secrets.py'), file], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        return 0;
+      } catch (error) {
+        return (error as { status: number }).status;
+      }
+    };
+    try {
+      expect(check(templates.Auth)).toBe(0);
+      // What the Auth stack had until 2026-12.
+      const before: Template = JSON.parse(JSON.stringify(templates.Auth));
+      before.Resources[secret.id].Properties.SecretString = { 'Fn::GetAtt': [appClient.id, 'ClientSecret'] };
+      expect(check(before)).toBe(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('one function of the Auth stack sets the value: what its role may do is pinned', () => {
+    const functions = ofType(templates, 'Auth', 'AWS::Lambda::Function');
+    expect(functions).toHaveLength(1);
+    const fn = functions[0];
+    // Nothing is handed to it but each request: no environment.
+    expect(fn.resource.Properties.Environment).toBeUndefined();
+    expect(fn.resource.Properties.Handler).toBe('index.handler');
+
+    const roles = ofType(templates, 'Auth', 'AWS::IAM::Role');
+    expect(roles).toHaveLength(1);
+    expect(fn.resource.Properties.Role).toEqual({ 'Fn::GetAtt': [roles[0].id, 'Arn'] });
+    expect(roles[0].resource.Properties.Policies ?? []).toEqual([]);
+    // The one managed policy writes the function's own log events.
+    expect(JSON.stringify(roles[0].resource.Properties.ManagedPolicyArns)).toBe(JSON.stringify([
+      { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, ':iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']] },
+    ]));
+    const policies = ofType(templates, 'Auth', 'AWS::IAM::Policy');
+    expect(policies).toHaveLength(1);
+    expect(policies[0].resource.Properties.Roles).toEqual([{ Ref: roles[0].id }]);
+    const pools = ofType(templates, 'Auth', 'AWS::Cognito::UserPool');
+    // Exactly these statements. See the header before changing one.
+    expect(policies[0].resource.Properties.PolicyDocument.Statement).toEqual([
+      {
+        Effect: 'Allow',
+        Action: [
+          'cognito-idp:AddUserPoolClientSecret',
+          'cognito-idp:ListUserPoolClientSecrets',
+          'cognito-idp:DeleteUserPoolClientSecret',
+        ],
+        Resource: { 'Fn::GetAtt': [pools[0].id, 'Arn'] },
+      },
+      {
+        Effect: 'Allow',
+        Action: ['secretsmanager:PutSecretValue', 'secretsmanager:DescribeSecret'],
+        Resource: { Ref: secret.id },
+      },
     ]);
+    // It writes the value and cannot read one, and it cannot describe the
+    // client (whose description holds the secret).
+    const actions = (policies[0].resource.Properties.PolicyDocument.Statement as any[]).flatMap((st) => st.Action);
+    expect(actions.filter((a: string) => allowsSecretRead(a))).toEqual([]);
+    expect(actions.filter((a: string) => /Describe|Get|\*/.test(a) && a.startsWith('cognito-idp:'))).toEqual([]);
+  });
+
+  test('one custom resource of the Auth stack asks for the value, and names no value', () => {
+    const custom = Object.entries(templates.Auth.Resources)
+      .filter(([, r]) => r.Type.startsWith('Custom::') || r.Type === 'AWS::CloudFormation::CustomResource');
+    expect(custom.map(([, r]) => r.Type)).toEqual(['Custom::AppClientSecretValue']);
+    const [id, resource] = custom[0];
+    const [fn] = ofType(templates, 'Auth', 'AWS::Lambda::Function');
+    const [domain] = ofType(templates, 'Auth', 'AWS::Cognito::UserPoolDomain');
+    // CloudFormation calls the function itself: no provider in between.
+    expect(resource.Properties).toEqual({
+      ServiceToken: { 'Fn::GetAtt': [fn.id, 'Arn'] },
+      Action: 'rotate',
+      Serial: String(APP_CLIENT_SECRET_SERIAL_DEFAULT),
+      UserPoolId: appClient.resource.Properties.UserPoolId,
+      ClientId: { Ref: appClient.id },
+      SecretArn: { Ref: secret.id },
+      TokenUrl: { 'Fn::Join': ['', [expect.stringMatching(/^https:\/\/[a-z0-9-]+\.auth\.$/), { Ref: 'AWS::Region' }, '.amazoncognito.com/oauth2/token']] },
+    });
+    // The token address is the domain's, and the resource waits for it and
+    // for the role's policy.
+    const prefix = String(resource.Properties.TokenUrl['Fn::Join'][1][0]).replace(/^https:\/\/|\.auth\.$/g, '');
+    expect(JSON.stringify(domain.resource.Properties.Domain)).toContain(prefix.replace(/111111111111$/, ''));
+    const [policy] = ofType(templates, 'Auth', 'AWS::IAM::Policy');
+    expect(resource.DependsOn).toEqual(expect.arrayContaining([domain.id, policy.id]));
+    // The resource has no value to give: nothing reads an attribute of it.
+    expect(attributeReads(templates, id)).toEqual([]);
+  });
+
+  test('the task definition carries the serial, and the earlier secret goes after the service', () => {
+    const container = (taskDefinition.Properties.ContainerDefinitions as any[])[0];
+    expect(container.DockerLabels).toEqual({
+      'open-webui.app-client-secret-serial': String(APP_CLIENT_SECRET_SERIAL_DEFAULT),
+    });
+    const custom = Object.entries(templates.Compute.Resources)
+      .filter(([, r]) => r.Type === 'Custom::AppClientEarlierSecretRetired');
+    expect(custom).toHaveLength(1);
+    const [id, resource] = custom[0];
+    const { ServiceToken, UserPoolId, ClientId, SecretArn, ...rest } = resource.Properties;
+    expect(rest).toEqual({ Action: 'retire', Serial: String(APP_CLIENT_SECRET_SERIAL_DEFAULT) });
+    // The Auth stack's function, client, pool and secret.
+    const [fn] = ofType(templates, 'Auth', 'AWS::Lambda::Function');
+    const serviceToken = Object.values(templates.Auth.Outputs ?? {})
+      .find((o) => o.Export?.Name === ServiceToken['Fn::ImportValue']);
+    expect(serviceToken?.Value).toEqual({ 'Fn::GetAtt': [fn.id, 'Arn'] });
+    expect(key(resolve(templates, 'Compute', ClientId))).toBe(key(appClient));
+    expect(key(resolve(templates, 'Compute', SecretArn))).toBe(key(secret));
+    expect(resolve(templates, 'Compute', UserPoolId).resource.Type).toBe('AWS::Cognito::UserPool');
+    // After the service: CloudFormation reaches it once the tasks of this
+    // task definition are the ones running.
+    const services = ofType(templates, 'Compute', 'AWS::ECS::Service');
+    expect(services).toHaveLength(1);
+    expect(resource.DependsOn).toContain(services[0].id);
+    expect(attributeReads(templates, id)).toEqual([]);
+  });
+
+  test('the value is in no output and no export', () => {
     for (const [stack, template] of Object.entries(templates)) {
       for (const [name, output] of Object.entries(template.Outputs ?? {})) {
         // No output resolves a Secrets Manager value either (a dynamic reference).
@@ -306,5 +454,34 @@ describe.each([
     // What it does read: the one secret the application fetches itself.
     expect(taskReads).toHaveLength(1);
     expect(templates.Compute.Resources[taskReads[0].split('/')[1]].Properties.Name).toMatch(/webui-secret-key$/);
+  });
+});
+
+describe('the setting appClientSecretSerial', () => {
+  test('a new serial changes the two resources and the task definition, and nothing else', () => {
+    const one = synthAll('OpenWebUI-', []);
+    const two = synthAll('OpenWebUI-', ['-c', 'appClientSecretSerial=2']);
+    const differing = (stack: string) => Object.keys(two[stack].Resources)
+      .filter((id) => JSON.stringify(one[stack].Resources[id]) !== JSON.stringify(two[stack].Resources[id]))
+      .map((id) => two[stack].Resources[id].Type);
+    expect(differing('Auth')).toEqual(['Custom::AppClientSecretValue']);
+    expect(differing('Compute').sort()).toEqual(['AWS::ECS::TaskDefinition', 'Custom::AppClientEarlierSecretRetired']);
+    for (const stack of ['Network', 'Data', 'Gateway']) expect(differing(stack)).toEqual([]);
+    // The three carry the same number, and no export of the Auth stack does.
+    const text = (stack: string, type: string) => JSON.stringify(ofType(two, stack, type)[0].resource.Properties);
+    expect(text('Auth', 'Custom::AppClientSecretValue')).toContain('"Serial":"2"');
+    expect(text('Compute', 'Custom::AppClientEarlierSecretRetired')).toContain('"Serial":"2"');
+    expect(text('Compute', 'AWS::ECS::TaskDefinition')).toContain('"open-webui.app-client-secret-serial":"2"');
+    expect(JSON.stringify(two.Auth.Outputs)).toBe(JSON.stringify(one.Auth.Outputs));
+  }, 480_000);
+
+  test('is a whole number from 1; anything else stops the synthesis and names the setting', () => {
+    expect(checkedAppClientSecretSerial(undefined)).toBe(1);
+    expect(checkedAppClientSecretSerial('')).toBe(1);
+    expect(checkedAppClientSecretSerial('7')).toBe(7);
+    expect(checkedAppClientSecretSerial(12)).toBe(12);
+    for (const bad of ['0', '-1', '1.5', 'two', '01', 1.5, 0, true, '1000000000']) {
+      expect(() => checkedAppClientSecretSerial(bad)).toThrow(/appClientSecretSerial must be a whole number/);
+    }
   });
 });
