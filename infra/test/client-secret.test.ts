@@ -279,6 +279,7 @@ describe.each([
   test('the check the build runs passes on these templates and stops the attribute in a property', () => {
     // scripts/check_template_secrets.py: exit 0 with no hit, 1 with one.
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-template-secrets-'));
+    let message = '';
     const check = (template: Template) => {
       const file = path.join(dir, 'Auth.template.json');
       fs.writeFileSync(file, JSON.stringify(template));
@@ -288,6 +289,7 @@ describe.each([
         });
         return 0;
       } catch (error) {
+        message = String((error as { stderr: Buffer }).stderr);
         return (error as { status: number }).status;
       }
     };
@@ -306,6 +308,24 @@ describe.each([
       const before: Template = JSON.parse(JSON.stringify(templates.Auth));
       before.Resources[secret.id].Properties.SecretString = { 'Fn::GetAtt': [appClient.id, 'ClientSecret'] };
       expect(check(before)).toBe(1);
+      // What a contributor reads when the check stops a build names a file of
+      // this repository and a heading that file has.
+      const pointer = message.trim().split('\n').pop()!.match(/\((\S+), "([^"]+)"\)$/);
+      expect(pointer).not.toBeNull();
+      const [, file, heading] = pointer!;
+      expect(file).toBe('docs/AWS_DEPLOYMENT_GUIDE.md');
+      // Headings only: a `# ` line inside a code fence is a comment.
+      const guide = fs.readFileSync(path.join(INFRA_DIR, '..', file), 'utf-8').replace(/^```[\s\S]*?^```/gm, '');
+      expect(guide.split('\n').filter((line) => /^#+ /.test(line)).map((line) => line.replace(/^#+ /, ''))).toContain(heading);
+      // The file's own header names the same passage, and no other document.
+      const header = fs.readFileSync(script, 'utf-8').split('"""')[1];
+      expect(header.match(/docs\/\S+\.md\b/g)).toEqual([file]);
+      expect(header).toContain(`${file}, "${heading}"`);
+      // Both say the passage's way, a function of the stack: the sample has
+      // no pipeline to write a value in.
+      expect(message).toContain('have a function of the stack write the value');
+      expect(header).toContain('a function of the stack that writes the value');
+      expect(`${message}${header}`).not.toMatch(/pipeline/i);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

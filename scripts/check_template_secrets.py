@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
-"""No template hands a secret return value to a resource property or an output (FAC-2299).
+"""No template hands a secret return value to a resource property or an output.
 
     python3 scripts/check_template_secrets.py PATH [PATH ...]
 
@@ -13,11 +13,10 @@ template it can parse.
 Why: CloudFormation keeps a resource's resolved properties in every stack event of it, for the stack's lifetime,
 and an event cannot be deleted. A secret that a template hands to a property by Fn::GetAtt, Fn::Sub or Fn::Join
 (a Cognito app client's `ClientSecret` into a secret's `SecretString`, say) is in clear there for every role that
-may call `describe-stack-events`, as long as that secret lives; an output's value is in `describe-stacks`. Three
-products did this within one month (OPE2-183, SEC-333 and SEC-338, OPE-271). A dynamic reference
-(`{{resolve:secretsmanager:…}}`) stays unresolved in the events, a NoEcho parameter shows as stars and
-`GenerateSecretString` leaves no value, so none of them is a hit. The fix is a stack that makes the secret empty
-or generated, and a pipeline step that writes the value.
+may call `describe-stack-events`, as long as that secret lives; an output's value is in `describe-stacks`. A
+dynamic reference (`{{resolve:secretsmanager:…}}`) stays unresolved in the events, a NoEcho parameter shows as
+stars and `GenerateSecretString` leaves no value, so none of them is a hit. The fix is a stack that makes the
+secret empty or generated, and a function of the stack that writes the value.
 
 A hit is an Fn::GetAtt, or a `${Name.Attribute}` of an Fn::Sub, anywhere in a resource's Properties or an
 output's Value, whose attribute is a secret:
@@ -32,8 +31,9 @@ output's Value, whose attribute is a secret:
     says it is a secret, by the same CUSTOM_SECRET, and does not end as an ARN, id, name or address does
     (NOT_A_VALUE).
 Resources an Fn::ForEach makes are read too.
-A product's build runs the same check on its own synth: `python3 check_template_secrets.py cdk.out` (a copy of
-this file; standard library only, and it makes no AWS call). docs/RUNBOOK.md, "A secret in a template".
+This sample's build runs it on its own templates, after each synthesis: `npm run check:template-secrets` in
+infra/, which reads infra/cdk.out (standard library only, and it makes no AWS call). How the sample keeps its own
+secret out of its templates: docs/AWS_DEPLOYMENT_GUIDE.md, "The app client's secret".
 """
 import json
 import re
@@ -222,8 +222,8 @@ def main(argv: list[str]) -> int:
             print(f"template-secrets: {path}: {line}", file=sys.stderr)
     if total:
         print(f"template-secrets: {total} hit(s). CloudFormation keeps every resolved property in the stack's events "
-              f"for the stack's life: make the secret empty or generated in the stack and write the value in a "
-              f"pipeline step (docs/RUNBOOK.md, \"A secret in a template\")", file=sys.stderr)
+              f"for the stack's life: make the secret empty or generated in the stack and have a function of the stack "
+              f"write the value (docs/AWS_DEPLOYMENT_GUIDE.md, \"The app client's secret\")", file=sys.stderr)
         return 1
     return 2 if unread else 0
 
