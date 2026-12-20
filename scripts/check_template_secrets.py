@@ -16,7 +16,7 @@ and an event cannot be deleted. A secret that a template hands to a property by 
 may call `describe-stack-events`, as long as that secret lives; an output's value is in `describe-stacks`. A
 dynamic reference (`{{resolve:secretsmanager:…}}`) stays unresolved in the events, a NoEcho parameter shows as
 stars and `GenerateSecretString` leaves no value, so none of them is a hit. The fix is a stack that makes the
-secret empty or generated, and a pipeline step that writes the value.
+secret empty or generated, and a function of the stack that writes the value.
 
 A hit is an Fn::GetAtt, or a `${Name.Attribute}` of an Fn::Sub, anywhere in a resource's Properties or an
 output's Value, whose attribute is a secret:
@@ -222,8 +222,8 @@ def main(argv: list[str]) -> int:
             print(f"template-secrets: {path}: {line}", file=sys.stderr)
     if total:
         print(f"template-secrets: {total} hit(s). CloudFormation keeps every resolved property in the stack's events "
-              f"for the stack's life: make the secret empty or generated in the stack and write the value in a "
-              f"pipeline step (docs/AWS_DEPLOYMENT_GUIDE.md, \"The app client's secret\")", file=sys.stderr)
+              f"for the stack's life: make the secret empty or generated in the stack and have a function of the stack "
+              f"write the value (docs/AWS_DEPLOYMENT_GUIDE.md, \"The app client's secret\")", file=sys.stderr)
         return 1
     return 2 if unread else 0
 

@@ -321,6 +321,11 @@ describe.each([
       const header = fs.readFileSync(script, 'utf-8').split('"""')[1];
       expect(header.match(/docs\/\S+\.md\b/g)).toEqual([file]);
       expect(header).toContain(`${file}, "${heading}"`);
+      // Both say the passage's way, a function of the stack: the sample has
+      // no pipeline to write a value in.
+      expect(message).toContain('have a function of the stack write the value');
+      expect(header).toContain('a function of the stack that writes the value');
+      expect(`${message}${header}`).not.toMatch(/pipeline/i);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
