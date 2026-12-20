@@ -314,10 +314,13 @@ describe.each([
       expect(pointer).not.toBeNull();
       const [, file, heading] = pointer!;
       expect(file).toBe('docs/AWS_DEPLOYMENT_GUIDE.md');
-      const guide = fs.readFileSync(path.join(INFRA_DIR, '..', file), 'utf-8');
+      // Headings only: a `# ` line inside a code fence is a comment.
+      const guide = fs.readFileSync(path.join(INFRA_DIR, '..', file), 'utf-8').replace(/^```[\s\S]*?^```/gm, '');
       expect(guide.split('\n').filter((line) => /^#+ /.test(line)).map((line) => line.replace(/^#+ /, ''))).toContain(heading);
-      // The file's own header names the same passage.
-      expect(fs.readFileSync(script, 'utf-8').match(/docs\/[A-Z_]+\.md, "[^"]+"/g)).toEqual([`${file}, "${heading}"`]);
+      // The file's own header names the same passage, and no other document.
+      const header = fs.readFileSync(script, 'utf-8').split('"""')[1];
+      expect(header.match(/docs\/\S+\.md\b/g)).toEqual([file]);
+      expect(header).toContain(`${file}, "${heading}"`);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
