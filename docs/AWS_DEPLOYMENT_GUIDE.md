@@ -2252,6 +2252,10 @@ architecture rather than describing the default as compliant.
   `AdminSetUserPassword`, `AdminAddUserToGroup` and `AdminInitiateAuth` on the
   pool, so that one role could set any user's password and put any user in
   any group. Leave the check off where no function should hold that.
+- With metering, the console's app client, which the gateway does not trust,
+  has no secret and names one flow, the refresh of a token it issued: a
+  person signs in through it by Managed Login (authorization code with PKCE)
+  and no other way ([Console and API](METERING.md#console-and-api)).
 
 ### Data protection and retention
 
