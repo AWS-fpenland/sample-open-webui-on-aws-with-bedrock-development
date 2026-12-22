@@ -469,7 +469,7 @@ WebUI filter with two fail-soft hooks:
   these names, the event is sent under the router's id with one warning
   line (`a reply through a router model whose choice the outlet was not
   given`). A router's id has no price, so such a reply is an unpriced
-  record at USD 0 and raises `open-webui-metering-unpriced-model`. A filter before 1.5.0 sent every
+  record at USD 0 and raises `<prefix>open-webui-metering-unpriced-model`. A filter before 1.5.0 sent every
   reply through a router so.
 
 Neither hook holds Open WebUI's event loop: each AWS call runs in a worker
