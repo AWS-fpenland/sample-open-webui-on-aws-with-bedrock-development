@@ -832,7 +832,9 @@ environment has its prefix in the stack's name.
   `MantleTarget`, the function behind it, and their roles, and does not
   touch the target: same ID, `READY` throughout.
 
-  `MantleTarget` alone: deploy the hand-over release first (next point).
+  `MantleTarget` alone, or beside an `InferenceTarget` with any other status
+  (`DELETE_COMPLETE` is one that a rollback removed): deploy the hand-over
+  release first (next point).
 - **The hand-over release** is the commit before the one that removed the
   custom resource's function (the directory gateway/provisioner) from this
   repository:
@@ -856,12 +858,93 @@ environment has its prefix in the stack's name.
   `UPDATE_ROLLBACK_FAILED` on `MantleTarget`, continue the rollback with
   `--resources-to-skip MantleTarget` and deploy the hand-over release again,
   as its guide describes.
-- **What skipping it gives.** This release has no custom resource. Deployed
-  over a deployment that still has the custom resource's target, its create
-  of the type's target finds the name `bedrock` in use (`CREATE_FAILED`,
-  `AlreadyExists`, 409), and the update rolls back with the earlier target
-  untouched and serving. Nothing is lost; deploy the hand-over release, then
-  this one.
+- **What skipping it gives.** `deploy.sh` makes the read above before it
+  makes anything, and stops when the hand-over is not done. `npx cdk deploy --all`
+  does not. This release has no custom resource: its create of the type's
+  target finds the name `bedrock` in use (`CREATE_FAILED`, `AlreadyExists`,
+  409), and the gateway stack rolls back with the earlier target untouched
+  and serving. People can still sign in. But the Auth stack is deployed
+  before the gateway stack, and its update stands: the app client has two
+  secrets, and the Secrets Manager secret holds the newer one
+  ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#the-app-clients-secret)).
+
+  The hand-over release then puts the **older** value back into the secret,
+  the one the client was created with, and leaves both secrets on the client.
+  This release, deployed after it, stops at `AppClientSecretValue` in the Auth
+  stack ("the app client has two secrets …; none was deleted") and rolls
+  back, with the older value still in the secret. In order, for a deployment
+  in any of these states:
+
+  1. Deploy the hand-over release (previous point), if the read above says
+     that it is not done. Do not delete a client secret before it has
+     completed: until then the secret holds the newer one.
+  2. Read whether this release's part of the Auth stack is in place:
+
+     ```bash
+     aws cloudformation list-stack-resources --stack-name OpenWebUI-Auth \
+       --query "StackResourceSummaries[?LogicalResourceId=='AppClientSecretValue'].ResourceStatus" --output text \
+       --profile YOUR_PROFILE --region us-east-1
+     ```
+
+     `CREATE_COMPLETE` or `UPDATE_COMPLETE`: the secret holds the newer one.
+     Delete nothing and go to step 5. No answer, or `DELETE_COMPLETE`: list
+     the client's secrets. The command prints ids and dates, not values, and
+     needs an AWS CLI recent enough to have it; `UserPoolId` and
+     `UserPoolClientId` are outputs of the Auth stack:
+
+     ```bash
+     aws cognito-idp list-user-pool-client-secrets \
+       --user-pool-id YOUR_USER_POOL_ID --client-id YOUR_CLIENT_ID \
+       --query 'ClientSecrets[].[ClientSecretId,ClientSecretCreateDate]' --output text \
+       --profile YOUR_PROFILE --region us-east-1
+     ```
+
+     One line: go to step 5. Two lines: the earlier date, the day the app
+     client was made, is the secret in use. The later date, the day this
+     release was first deployed, is the one to delete in step 4.
+  3. Replace the tasks, so that each reads the secret again. A task reads it
+     only when it starts, and one that started between the two releases has
+     the newer value; it could sign nobody in after step 4.
+
+     ```bash
+     SERVICE="$(aws cloudformation describe-stacks --stack-name OpenWebUI-Compute \
+       --query "Stacks[0].Outputs[?OutputKey=='ServiceName'].OutputValue" --output text \
+       --profile YOUR_PROFILE --region us-east-1)"
+     aws ecs update-service --cluster open-webui-cluster --service "$SERVICE" \
+       --force-new-deployment --query 'service.deployments[].[id,status,rolloutState]' --output text \
+       --profile YOUR_PROFILE --region us-east-1
+     ```
+
+     Note the id on the `PRIMARY` line. Then repeat this read, which can take
+     more than ten minutes to settle:
+
+     ```bash
+     aws ecs describe-services --cluster open-webui-cluster --services "$SERVICE" \
+       --query 'services[0].deployments[].[id,status,rolloutState]' --output text \
+       --profile YOUR_PROFILE --region us-east-1
+     ```
+
+     Go on only when it gives one line, with that id and `COMPLETED`. Another
+     id on the `PRIMARY` line means that ECS rolled the replacement back: the
+     earlier tasks may still run, so delete no secret until a replacement has
+     completed.
+  4. Delete the newer secret, by its id from step 2:
+
+     ```bash
+     aws cognito-idp delete-user-pool-client-secret \
+       --user-pool-id YOUR_USER_POOL_ID --client-id YOUR_CLIENT_ID \
+       --client-secret-id THE_ID_WITH_THE_LATER_DATE \
+       --profile YOUR_PROFILE --region us-east-1
+     ```
+
+  5. Deploy this release. After step 4 it gives the client a new secret; with
+     its part of the Auth stack in place it keeps the newer one. Either way it
+     deletes the older one when the tasks run on the other, and the list of
+     step 2 then has one line.
+
+  For a named environment the stacks are `OpenWebUI-Dev-…` or
+  `OpenWebUI-Prod-…`, and the cluster is `dev-open-webui-cluster` or
+  `prod-open-webui-cluster`.
 - **After the update to this release,** a checkout that was deployed before
   still holds the packages an earlier `deploy.sh` installed in the directory
   gateway/provisioner, which git no longer tracks or ignores. Nothing reads

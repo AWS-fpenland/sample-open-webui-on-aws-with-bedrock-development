@@ -63,6 +63,13 @@ case "$*" in
       missing) echo "An error occurred (ValidationError) when calling the GetTemplate operation: Stack with id X does not exist" >&2; exit 254;;
       *)       echo "\${STUB_SERVICE_COUNT:-1}";;
     esac;;
+  # The gateway stack's two inference target resources, a line each: logical id, type, status.
+  *"cloudformation list-stack-resources"*)
+    case "\${STUB_TARGETS-missing}" in
+      missing) echo "An error occurred (ValidationError) when calling the ListStackResources operation: Stack with id X does not exist" >&2; exit 254;;
+      denied)  echo "An error occurred (AccessDenied) when calling the ListStackResources operation" >&2; exit 254;;
+      *)       [ -n "$STUB_TARGETS" ] && echo "$STUB_TARGETS"; exit 0;;
+    esac;;
   # The Region's VPC Block Public Access: the mode and whether exclusions may be made, as --output text gives them.
   *"ec2 describe-vpc-block-public-access-options"*)
     case "\${STUB_VPC_BPA:-off}" in
@@ -1821,6 +1828,78 @@ describe('deploy.sh reads VPC Block Public Access before it makes anything', () 
     // The section the script's messages send the reader to.
     expect(guide).toMatch(/^### VPC Block Public Access$/m);
     expect(script).toContain('docs/AWS_DEPLOYMENT_GUIDE.md, "VPC Block Public Access"');
+  });
+});
+
+describe('deploy.sh stops before it makes anything when the inference target is not handed over', () => {
+  const saved = { openWebuiImage: DIGEST, appHost: HOST };
+  const MANTLE = 'MantleTarget\tCustom::MantleTarget\tCREATE_COMPLETE';
+  const target = (status: string) => `InferenceTarget\tAWS::BedrockAgentCore::GatewayTarget\t${status}`;
+  const reads = (r: Run) => r.calls.filter((c) => c.includes('list-stack-resources'));
+  const nothingMade = (r: Run) => {
+    expect(r.status).toBe(1);
+    expect(r.calls.filter((c) => !c.startsWith('aws ') && c !== 'npx --no-install cdk --version')).toEqual([]);
+    expect(r.config).toEqual(saved);
+    expect(r.out).not.toContain('Deployment Summary');
+  };
+
+  test.each([
+    ['MantleTarget alone', MANTLE],
+    ['MantleTarget after an update', MANTLE.replace('CREATE', 'UPDATE')],
+    ['an InferenceTarget that a rollback removed', `${target('DELETE_COMPLETE')}\n${MANTLE}`],
+    ['an InferenceTarget whose create failed', `${MANTLE}\n${target('CREATE_FAILED')}`],
+    ['line ends of Windows', `${MANTLE}\r`],
+  ])('%s: stops, with the runbook\'s instruction', (_, rows) => {
+    const r = run({ config: saved, bootstrap: 'check', extraEnv: { STUB_TARGETS: rows } });
+    nothingMade(r);
+    expect(r.out).toContain('Deploy the hand-over release first, then this one.');
+    expect(r.out).toContain('git checkout "$(git rev-list -n 1 HEAD -- gateway/provisioner/index.py)^"');
+    expect(r.out).toContain('"What skipping it gives"');
+  });
+
+  test.each([
+    ['no gateway stack', 'missing'],
+    ['InferenceTarget alone', target('CREATE_COMPLETE')],
+    ['both, as the hand-over release leaves them', `${target('CREATE_COMPLETE')}\n${MANTLE}`],
+    ['both, the target updated since', `${MANTLE}\n${target('UPDATE_COMPLETE')}`],
+    ['both, with line ends of Windows', `${target('CREATE_COMPLETE')}\r\n${MANTLE}\r`],
+    ['a MantleTarget already removed', `${MANTLE.replace('CREATE', 'DELETE')}\n${target('UPDATE_COMPLETE')}`],
+    ['a MantleTarget already removed, and no InferenceTarget', MANTLE.replace('CREATE', 'DELETE')],
+    ['neither', ''],
+  ])('%s: the deploy goes on after one read', (_, rows) => {
+    const r = run({ config: saved, extraEnv: { STUB_TARGETS: rows } });
+    expect(r.status).toBe(0);
+    expect(reads(r)).toHaveLength(1);
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('a read that is refused stops the run and names the permission', () => {
+    const r = run({ config: saved, extraEnv: { STUB_TARGETS: 'denied' } });
+    nothingMade(r);
+    expect(r.out).toContain('AccessDenied');
+    expect(r.out).toContain('cloudformation:ListStackResources');
+  });
+
+  test('--network-only does not ask: it deploys neither the Auth nor the gateway stack', () => {
+    const r = run({ config: saved, args: ['--network-only'], extraEnv: { STUB_TARGETS: MANTLE } });
+    expect(r.status).toBe(0);
+    expect(reads(r)).toEqual([]);
+  });
+
+  test('a named environment: its own gateway stack is read and named', () => {
+    const r = run({ args: ['--environment', 'dev', '--image', DIGEST], extraEnv: { STUB_TARGETS: MANTLE } });
+    expect(r.status).toBe(1);
+    expect(reads(r)[0]).toContain('--stack-name OpenWebUI-Dev-Gateway');
+    expect(r.out).toContain('OpenWebUI-Dev-Gateway still has');
+  });
+
+  test('the script and the runbook make the same read and name the same commit', () => {
+    const script = fs.readFileSync(path.join(REPO, 'deploy.sh'), 'utf-8');
+    const runbook = fs.readFileSync(path.join(REPO, 'docs/UPGRADE_RUNBOOK.md'), 'utf-8');
+    const query = /--query "(StackResourceSummaries\[[^"]+)"/;
+    expect(query.exec(script)![1]).toBe(query.exec(runbook)![1]);
+    expect(runbook).toContain('git checkout "$(git rev-list -n 1 HEAD -- gateway/provisioner/index.py)^"');
+    expect(runbook).toContain('**What skipping it gives.**');
   });
 });
 

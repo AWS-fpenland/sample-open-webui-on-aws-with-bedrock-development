@@ -882,6 +882,51 @@ check_vpc_block_public_access() {
 }
 check_vpc_block_public_access
 
+# ── The inference target's hand-over ────────────────────────
+# A gateway stack that still has the custom resource's target (MantleTarget)
+# and not yet CloudFormation's own (InferenceTarget) needs the hand-over
+# release before this one (docs/UPGRADE_RUNBOOK.md, "The inference target's
+# hand-over"). Without it this release's gateway stack fails, and by then the
+# Auth stack before it has given the app client a second secret. So the read
+# is here, before anything is made, and it is the runbook's own. A deployment
+# with no gateway stack has nothing to hand over; --network-only touches
+# neither stack.
+check_inference_target_hand_over() {
+  local rows read_err id type status mantle="" inference=""
+  [[ "$NETWORK_ONLY" == "true" ]] && return 0
+  read_err="$(mktemp)"
+  if ! rows=$(aws_cmd cloudformation list-stack-resources --stack-name "${STACK_PREFIX}Gateway" \
+      --query "StackResourceSummaries[?LogicalResourceId=='InferenceTarget' || LogicalResourceId=='MantleTarget'].[LogicalResourceId,ResourceType,ResourceStatus]" \
+      --output text 2>"$read_err"); then
+    if grep -q "does not exist" "$read_err"; then rm -f "$read_err"; return 0; fi
+    err "Could not read ${STACK_PREFIX}Gateway to see whether its inference target is handed over:"
+    err "$(cat "$read_err")"
+    err "Deployed over a gateway that is not, this release fails part-way (docs/UPGRADE_RUNBOOK.md, \"The inference target's hand-over\")."
+    err "The read is cloudformation:ListStackResources, with this run's own credentials. Fix the error and run again."
+    rm -f "$read_err"
+    exit 1
+  fi
+  rm -f "$read_err"
+  while read -r id type status; do
+    status="${status%$'\r'}"
+    case "$id" in
+      # A resource an update or a rollback removed can still be listed.
+      MantleTarget) [[ "$status" == "DELETE_COMPLETE" ]] || mantle="$status";;
+      InferenceTarget) [[ "$status" == "CREATE_COMPLETE" || "$status" == "UPDATE_COMPLETE" ]] && inference="$status";;
+    esac
+  done <<< "$rows"
+  [[ -n "$mantle" && -z "$inference" ]] || return 0
+  err "${STACK_PREFIX}Gateway still has the inference target of an earlier release (MantleTarget), and not this release's (InferenceTarget)."
+  err "Deploy the hand-over release first, then this one. Nothing was changed by this run."
+  err "  1. git checkout \"\$(git rev-list -n 1 HEAD -- gateway/provisioner/index.py)^\""
+  err "  2. ./deploy.sh with the flags of this deployment"
+  err "  3. git checkout -   and run this command again"
+  err "Read docs/UPGRADE_RUNBOOK.md, \"The inference target's hand-over\", before step 1. If this release was already"
+  err "deployed here once and failed at ${STACK_PREFIX}Gateway, there are steps between 2 and 3: \"What skipping it gives\"."
+  exit 1
+}
+check_inference_target_hand_over
+
 # ── Summary ─────────────────────────────────────────────────
 header "Deployment Summary"
 
