@@ -505,6 +505,8 @@ THEIR_DEFAULTS = [
     {"custom_params": {"store": None}},
     {"store": True},
     {"custom_params": "store=true"},
+    {"custom_params": "temperature=1"},
+    {"custom_params": [1]},
     ["store"],
     "store",
     [],
@@ -529,6 +531,18 @@ def test_a_store_an_administrator_named_and_defaults_that_are_no_set_are_left_as
     assert [conf["prefix_id"] for _, conf in _gateway_connections(db)] == ["gw", "gwr"]
     assert "store: the default request parameters name it already" in caplog.text
     assert "store: false set" not in caplog.text
+
+
+@pytest.mark.parametrize("theirs", [None, {}, {"custom_params": None}, {"custom_params": {}}])
+def test_a_set_of_defaults_that_holds_nothing_yet_gets_the_store_default(monkeypatch, tmp_path, theirs):
+    """A row that holds null, an empty set, and a set whose custom parameters
+    are null or empty: none names `store`, so each gets it."""
+    db = Database()
+    for key in STORE_DEFAULTS:
+        db.config[key] = json.loads(json.dumps(theirs))
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    module.main()
+    assert {key: db.config[key] for key in STORE_DEFAULTS} == STORE_DEFAULTS
 
 
 def test_one_set_of_defaults_that_names_store_does_not_keep_it_from_the_other(monkeypatch, tmp_path):
@@ -584,6 +598,81 @@ def test_the_two_seeders_that_write_the_store_default_write_it_by_one_rule(monke
             assert db.config == after_first and len(db.config_writes) == writes, theirs
             left.append((said, after_first))
         assert left[0] == left[1], theirs
+
+
+class ResponsesGateway:
+    """The gateway's /inference/v1/responses as Amazon Bedrock's Responses API
+    answers behind it: a request is kept for 30 days unless it says
+    `store: false` (`store` is true by default)."""
+
+    def __init__(self):
+        self.requests = []  # (path, headers, body)
+        self.kept = []
+
+    def post(self, path, headers, body):
+        self.requests.append((path, headers, json.loads(json.dumps(body))))
+        assert path == "/responses" and isinstance(body.get("input"), list) and "messages" not in body
+        if body.get("store", True) is not False:
+            self.kept.append(json.loads(json.dumps(body)))
+        output = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}]
+        return 200, {"object": "response", "model": body["model"], "status": "completed", "output": output}
+
+
+def _open_webui_request(db, gateway, model, own_request=False, token="token-of-a"):
+    """A chat on a model of a native connection, as open_webui/routers/openai.py
+    sends it at v0.14.0 (generate_chat_completion): the connection is the one
+    whose prefix the model's name carries, and its `api_type` "responses"
+    sends the chat, converted, to <address>/responses. `system_oauth` is the
+    person's token as the bearer.
+
+    The default request parameters go into the body as
+    apply_params_to_form_data of utils/payload.py puts them: each key, and
+    each key of `custom_params` over it, where the request has no such key
+    and the value is not None. A chat takes `models.default_params`
+    (main.py); a request Open WebUI makes itself (`own_request`: a title,
+    tags, follow-ups) takes `system_model.params` (routers/system_model.py).
+    Returns the text of the reply."""
+    prefix, _, name = model.partition(".")
+    [(idx, conf)] = [(idx, conf) for idx, conf in db.config["openai.api_configs"].items() if conf.get("prefix_id") == prefix]
+    assert db.config["openai.api_base_urls"][int(idx)] == f"{GATEWAY}/v1" and conf["enable"]
+    assert conf["auth_type"] == "system_oauth" and db.config["openai.api_keys"][int(idx)] == "" and conf["api_type"] == "responses"
+    payload = {"model": name, "messages": [{"role": "user", "content": "What time is it?"}], "stream": False}
+    params = json.loads(json.dumps(db.config.get("system_model.params" if own_request else "models.default_params") or {}))
+    custom = params.pop("custom_params", None) or {}
+    for key, value in {**params, **custom}.items():
+        if value is not None and key not in payload:
+            payload[key] = value
+    # convert_to_responses_payload, for a first message.
+    messages = payload.pop("messages")
+    payload["input"] = [{"type": "message", "role": m["role"], "content": [{"type": "input_text", "text": m["content"]}]} for m in messages]
+    status, answer = gateway.post("/responses", {"Authorization": f"Bearer {token}"}, payload)
+    assert status == 200
+    # convert_responses_result
+    return "".join(part["text"] for o in answer["output"] if o["type"] == "message" for part in o["content"])
+
+
+def test_a_chat_and_open_webui_s_own_request_on_gwr_over_the_seeded_database_say_store_false_and_none_is_kept(monkeypatch, tmp_path):
+    db = Database()
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    module.main()
+    gateway = ResponsesGateway()
+    assert _open_webui_request(db, gateway, "gwr.example-model-a") == "hi"
+    assert _open_webui_request(db, gateway, "gwr.example-model-a", own_request=True) == "hi"
+    assert [(path, body["store"]) for path, _, body in gateway.requests] == [("/responses", False)] * 2 and gateway.kept == []
+
+    # The same connection where the defaults do not say it, as before this default: no `store`, and the request is kept.
+    for key in STORE_DEFAULTS:
+        del db.config[key]
+    assert _open_webui_request(db, gateway, "gwr.example-model-a") == "hi"
+    assert "store" not in gateway.requests[-1][2] and len(gateway.kept) == 1
+
+    # The value an administrator gave goes as given: `true` keeps, `null` sends no `store`.
+    db.config["models.default_params"] = {"custom_params": {"store": True}}
+    db.config["system_model.params"] = {"custom_params": {"store": None}}
+    module.main()
+    assert _open_webui_request(db, gateway, "gwr.example-model-a") == "hi"
+    assert _open_webui_request(db, gateway, "gwr.example-model-a", own_request=True) == "hi"
+    assert gateway.requests[-2][2]["store"] is True and "store" not in gateway.requests[-1][2] and len(gateway.kept) == 3
 
 
 def test_the_seeder_waits_for_the_config_table_without_writing_the_pipe_twice(monkeypatch, tmp_path):

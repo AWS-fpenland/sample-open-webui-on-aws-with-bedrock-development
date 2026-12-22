@@ -981,6 +981,25 @@ def test_a_model_that_is_no_router_is_sent_as_before_whatever_was_kept(caplog):
     assert _lines(caplog) == []
 
 
+def test_a_model_that_is_no_router_is_sent_as_before_whatever_was_kept_or_named(caplog):
+    """The choice and the metadata's `model_id` are used only where the
+    outlet's record is a router's, and a turn without one keeps nothing."""
+    f = _filter(Events())
+    meta = {"chat_id": "chat-1", "message_id": "msg-2", "model_id": "gw.model-c"}
+    with caplog.at_level(logging.DEBUG, logger=mf.log.name):
+        assert _turn_models(_record("gw.model-a"), f=f) == ["gw.model-a"]
+        assert f._router_choices == {}
+        f._router_choices[("user-1", "chat-1", "msg-2")] = ("gw.model-b", "")
+        assert _turn_models(_record("gw.model-a"), f=f) == ["gw.model-a", "gw.model-a"]
+        assert f._router_choices == {}  # taken out all the same
+        for record in (None, {}, {"id": "my-router"}, {"owned_by": "Router"}, {"owned_by": ["router"]}, "router",
+                       {"id": "my-router", "owned_by": "openai", "router": True}):  # fmt: skip
+            f._router_choices[("user-1", "chat-1", "msg-2")] = ("gw.model-b", "")
+            assert _sent_models("gw.model-a", model=record, metadata=dict(meta)) == ["gw.model-a"]
+        assert _sent_models("gw.model-a", metadata=dict(meta)) == ["gw.model-a"]  # a caller that hands no record
+    assert _lines(caplog) == []
+
+
 def test_the_record_at_the_inlet_is_read_only_where_it_is_the_chosen_models():
     """The base model decides the lane. A record that is not the chosen
     model's says nothing of it, and the id alone is judged."""
@@ -1105,6 +1124,22 @@ def test_a_turn_without_a_chat_id_is_kept_under_an_empty_one_and_a_turn_run_agai
     assert f._router_choice(USER, {"chat_id": "", "message_id": "msg-1"}, ROUTER) == ("gw.model-a", None)
 
 
+def test_a_user_without_an_id_keeps_nothing_and_is_given_nothing():
+    """Two people the filter cannot name would share what was kept."""
+    meta = {"chat_id": "chat-1", "message_id": "msg-2", "selected_model_id": "gw.model-a"}
+    for user in ({"id": ""}, {"id": None}, {}):
+        f = _filter(Events())
+        f._keep_router_choice(user, dict(meta), None)
+        assert f._router_choices == {}
+        f._router_choices[("", "chat-1", "msg-2")] = ("gw.model-b", "")
+        assert f._router_choice(user, {"chat_id": "chat-1", "message_id": "msg-2"}, ROUTER) is None
+
+
+def test_the_guide_gives_the_number_of_choices_kept():
+    doc = (ROOT / "docs" / "METERING.md").read_text(encoding="utf-8")
+    assert mf.ROUTER_CHOICES_KEPT == 4096 and f"up to {mf.ROUTER_CHOICES_KEPT:,} turns" in doc
+
+
 @pytest.mark.parametrize("half", ["inlet", "outlet", "both"])
 def test_a_fault_in_the_keeping_reaches_neither_hook(half, monkeypatch, caplog):
     """Each half has its own catch: the inlet still returns the body and the
@@ -1219,6 +1254,16 @@ def test_the_outlet_takes_the_model_record_by_the_name_open_webui_gives_it():
     assert "__model__" in inspect.signature(mf.Filter.outlet).parameters
     # the inlet: the chosen model's record and the choice, for a router (above)
     assert {"__model__", "__metadata__"} <= set(inspect.signature(mf.Filter.inlet).parameters)
+
+
+def test_the_hooks_take_what_they_read_by_the_names_open_webui_gives():
+    """Open WebUI passes a filter the parameters its signature names: the
+    outlet reads the record and the metadata, the inlet the metadata (the
+    choice, for a router)."""
+    import inspect
+
+    assert {"__model__", "__metadata__"} <= set(inspect.signature(mf.Filter.outlet).parameters)
+    assert "__metadata__" in inspect.signature(mf.Filter.inlet).parameters
 
 
 def test_nothing_is_sent_without_a_bus():
