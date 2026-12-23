@@ -98,11 +98,16 @@ def test_override_row_beats_published(monkeypatch):
 
 
 def test_idempotency_key_preference():
-    assert debit._idempotency_key({"response_id": "chatcmpl-abc"}) == "resp#chatcmpl-abc"
-    assert debit._idempotency_key({"chat_id": "c1", "message_id": "m1"}) == "msg#c1#m1"
-    assert debit._idempotency_key({"estimate_key": "h123"}) == "est#h123"
-    # response id wins over message ids
-    assert debit._idempotency_key({"response_id": "r", "chat_id": "c", "message_id": "m"}) == "resp#r"
+    def key(**ids):
+        return debit._idempotency_key({"sub": "u", "ts": 7, **ids}, 10, 2)
+
+    everything = {"response_id": "r", "chat_id": "c", "message_id": "m", "estimate_key": "h", "event_id": "e"}
+    # a response id names one model call; any other name goes with the counts
+    assert key(**everything) == "resp#r"
+    assert key(**{**everything, "response_id": ""}) == "msg#c#m#10#2"
+    assert key(**{**everything, "response_id": "", "chat_id": ""}) == "est#h#10#2"
+    assert key(message_id="m", event_id="e") == "evt#e#10#2"
+    assert key(message_id="m") == "ts#u#7#10#2"
 
 
 def test_month_window():
@@ -359,13 +364,86 @@ def test_idempotency_row_of_a_response_id_is_the_key_alone_and_is_in_no_index(ta
 @pytest.mark.parametrize("ids, idem_pk", [
     ({"chat_id": "c1", "message_id": "m1"}, "IDEM#msg#c1#m1#1000#100"),
     ({"estimate_key": "h1"}, "IDEM#est#h1#1000#100"),
+    ({"event_id": "e1"}, "IDEM#evt#e1#1000#100"),
     ({}, f"IDEM#ts#alice#{TS}#1000#100"),
 ])
 def test_idempotency_row_of_any_other_key_holds_the_token_counts(table, ids, idem_pk):
     debit.handler(_usage(response_id="", **ids), None)
     assert [k for k in table.rows if k[0].startswith("IDEM#")] == [(idem_pk, "IDEM")]
-    # the ledger row keeps the key it had
-    assert table.rows[table.ledger()[0]]["idem"]["S"] == idem_pk.removeprefix("IDEM#").removesuffix("#1000#100")
+    # the ledger row is named by the same key, so two debits are never one row
+    # there, nor one row to the rollup, which counts an `idem` once
+    (ledger_key,) = table.ledger()
+    key = idem_pk.removeprefix("IDEM#")
+    assert ledger_key[1] == f"{TS}#{key}" and table.rows[ledger_key]["idem"]["S"] == key
+
+
+NO_IDS = {"response_id": "", "chat_id": "", "message_id": ""}
+
+
+def _two_open_estimates(table):
+    table.open_estimate("first", "alice", created_at=TS - 10, usd="0.02")
+    table.open_estimate("second", "alice", created_at=TS - 5, usd="0.03")
+    table.rows[COUNTER] = {"pk": {"S": COUNTER[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0.05"}}
+
+
+@pytest.mark.parametrize("ids", [
+    NO_IDS,
+    {**NO_IDS, "message_id": "m1"},                      # an API reply: Open WebUI makes up a message id
+    {**NO_IDS, "chat_id": "c1", "message_id": "m1"},     # a continued reply, before 0.12.5
+    {**NO_IDS, "estimate_key": "h1"},
+])
+def test_two_answers_in_one_second_with_other_counts_are_two_debits(table, ids):
+    """The ledger row was named by time and key without the counts: the second
+    answer met the first one's row and was dropped as its duplicate."""
+    _two_open_estimates(table)
+    one, two = _usage(**ids), _usage(input_tokens=1100, output_tokens=900, **ids)
+
+    debit.handler(one, None)
+    debit.handler(two, None)
+
+    assert len(table.ledger()) == 2
+    assert len({table.rows[k]["idem"]["S"] for k in table.ledger()}) == 2
+    c = table.counter()
+    assert c["req_count"] == 2 and c["est_usd"] == pytest.approx(0.0)
+    assert c["used_usd"] == pytest.approx(USD + 1100 * 2.2e-06 + 900 * 1.1e-05)
+    assert [table.rows[(f"EST#{e}", "EST")]["state"]["S"] for e in ("first", "second")] == ["SETTLED"] * 2
+    assert "DuplicateSettles" not in table.metrics
+
+    before = copy.deepcopy(table.rows)  # each of the two, delivered again, is still one debit
+    debit.handler(two, None)
+    debit.handler(one, None)
+    assert table.rows == before and table.metrics.count("DuplicateSettles") == 2
+
+
+def test_two_answers_in_one_second_that_differ_only_in_what_a_cache_held_are_two_debits(table):
+    """The counts of the key are the event's, not what is left after the cache."""
+    debit.handler(_usage(input_tokens=1000, cached_tokens=200, **NO_IDS), None)
+    debit.handler(_usage(input_tokens=1100, cached_tokens=300, **NO_IDS), None)
+    assert len(table.ledger()) == 2 and table.counter()["req_count"] == 2
+
+
+def test_two_answers_in_one_second_with_equal_counts_are_told_apart_by_the_event_id(table):
+    _two_open_estimates(table)
+
+    debit.handler(_usage(event_id="e1", **NO_IDS), None)
+    debit.handler(_usage(event_id="e2", **NO_IDS), None)
+
+    c = table.counter()
+    assert len(table.ledger()) == 2 and c["req_count"] == 2
+    assert c["used_usd"] == pytest.approx(2 * USD) and c["est_usd"] == pytest.approx(0.0)
+
+    before = copy.deepcopy(table.rows)  # with another time too: the id is the event's name
+    debit.handler(_usage(event_id="e1", **NO_IDS), None)
+    debit.handler(_usage(event_id="e2", ts=TS + 90000, **NO_IDS), None)
+    assert table.rows == before and table.metrics.count("DuplicateSettles") == 2
+
+
+def test_two_answers_in_one_second_with_equal_counts_and_no_event_id_are_one_debit(table):
+    """An event of a filter before 1.7.0: nothing tells the second answer from
+    a redelivery of the first, and a redelivery must not be charged."""
+    debit.handler(_usage(**NO_IDS), None)
+    debit.handler(_usage(**NO_IDS), None)
+    assert len(table.ledger()) == 1 and table.metrics.count("DuplicateSettles") == 1
 
 
 def test_redelivery_of_a_message_keyed_event_with_another_ts_is_one_debit(table):
