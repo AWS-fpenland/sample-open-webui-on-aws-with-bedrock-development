@@ -158,6 +158,7 @@ class _FakeTable:
         self.conflicts = 0  # transactions to cancel for a concurrent write
         self.conflict_at = []  # each key: one transaction cancelled for a concurrent write to that row
         self.transactions = []  # every transaction sent, written or not
+        self.index_behind = set()  # pks the estimates index still shows as OPEN
         self.between = []  # each is called once, after a settle's reads and before its write
         for r in pricing:
             self.put(r)
@@ -196,7 +197,8 @@ class _FakeTable:
         assert kw["IndexName"] == "estimates"
         self.queries += 1
         v = kw["ExpressionAttributeValues"]
-        part = sorted((r for r in self.rows.values() if r.get("state") == v[":open"]),
+        part = sorted((r for r in self.rows.values()
+                       if r.get("state") == v[":open"] or r["pk"]["S"] in self.index_behind),
                       key=lambda r: int(r["created_at"]["N"]))
         start = 0
         if kw.get("ExclusiveStartKey"):
@@ -496,8 +498,8 @@ def test_estimate_settled_by_another_writer_between_lookup_and_write(table, monk
     table.rows[COUNTER] = {"pk": {"S": COUNTER[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0"}}
     real = debit._find_open_estimate
 
-    def raced(sub, model):
-        est = real(sub, model)
+    def raced(*args):
+        est = real(*args)
         table.rows[("EST#mine", "EST")]["state"] = {"S": "REFUNDED"}  # the sweeper got there first
         return est
 
@@ -1046,9 +1048,11 @@ def test_a_ledger_row_without_its_record_fails_the_invocation_and_charges_nothin
         if estimate:
             table.open_estimate("e", "alice", created_at=TS - 10)
             before = copy.deepcopy(table.rows)
+        sent = len(table.transactions)
         with pytest.raises(ClientError):
             debit.handler(_usage(**SUM, **FIRST), None)
         assert table.rows == before
+        assert len(table.transactions) == sent + 1  # the estimate was not refused: no other is tried
 
 
 def test_message_sum_cancelled_by_a_concurrent_write_raises_and_the_retry_settles_whole(table):
@@ -1172,6 +1176,155 @@ def test_message_sums_estimate_of_the_events_month_is_one_counter_update(table):
     (tx,) = table.transactions
     (update,) = _counter_updates(tx)
     assert "est_usd" in update["UpdateExpression"] and table.counter()["est_usd"] == pytest.approx(0.0)
+
+
+# ── Two answers of one user and model settled at once ────────────────────────
+# Both read the same oldest estimate. The second is refused it, and looks for
+# another before it settles without one. Each path: a plain key, a message sum.
+
+ONE, TWO = {"input_tokens": 1000, "output_tokens": 100}, {"input_tokens": 1100, "output_tokens": 900}
+BOTH_PATHS = pytest.mark.parametrize("one, two", [
+    ({"response_id": "resp-1", **ONE}, {"response_id": "resp-2", **TWO}),
+    ({**SUM, **ONE}, {**SUM, "message_id": "m2", **TWO}),
+], ids=["plain key", "message sum"])
+
+
+def _states(table):
+    return {k[0].removeprefix("EST#"): r["state"]["S"] for k, r in table.rows.items() if k[1] == "EST"}
+
+
+def _closed_by_another(table, *names):
+    """Before each of the next writes the sweeper closes one estimate."""
+    for name in names:
+        table.between.append(lambda name=name: table.rows[(f"EST#{name}", "EST")].update(state={"S": "REFUNDED"}))
+
+
+@BOTH_PATHS
+@pytest.mark.parametrize("behind", [False, True], ids=["index current", "index behind"])
+def test_two_answers_settled_at_once_each_take_an_estimate(table, one, two, behind):
+    _two_open_estimates(table)
+    table.rows[("EST#first", "EST")].update(lane={"S": "mantle"}, billing_group={"S": "g-first"})
+    table.rows[("EST#second", "EST")].update(lane={"S": "runtime"}, billing_group={"S": "g-second"})
+    if behind:
+        table.index_behind.add("EST#first")
+    table.between.append(lambda: debit.handler(_usage(**two), None))
+
+    debit.handler(_usage(**one), None)
+
+    assert _states(table) == {"first": "SETTLED", "second": "SETTLED"}
+    c = table.counter()
+    assert c["est_usd"] == pytest.approx(0.0) and c["req_count"] == 2
+    assert c["used_usd"] == pytest.approx(_usd(1000, 100) + _usd(1100, 900))
+    # each row says what its own estimate said
+    assert {(int(r["tokens_in"]["N"]), r["lane"]["S"], r["billing_group"]["S"])
+            for r in map(table.rows.get, table.ledger())} == {(1100, "mantle", "g-first"), (1000, "runtime", "g-second")}
+    assert len(table.transactions) == 3 and "DuplicateSettles" not in table.metrics
+
+
+@BOTH_PATHS
+def test_one_answer_delivered_twice_at_once_is_one_debit_and_takes_one_estimate(table, one, two):
+    _two_open_estimates(table)
+    table.between.append(lambda: debit.handler(_usage(**one), None))
+
+    debit.handler(_usage(**one), None)
+
+    assert _states(table) == {"first": "SETTLED", "second": "OPEN"}
+    c = table.counter()
+    assert len(table.ledger()) == 1 and c["req_count"] == 1 and table.metrics.count("DuplicateSettles") == 1
+    assert c["used_usd"] == pytest.approx(_usd(1000, 100)) and c["est_usd"] == pytest.approx(0.03)
+
+
+@BOTH_PATHS
+def test_one_answer_delivered_again_while_it_looks_for_another_estimate_is_one_debit(table, one, two):
+    """The first write is refused for the estimate, the second for the debit
+    that landed since: a duplicate, not a failed invocation."""
+    _two_open_estimates(table)
+    _closed_by_another(table, "first")
+    table.between.append(lambda: debit.handler(_usage(**one), None))
+
+    debit.handler(_usage(**one), None)
+
+    assert _states(table) == {"first": "REFUNDED", "second": "SETTLED"}
+    assert len(table.ledger()) == 1 and table.counter()["req_count"] == 1
+    assert table.metrics.count("DuplicateSettles") == 1
+
+
+@BOTH_PATHS
+def test_the_estimate_taken_in_the_second_round_comes_off_its_own_month(table, one, two):
+    _june_holds(table, window="2026-06")
+    table.open_estimate("next", "alice", created_at=JULY_1 + 5, usd="0.03", window="2026-07")
+    table.rows[JULY] = {"pk": {"S": JULY[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0.03"}}
+    _closed_by_another(table, "late")
+    june = copy.deepcopy(table.rows[JUNE])
+
+    debit.handler(_usage(ts=ENDED, **one), None)
+
+    assert table.rows[JUNE] == june and _states(table) == {"late": "REFUNDED", "next": "SETTLED"}
+    assert _numbers(table, JULY)["est_usd"] == pytest.approx(0.0)
+
+
+@BOTH_PATHS
+def test_the_rounds_for_an_estimate_end_and_the_charge_lands_without_one(table, caplog, one, two):
+    names = [f"e{i}" for i in range(6)]
+    for i, name in enumerate(names):
+        table.open_estimate(name, "alice", created_at=TS - 50 + i, usd="0.01")
+    table.rows[COUNTER] = {"pk": {"S": COUNTER[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0.01"}}
+    table.rows[("EST#e4", "EST")]["lane"] = {"S": "mantle"}
+    _closed_by_another(table, *names[:5])
+
+    with caplog.at_level(logging.WARNING):
+        debit.handler(_usage(**one), None)
+
+    assert table.queries == 5 and len(table.transactions) == 6
+    assert _states(table) == {**dict.fromkeys(names[:5], "REFUNDED"), "e5": "OPEN"}  # left to the sweeper
+    c = table.counter()
+    assert c["used_usd"] == pytest.approx(_usd(1000, 100)) and c["est_usd"] == 0.01 and c["req_count"] == 1
+    assert table.rows[table.ledger()[0]]["lane"] == {"S": "mantle"}  # as the last estimate read said
+    assert "5 estimates raced" in caplog.text
+
+
+def test_an_event_of_a_marked_subject_whose_estimate_was_closed_first_is_spend(table):
+    """An admission's estimate was found: a model call stands behind the event."""
+    table.put({"pk": {"S": "POLICY#USER#alice"}, "sk": {"S": "POLICY"}, "synthetic": {"BOOL": True}})
+    table.open_estimate("mine", "alice", created_at=TS - 10)
+    _closed_by_another(table, "mine")
+
+    debit.handler(_usage(source="CANARY"), None)
+
+    row = table.rows[table.ledger()[0]]
+    assert "synthetic" not in row and float(row["usd"]["N"]) == USD
+    assert table.counter()["used_usd"] == pytest.approx(USD)
+
+
+def test_a_second_lookup_that_fails_leaves_the_charge_without_an_estimate(table, monkeypatch):
+    _two_open_estimates(table)
+    _closed_by_another(table, "first")
+    real, calls = table.query, []
+
+    def query(**kw):
+        calls.append(kw)
+        if len(calls) == 2:
+            raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, "Query")
+        return real(**kw)
+
+    monkeypatch.setattr(table, "query", query)
+    debit.handler(_usage(), None)
+
+    assert len(calls) == 2 and _states(table) == {"first": "REFUNDED", "second": "OPEN"}
+    c = table.counter()
+    assert c["used_usd"] == pytest.approx(USD) and c["est_usd"] == pytest.approx(0.05) and c["req_count"] == 1
+
+
+def test_an_unpriced_row_shows_the_estimate_that_was_taken(table):
+    for name, at, usd in (("first", TS - 10, "0.02"), ("second", TS - 5, "0")):
+        table.open_estimate(name, "alice", created_at=at, usd=usd, model="vendor.no-price")
+    _closed_by_another(table, "first")
+
+    debit.handler(_usage(model="vendor.no-price"), None)
+
+    row = table.rows[table.ledger()[0]]
+    assert _states(table)["second"] == "SETTLED"
+    assert row["unpriced"] == {"BOOL": True} and "usd_estimate" not in row  # not the refused one's 0.02
 
 
 # ── cache reads and cache writes at their own rates ─────────────────────────
