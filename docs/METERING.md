@@ -737,12 +737,24 @@ charge.
 Estimate matching uses the oldest OPEN estimate for the same subject and
 canonical model. All OPEN estimates share one index partition, so the lookup
 reads it page by page until it finds a match or the partition ends, for at most
-`ESTIMATE_LOOKUP_MAX_PAGES` pages (default 10, about 1 MB each). When that
+`ESTIMATE_LOOKUP_MAX_PAGES` pages a lookup (default 10, about 1 MB each). When that
 bound stops a lookup, `EstimateLookupTruncated` is emitted, the usage still
 lands, and the reservation waits for the sweeper (which refunds it, or in
 `settle` mode debits it in addition to the usage). Concurrent requests can
 associate an event with the wrong same-model estimate even though the actual
 usage still lands once.
+
+Two events of one user and model that settle at the same moment can read the
+same estimate. One closes it; the other is refused and looks for the next
+oldest OPEN estimate, so each event normally takes one. An event tries at most
+five estimates. If other writers closed all five first (the debit function
+logs a warning), or a lookup finds no other, the usage is charged without an
+estimate. One reservation of that user can then be left on the counter until
+the sweeper closes it, 15 to 20 minutes after its admission: refunded by
+default, so the budget is held too high only until then, or in `settle` mode
+debited in addition to the usage. Where the sweeper or a reset closed the
+estimate first, the event can take the one of a request still under way; that
+request's own event is then charged without one.
 
 A model with no price row settles at $0 and is flagged unpriced. A price read
 that fails is different: it is not cached, the invocation fails, and after the
