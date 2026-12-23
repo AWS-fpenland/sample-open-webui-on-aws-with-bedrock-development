@@ -2292,6 +2292,12 @@ added stays on the client, read by no task. The next deploy then stops on
 two secrets, neither written by the function (below). The tasks use the
 older one, so the one to delete is the newer.
 
+A deployment that skipped the inference target's hand-over release, had this
+release fail at the gateway stack and then deployed the hand-over release
+stops on two secrets as well. Its tasks must be replaced before the newer is deleted: follow
+"What skipping it gives" in the
+[upgrade runbook](UPGRADE_RUNBOOK.md#the-inference-targets-hand-over).
+
 A change of `appClientSecretSerial` that fails for a cause that is still
 there can fail a second time when CloudFormation rolls the Auth stack back,
 because the rollback asks the function for a value under the earlier number.
