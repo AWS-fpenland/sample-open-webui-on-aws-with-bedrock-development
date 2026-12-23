@@ -18,15 +18,16 @@ admitted in. When that is not the month of the usage event (a reply that ends
 after a month's last midnight), the transaction holds two counter updates: the
 event's month gets the charge, the estimate's month loses the estimate.
 The idempotency row (IDEM#<key> / IDEM) does not hold the event time, so a
-redelivery of the same usage with another time is still one debit. For a key
-that is not a provider response id it also holds the token counts (_settle).
+redelivery of the same usage with another time is still one debit. A key that
+is not a provider response id ends with the token counts (_idempotency_key).
 The transaction makes the idempotency guard and the counter increment atomic:
 a crash between them cannot drop or double-apply a debit. Group rollups are
 NOT in the transaction (hot-partition risk) — the rollup Lambda builds them
 from this table's DynamoDB Stream.
 
 Idempotency key preference (design §4.1): provider response id →
-(chat_id, message_id) → caller-supplied estimate key.
+(chat_id, message_id) → caller-supplied estimate key → the id the filter gave
+the event (`event_id`, filter 1.7.0 and later) → subject and event time.
 
 An event whose `usage_scope` is "message" carries the sum of every model call
 made under its message id, not one call's counts. It is settled against a
@@ -181,14 +182,30 @@ def _estimate_window(est: dict, default: str) -> str:
     return default
 
 
-def _idempotency_key(d: dict) -> str:
+def _idempotency_key(d: dict, tin: int, tout: int) -> str:
+    """What names one debit: in the idempotency row, in the ledger row's sort
+    key and as that row's `idem`, by which the rollup counts a row once.
+
+    A provider response id names one model call, so it is the whole key. Any
+    other name can be shared by two calls (a reply continued on the same
+    message runs a new call under the same message id; two calls with no ids
+    can end in one second), so the event's token counts are part of the key:
+    the same event again is one debit, an event with other counts is a debit
+    of its own.
+    """
     if d.get("response_id"):
         return f"resp#{d['response_id']}"
     if d.get("chat_id") and d.get("message_id"):
-        return f"msg#{d['chat_id']}#{d['message_id']}"
-    if d.get("estimate_key"):
-        return f"est#{d['estimate_key']}"
-    return f"ts#{d.get('sub','?')}#{d.get('ts', int(time.time()))}"
+        name = f"msg#{d['chat_id']}#{d['message_id']}"
+    elif d.get("estimate_key"):
+        name = f"est#{d['estimate_key']}"
+    elif d.get("event_id"):
+        # made by the filter once per event: a send tried again, a redelivery
+        # and a logged drop sent again all carry it
+        name = f"evt#{d['event_id']}"
+    else:
+        name = f"ts#{d.get('sub','?')}#{d.get('ts', int(time.time()))}"
+    return f"{name}#{tin}#{tout}"
 
 
 def _metric(name: str, value: float = 1, unit: str = "Count", dims: dict | None = None):
@@ -439,7 +456,7 @@ def _charge(
     # this debit: each debit of a record raises one of them.
     key = (
         f"sum#{record['digest']}#{record['now']['tokens_in']}#{record['now']['tokens_out']}"
-        if record else _idempotency_key(detail)
+        if record else _idempotency_key(detail, tin, tout)
     )
     day = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d")
     billing_group = _billing_group(detail.get("groups") or [])
@@ -573,15 +590,9 @@ def _charge(
     }
     # Idempotency is a row of its own, without the event time: the ledger's
     # sort key starts with that time, so it cannot tell a redelivery that
-    # carries another time from a new debit. A provider response id names one
-    # model call, so it is the whole key. Any other key (message ids, estimate
-    # key, sub + time) can be shared by two calls — a reply continued on the
-    # same message runs a new call under the same message id — so the row also
-    # carries the event's token counts: the same event again is one debit, an
-    # event with other counts is a debit of its own. The row has no sub, state
-    # or w attribute, so no index and no ledger read ever sees it.
-    idem_pk = f"IDEM#{key}" if key.startswith("resp#") else f"IDEM#{key}#{tin}#{tout}"
-    idem_key = {"pk": {"S": idem_pk}, "sk": {"S": "IDEM"}}
+    # carries another time from a new debit. The row has no sub, state or w
+    # attribute, so no index and no ledger read ever sees it.
+    idem_key = {"pk": {"S": f"IDEM#{key}"}, "sk": {"S": "IDEM"}}
     idem_put = {
         "Put": {
             "TableName": TABLE,
@@ -594,8 +605,9 @@ def _charge(
             "ConditionExpression": "attribute_not_exists(pk)",
         }
     }
-    # The ledger put keeps its own condition: a row settled before the
-    # idempotency row existed still refuses a redelivery with the same time.
+    # The ledger put keeps its own condition: a row settled under a response id
+    # before the idempotency row existed still refuses a redelivery with the
+    # same time. (Under any other key such a row was named without the counts.)
     ledger_put = {
         "Put": {
             "TableName": TABLE,
@@ -720,8 +732,8 @@ def _charge(
                 raise
         else:
             # Two distinct condition failures:
-            #  (a) the idempotency row (or, for a debit older than that row, the
-            #      ledger row) exists → duplicate event (EventBridge at-least-once,
+            #  (a) the idempotency row (or, for a debit of a response id older
+            #      than that row, the ledger row) exists → duplicate event (EventBridge at-least-once,
             #      or a redrive of the queue) — done, nothing is written;
             #  (b) the matched estimate was concurrently swept/settled → retry once
             #      WITHOUT the estimate branch (the actual still must land).
@@ -735,9 +747,9 @@ def _charge(
                 log.info(f"duplicate settle skipped for {key}")
                 _metric("DuplicateSettles")
                 if settled and any(settled.get(a) != ledger_item[a] for a in ("tokens_in", "tokens_out")):
-                    # same response id (or same key in the same second), other
-                    # usage: not a redelivery of what was settled. Still one debit
-                    # (the first), but visible to the operator.
+                    # same response id, other usage: not a redelivery of what
+                    # was settled. Still one debit (the first), but visible to
+                    # the operator. Any other key holds the counts.
                     log.warning(f"duplicate settle for {key} carries different token counts; first debit kept")
                     _metric("DuplicateSettleMismatch")
                 return True
