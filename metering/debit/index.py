@@ -18,15 +18,16 @@ admitted in. When that is not the month of the usage event (a reply that ends
 after a month's last midnight), the transaction holds two counter updates: the
 event's month gets the charge, the estimate's month loses the estimate.
 The idempotency row (IDEM#<key> / IDEM) does not hold the event time, so a
-redelivery of the same usage with another time is still one debit. For a key
-that is not a provider response id it also holds the token counts (_settle).
+redelivery of the same usage with another time is still one debit. A key that
+is not a provider response id ends with the token counts (_idempotency_key).
 The transaction makes the idempotency guard and the counter increment atomic:
 a crash between them cannot drop or double-apply a debit. Group rollups are
 NOT in the transaction (hot-partition risk) — the rollup Lambda builds them
 from this table's DynamoDB Stream.
 
 Idempotency key preference (design §4.1): provider response id →
-(chat_id, message_id) → caller-supplied estimate key.
+(chat_id, message_id) → caller-supplied estimate key → the id the filter gave
+the event (`event_id`, filter 1.7.0 and later) → subject and event time.
 
 An event whose `usage_scope` is "message" carries the sum of every model call
 made under its message id, not one call's counts. It is settled against a
@@ -131,13 +132,20 @@ def _catalog_entry(model: str) -> dict:
 # ── Open-estimate lookup ─────────────────────────────────────────────────────
 # The estimates index is keyed by state, so every user's OPEN estimate shares
 # one partition and the filter on (sub, model) runs after each page is read.
-# Pages are followed until a match or the end of the partition; the bound keeps
-# one settle inside the function timeout when the partition is very large.
+# Pages are followed until a match or the end of the partition; the bound, per
+# lookup, keeps a settle inside the function timeout when the partition is very
+# large. A timeout before the write leaves nothing written: the event is retried.
 _ESTIMATE_MAX_PAGES = max(1, int(os.environ.get("ESTIMATE_LOOKUP_MAX_PAGES", "10")))
+# Estimates one settle tries to close. Each lost round means another writer (a
+# settlement of the same user and model, the sweeper, a reset) closed the one
+# it had read; after the last the charge is written without an estimate.
+_ESTIMATE_MAX_ROUNDS = 5
 
 
-def _find_open_estimate(sub: str, model: str) -> dict | None:
-    """Oldest OPEN estimate of (sub, model), or None."""
+def _find_open_estimate(sub: str, model: str, refused: set) -> dict | None:
+    """Oldest OPEN estimate of (sub, model) whose pk is not in `refused`, or
+    None. The index is eventually consistent: an estimate that a transaction
+    has just found closed can still be in it as OPEN."""
     kwargs = {
         "TableName": TABLE,
         "IndexName": "estimates",
@@ -153,9 +161,9 @@ def _find_open_estimate(sub: str, model: str) -> dict | None:
     }
     for _ in range(_ESTIMATE_MAX_PAGES):
         page = ddb.query(**kwargs)
-        items = page.get("Items", [])
-        if items:
-            return items[0]
+        for item in page.get("Items", []):
+            if item["pk"]["S"] not in refused:
+                return item
         last = page.get("LastEvaluatedKey")
         if not last:
             return None
@@ -181,14 +189,30 @@ def _estimate_window(est: dict, default: str) -> str:
     return default
 
 
-def _idempotency_key(d: dict) -> str:
+def _idempotency_key(d: dict, tin: int, tout: int) -> str:
+    """What names one debit: in the idempotency row, in the ledger row's sort
+    key and as that row's `idem`, by which the rollup counts a row once.
+
+    A provider response id names one model call, so it is the whole key. Any
+    other name can be shared by two calls (a reply continued on the same
+    message runs a new call under the same message id; two calls with no ids
+    can end in one second), so the event's token counts are part of the key:
+    the same event again is one debit, an event with other counts is a debit
+    of its own.
+    """
     if d.get("response_id"):
         return f"resp#{d['response_id']}"
     if d.get("chat_id") and d.get("message_id"):
-        return f"msg#{d['chat_id']}#{d['message_id']}"
-    if d.get("estimate_key"):
-        return f"est#{d['estimate_key']}"
-    return f"ts#{d.get('sub','?')}#{d.get('ts', int(time.time()))}"
+        name = f"msg#{d['chat_id']}#{d['message_id']}"
+    elif d.get("estimate_key"):
+        name = f"est#{d['estimate_key']}"
+    elif d.get("event_id"):
+        # made by the filter once per event: a send tried again, a redelivery
+        # and a logged drop sent again all carry it
+        name = f"evt#{d['event_id']}"
+    else:
+        name = f"ts#{d.get('sub','?')}#{d.get('ts', int(time.time()))}"
+    return f"{name}#{tin}#{tout}"
 
 
 def _metric(name: str, value: float = 1, unit: str = "Count", dims: dict | None = None):
@@ -374,6 +398,73 @@ def _cache_rate(entry: dict, direction: str, res_in, **where):
     return res, res.matched_direction == "input"
 
 
+def _counter_and_estimate_updates(
+    sub: str, window: str, ts: int, usd: float, tin: int, tout: int, est: dict | None
+) -> list:
+    """The transaction's updates of the user's counters and, where the settle
+    takes an estimate, of that estimate: always the last item.
+
+    Counter model: total-in-force = used_usd + est_usd. Settlement moves the
+    matched estimate out of est_usd and the actual into used_usd. The w stamp
+    projects the counter into the by-window GSI (admin console reads, D4).
+    The actual goes to the month of the event; the estimate comes off the
+    counter the interceptor added it to, the month of its admission. They
+    are one counter except for a reply that ends in the month after its
+    request, or an event of a month's first minutes matched to an estimate
+    of the month before: then the estimate's counter has an update of its
+    own in the transaction, and the event's counter's est_usd, which never
+    held this estimate, is not written."""
+    expr = "ADD used_usd :d, used_in :i, used_out :o, req_count :one SET updated_at = :now, w = :w"
+    values = {
+        ":d": {"N": str(round(usd, 8))},
+        ":i": {"N": str(tin)},
+        ":o": {"N": str(tout)},
+        ":one": {"N": "1"},
+        ":now": {"N": str(ts)},
+        ":w": {"S": window},
+    }
+
+    def counter(month: str, expression: str, vals: dict) -> dict:
+        return {
+            "Update": {
+                "TableName": TABLE,
+                "Key": {"pk": {"S": f"USE#{sub}#{month}"}, "sk": {"S": "COUNTER"}},
+                "UpdateExpression": expression,
+                "ExpressionAttributeValues": vals,
+            }
+        }
+
+    if not est:
+        return [counter(window, expr, values)]
+    est_window = _estimate_window(est, window)
+    less = "est_usd = if_not_exists(est_usd, :zero) - :e"
+    less_values = {":e": {"N": str(float(est.get("usd", {}).get("N", "0")))}, ":zero": {"N": "0"}}
+    if est_window == window:
+        updates = [counter(window, f"{expr}, {less}", {**values, **less_values})]
+    else:
+        updates = [
+            counter(window, expr, values),
+            counter(est_window, f"SET {less}, updated_at = :now, w = :w",
+                    {**less_values, ":now": {"N": str(ts)}, ":w": {"S": est_window}}),
+        ]
+    updates.append(
+        {
+            "Update": {
+                "TableName": TABLE,
+                "Key": {"pk": est["pk"], "sk": {"S": "EST"}},
+                "UpdateExpression": "SET #s = :settled",
+                "ConditionExpression": "#s = :open",
+                "ExpressionAttributeNames": {"#s": "state"},
+                "ExpressionAttributeValues": {
+                    ":settled": {"S": "SETTLED"},
+                    ":open": {"S": "OPEN"},
+                },
+            }
+        }
+    )
+    return updates
+
+
 def _charge(
     detail: dict, tin: int, tout: int, tcached: int, twritten: int, record: dict | None = None
 ) -> bool:
@@ -418,7 +509,7 @@ def _charge(
         used.append(res_write)
     unpriced = any(res.per_token() is None for res in used)
     tplain = tin - tcached - twritten
-    usd = 0.0 if unpriced else round(
+    usd_list = 0.0 if unpriced else round(
         tplain * rin + tcached * (rread or 0) + twritten * (rwrite or 0) + tout * rout, 8)
     # pricing source drives the ledger's price_source (override|aws-published|unpriced)
     price_source = "unpriced" if unpriced else (
@@ -439,68 +530,17 @@ def _charge(
     # this debit: each debit of a record raises one of them.
     key = (
         f"sum#{record['digest']}#{record['now']['tokens_in']}#{record['now']['tokens_out']}"
-        if record else _idempotency_key(detail)
+        if record else _idempotency_key(detail, tin, tout)
     )
     day = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d")
-    billing_group = _billing_group(detail.get("groups") or [])
-    counter_key = {"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}}
-
-    # Settle consumes the caller's OPEN admission estimate. The interceptor's
-    # estimate key is made at random for each admission, and the app-tier
-    # capture never sees it, so matching is by CONTENT, not key: the
-    # oldest OPEN estimate for the same (sub, model), found by a filtered GSI
-    # query paged to its first match (_find_open_estimate). The matched estimate is ALSO the authoritative
-    # source for the gateway-observed lane and the fallback price of unpriced
-    # models — the app-tier filter can't see either, so we look it up first and
-    # let it fill those in below.
-    est_usd = 0.0
-    est_used = False
-    est_pk = None
-    est_lane = None
-    est_group = None
-    est_window = window
-    try:
-        est = _find_open_estimate(sub, model)
-        if est:
-            est_pk = est["pk"]["S"]
-            est_usd = float(est.get("usd", {}).get("N", "0"))
-            est_lane = est.get("lane", {}).get("S") or None
-            est_group = est.get("billing_group", {}).get("S") or None
-            est_window = _estimate_window(est, window)
-            est_used = True
-    except ClientError as e:
-        log.warning(f"estimate lookup failed for {key}: {e}")
-
-    # An event of the capture canary settles like any other (the idempotency
-    # row, the ledger row, the counter's requests and tokens) and is not
-    # spend: no dollars on the counter or as the row's `usd`, which every sum
-    # of dollars reads; the row is marked `synthetic` and keeps what the
-    # tokens would cost as `usd_list`. An event that closes an admission's
-    # estimate is never one: a request the gateway admitted stands behind it.
-    synthetic = not est_used and _is_synthetic(detail)
-    usd_list = usd
-    if synthetic:
-        usd = 0.0
-
-    # Lane precedence: authoritative gateway estimate → filter-emitted → unknown.
-    lane = est_lane or detail.get("lane") or "unknown"
-    # billing_group: prefer the estimate's (interceptor resolved it from the JWT
-    # at request time), fall back to the group precedence over the event's groups.
-    if est_group:
-        billing_group = est_group
-
-    # An unpriced model settles at $0 (no mantle SKU — design M3), which reads as
-    # "free" in the console. Carry the interceptor's fallback estimate so the UI
-    # can show "unpriced (~$X est.)" instead of a bare $0, and flag it explicitly.
+    # `billing_group`, `lane` and `usd` depend on the estimate: set in each round below.
     ledger_item = {
         "pk": {"S": f"LEDGER#{day}"},
         "sk": {"S": f"{ts}#{key}"},
         "idem": {"S": key},
         "sub": {"S": sub},
-        "billing_group": {"S": billing_group},
         "groups": {"SS": list(set((detail.get("groups") or ["unassigned"])))},
         "model": {"S": model},
-        "lane": {"S": lane},
         "tier": {"S": tier},
         "tokens_in": {"N": str(tin)},
         "tokens_out": {"N": str(tout)},
@@ -511,7 +551,6 @@ def _charge(
         "price_map_version": {"S": price_version},
         "price_source": {"S": price_source},
         "routing": {"S": routing},
-        "usd": {"N": str(usd)},
         "unpriced": {"BOOL": bool(unpriced)},
         "state": {"S": "SETTLED"},
         "source": {"S": detail.get("source", "FILTER")},
@@ -543,45 +582,11 @@ def _charge(
         ledger_item["usage_scope"] = {"S": SCOPE_MESSAGE}
         ledger_item["sum_in"] = {"N": str(record["now"]["tokens_in"])}
         ledger_item["sum_out"] = {"N": str(record["now"]["tokens_out"])}
-    if synthetic:
-        # for the reconciler, the rollup and the console: not spend, and not
-        # on the bill (never summed; `usd` above is 0)
-        ledger_item["synthetic"] = {"BOOL": True}
-        ledger_item["usd_list"] = {"N": str(usd_list)}
-    if unpriced and est_used and est_usd > 0:
-        # non-authoritative gateway estimate, for display only (never summed into used_usd)
-        ledger_item["usd_estimate"] = {"N": str(round(est_usd, 8))}
-
-    # Counter model: total-in-force = used_usd + est_usd. Settlement moves the
-    # matched estimate out of est_usd and the actual into used_usd. The w stamp
-    # projects the counter into the by-window GSI (admin console reads, D4).
-    # The actual goes to the month of the event; the estimate comes off the
-    # counter the interceptor added it to, the month of its admission. They
-    # are one counter except for a reply that ends in the month after its
-    # request, or an event of a month's first minutes matched to an estimate
-    # of the month before: then the estimate's counter has an update of its
-    # own in the transaction, and the event's counter's est_usd, which never
-    # held this estimate, is not written.
-    est_elsewhere = est_used and est_window != window
-    values = {
-        ":d": {"N": str(round(usd, 8))},
-        ":i": {"N": str(tin)},
-        ":o": {"N": str(tout)},
-        ":one": {"N": "1"},
-        ":now": {"N": str(ts)},
-        ":w": {"S": window},
-    }
     # Idempotency is a row of its own, without the event time: the ledger's
     # sort key starts with that time, so it cannot tell a redelivery that
-    # carries another time from a new debit. A provider response id names one
-    # model call, so it is the whole key. Any other key (message ids, estimate
-    # key, sub + time) can be shared by two calls — a reply continued on the
-    # same message runs a new call under the same message id — so the row also
-    # carries the event's token counts: the same event again is one debit, an
-    # event with other counts is a debit of its own. The row has no sub, state
-    # or w attribute, so no index and no ledger read ever sees it.
-    idem_pk = f"IDEM#{key}" if key.startswith("resp#") else f"IDEM#{key}#{tin}#{tout}"
-    idem_key = {"pk": {"S": idem_pk}, "sk": {"S": "IDEM"}}
+    # carries another time from a new debit. The row has no sub, state or w
+    # attribute, so no index and no ledger read ever sees it.
+    idem_key = {"pk": {"S": f"IDEM#{key}"}, "sk": {"S": "IDEM"}}
     idem_put = {
         "Put": {
             "TableName": TABLE,
@@ -594,8 +599,9 @@ def _charge(
             "ConditionExpression": "attribute_not_exists(pk)",
         }
     }
-    # The ledger put keeps its own condition: a row settled before the
-    # idempotency row existed still refuses a redelivery with the same time.
+    # The ledger put keeps its own condition: a row settled under a response id
+    # before the idempotency row existed still refuses a redelivery with the
+    # same time. (Under any other key such a row was named without the counts.)
     ledger_put = {
         "Put": {
             "TableName": TABLE,
@@ -603,22 +609,6 @@ def _charge(
             "ConditionExpression": "attribute_not_exists(pk)",
         }
     }
-
-    def _counter_update(with_estimate: bool) -> dict:
-        expr = "ADD used_usd :d, used_in :i, used_out :o, req_count :one SET updated_at = :now, w = :w"
-        vals = dict(values)
-        if with_estimate:
-            expr += ", est_usd = if_not_exists(est_usd, :zero) - :e"
-            vals[":e"] = {"N": str(est_usd)}
-            vals[":zero"] = {"N": "0"}
-        return {
-            "Update": {
-                "TableName": TABLE,
-                "Key": counter_key,
-                "UpdateExpression": expr,
-                "ExpressionAttributeValues": vals,
-            }
-        }
 
     if record:
         # In place of the idempotency row: the record moves to the sums after
@@ -655,94 +645,103 @@ def _charge(
             }
         }
 
-    tx = [idem_put, ledger_put, _counter_update(est_used and not est_elsewhere)]
-    if est_elsewhere:
-        tx.append(
-            {
-                "Update": {
-                    "TableName": TABLE,
-                    "Key": {"pk": {"S": f"USE#{sub}#{est_window}"}, "sk": {"S": "COUNTER"}},
-                    "UpdateExpression": "SET est_usd = if_not_exists(est_usd, :zero) - :e, updated_at = :now, w = :w",
-                    "ExpressionAttributeValues": {
-                        ":e": {"N": str(est_usd)},
-                        ":zero": {"N": "0"},
-                        ":now": {"N": str(ts)},
-                        ":w": {"S": est_window},
-                    },
-                }
-            }
-        )
-    if est_used and est_pk:
-        tx.append(
-            {
-                "Update": {
-                    "TableName": TABLE,
-                    "Key": {"pk": {"S": est_pk}, "sk": {"S": "EST"}},
-                    "UpdateExpression": "SET #s = :settled",
-                    "ConditionExpression": "#s = :open",
-                    "ExpressionAttributeNames": {"#s": "state"},
-                    "ExpressionAttributeValues": {
-                        ":settled": {"S": "SETTLED"},
-                        ":open": {"S": "OPEN"},
-                    },
-                }
-            }
-        )
-    try:
-        ddb.transact_write_items(TransactItems=tx)
-    except ClientError as e:
-        if "TransactionCanceled" not in str(e) and "ConditionalCheckFailed" not in str(e):
-            raise
-        codes = [r.get("Code") for r in e.response.get("CancellationReasons") or []]
-        if codes and "ConditionalCheckFailed" not in codes:
-            # cancelled by a concurrent write or throttling, not by one of our
-            # conditions: nothing was read wrong, so let the retry settle it whole
-            raise
-        if record:
-            # Either the record moved (another event of the message was settled
-            # since the read: the caller reads again) or the matched estimate
-            # was swept or settled (the charge still lands, without it).
-            def _record_moved() -> bool:
-                item = ddb.get_item(TableName=TABLE, Key=record["key"], ConsistentRead=True).get("Item")
-                return _record_counts(item) != record["seen"]
-
-            if _record_moved():
-                return False
-            if not est_used:
-                raise  # the record stands and there is no estimate: not a condition this code set
-            log.info(f"estimate raced for {key}; settling without estimate consumption")
+    # Settle consumes the caller's OPEN admission estimate. The interceptor's
+    # estimate key is made at random for each admission, and the app-tier
+    # capture never sees it, so matching is by CONTENT, not key: the
+    # oldest OPEN estimate for the same (sub, model), found by a filtered GSI
+    # query paged to its first match (_find_open_estimate). Two settles at once
+    # can read the same one: the transaction of the second is refused, and it
+    # looks for another before it settles without one, so that each of two
+    # answers takes one estimate off the counter.
+    refused = set()  # pks of the estimates another writer closed first
+    known = None  # the estimate last read, taken or not
+    for attempt in range(_ESTIMATE_MAX_ROUNDS + 1):
+        est = None
+        if attempt < _ESTIMATE_MAX_ROUNDS:
             try:
-                ddb.transact_write_items(TransactItems=[idem_put, ledger_put, _counter_update(False)])
-            except ClientError as e2:
-                reasons = [r.get("Code") for r in e2.response.get("CancellationReasons") or []]
-                if "ConditionalCheckFailed" in reasons and _record_moved():
-                    return False
-                raise
+                est = _find_open_estimate(sub, model, refused)
+            except ClientError as e:
+                log.warning(f"estimate lookup failed for {key}: {e}")
         else:
-            # Two distinct condition failures:
-            #  (a) the idempotency row (or, for a debit older than that row, the
-            #      ledger row) exists → duplicate event (EventBridge at-least-once,
-            #      or a redrive of the queue) — done, nothing is written;
-            #  (b) the matched estimate was concurrently swept/settled → retry once
-            #      WITHOUT the estimate branch (the actual still must land).
-            idem = ddb.get_item(TableName=TABLE, Key=idem_key, ConsistentRead=True).get("Item")
-            settled_key = (
-                {"pk": idem["ledger_pk"], "sk": idem["ledger_sk"]} if idem
-                else {"pk": ledger_item["pk"], "sk": ledger_item["sk"]}
-            )
-            settled = ddb.get_item(TableName=TABLE, Key=settled_key, ConsistentRead=True).get("Item")
-            if idem or settled:
-                log.info(f"duplicate settle skipped for {key}")
-                _metric("DuplicateSettles")
-                if settled and any(settled.get(a) != ledger_item[a] for a in ("tokens_in", "tokens_out")):
-                    # same response id (or same key in the same second), other
-                    # usage: not a redelivery of what was settled. Still one debit
-                    # (the first), but visible to the operator.
-                    log.warning(f"duplicate settle for {key} carries different token counts; first debit kept")
-                    _metric("DuplicateSettleMismatch")
-                return True
-            log.info(f"estimate raced for {key}; settling without estimate consumption")
-            ddb.transact_write_items(TransactItems=[idem_put, ledger_put, _counter_update(False)])
+            log.warning(f"{attempt} estimates raced for {key}; settling without estimate consumption")
+        known = est or known
+
+        # The estimate is ALSO the authoritative source for the gateway-observed
+        # lane and the billing group (the interceptor resolved it from the JWT at
+        # request time), and the fallback price of unpriced models: the app-tier
+        # filter can't see them. Where every estimate read was closed first, the
+        # last of them still says so: it is of the same user and model.
+        lane = (known or {}).get("lane", {}).get("S") or detail.get("lane") or "unknown"
+        billing_group = (
+            (known or {}).get("billing_group", {}).get("S") or _billing_group(detail.get("groups") or []))
+        # An event of the capture canary settles like any other (the idempotency
+        # row, the ledger row, the counter's requests and tokens) and is not
+        # spend: no dollars on the counter or as the row's `usd`, which every sum
+        # of dollars reads; the row is marked `synthetic` and keeps what the
+        # tokens would cost as `usd_list`. An event that finds an admission's
+        # estimate is never one: a request the gateway admitted stands behind it.
+        synthetic = known is None and _is_synthetic(detail)
+        usd = 0.0 if synthetic else usd_list
+        ledger_item.update(lane={"S": lane}, billing_group={"S": billing_group}, usd={"N": str(usd)})
+        if synthetic:
+            # for the reconciler, the rollup and the console: not spend, and not
+            # on the bill (never summed; `usd` above is 0)
+            ledger_item["synthetic"] = {"BOOL": True}
+            ledger_item["usd_list"] = {"N": str(usd_list)}
+        # An unpriced model settles at $0 (no mantle SKU — design M3), which reads as
+        # "free" in the console. Carry the interceptor's fallback estimate so the UI
+        # can show "unpriced (~$X est.)" instead of a bare $0, and flag it explicitly.
+        # Non-authoritative, for display only (never summed into used_usd).
+        ledger_item.pop("usd_estimate", None)  # of the round before
+        known_usd = float((known or {}).get("usd", {}).get("N", "0"))
+        if unpriced and known_usd > 0:
+            ledger_item["usd_estimate"] = {"N": str(round(known_usd, 8))}
+
+        tx = [idem_put, ledger_put, *_counter_and_estimate_updates(sub, window, ts, usd, tin, tout, est)]
+        try:
+            ddb.transact_write_items(TransactItems=tx)
+            break
+        except ClientError as e:
+            if "TransactionCanceled" not in str(e) and "ConditionalCheckFailed" not in str(e):
+                raise
+            codes = [r.get("Code") for r in e.response.get("CancellationReasons") or []]
+            if codes and "ConditionalCheckFailed" not in codes:
+                # cancelled by a concurrent write or throttling, not by one of our
+                # conditions: nothing was read wrong, so let the retry settle it whole
+                raise
+            # First whether this usage is still to be charged as computed; only
+            # then the estimate: an event delivered twice at once takes one.
+            if record:
+                # another event of the message was settled since the read: the
+                # caller reads again
+                item = ddb.get_item(TableName=TABLE, Key=record["key"], ConsistentRead=True).get("Item")
+                if _record_counts(item) != record["seen"]:
+                    return False
+            else:
+                # the idempotency row (or, for a debit of a response id older
+                # than that row, the ledger row) exists → duplicate event
+                # (EventBridge at-least-once, or a redrive of the queue): done,
+                # nothing is written
+                idem = ddb.get_item(TableName=TABLE, Key=idem_key, ConsistentRead=True).get("Item")
+                settled_key = (
+                    {"pk": idem["ledger_pk"], "sk": idem["ledger_sk"]} if idem
+                    else {"pk": ledger_item["pk"], "sk": ledger_item["sk"]}
+                )
+                settled = ddb.get_item(TableName=TABLE, Key=settled_key, ConsistentRead=True).get("Item")
+                if idem or settled:
+                    log.info(f"duplicate settle skipped for {key}")
+                    _metric("DuplicateSettles")
+                    if settled and any(settled.get(a) != ledger_item[a] for a in ("tokens_in", "tokens_out")):
+                        # same response id, other usage: not a redelivery of what
+                        # was settled. Still one debit (the first), but visible to
+                        # the operator. Any other key holds the counts.
+                        log.warning(f"duplicate settle for {key} carries different token counts; first debit kept")
+                        _metric("DuplicateSettleMismatch")
+                    return True
+            if not est or (codes and codes[-1] != "ConditionalCheckFailed"):
+                raise  # not the estimate (the last item): not a condition this code set
+            log.info(f"estimate raced for {key}; looking for another")
+            refused.add(est["pk"]["S"])
 
     if synthetic:
         log.info(

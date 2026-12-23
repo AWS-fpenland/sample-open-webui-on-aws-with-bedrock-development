@@ -9,6 +9,7 @@ import importlib.util
 import json
 import logging
 import pathlib
+import re
 import subprocess
 import sys
 import threading
@@ -218,6 +219,7 @@ def test_the_whole_event():
     assert out["chat_id"] == "chat-1"  # the body goes on unchanged
     (detail,) = events.calls[0]
     assert before <= detail.pop("ts") <= int(time.time())
+    assert re.fullmatch(r"[0-9a-f]{32}", detail.pop("event_id"))
     assert detail == {
         "sub": "sub-abc",
         "user_id": "user-1",
@@ -234,6 +236,15 @@ def test_the_whole_event():
         "usage_scope": "message",
         "source": "FILTER",
     }
+
+
+def test_each_reply_has_an_event_id_of_its_own():
+    events = Events()
+    f = _filter(events)
+    for _ in range(2):  # the same body: ids and counts alike, as two API replies can be
+        _run_outlet(f, _body(OPENAI))
+    ids = [detail["event_id"] for call in events.calls for detail in call]
+    assert len(ids) == 2 and len(set(ids)) == 2
 
 
 # What Open WebUI stores on the message (utils/response.py merge_usage, read at
@@ -478,7 +489,7 @@ def test_a_workspace_model_is_sent_under_its_base_model_and_named_beside_it(base
     assert (detail["model"], detail["workspace_model"]) == (base, "my-assistant")
     # but for that one name it is the event of the base model picked itself
     assert "workspace_model" not in plain
-    assert {k: v for k, v in detail.items() if k != "workspace_model"} == plain | {"ts": detail["ts"]}
+    assert {k: v for k, v in detail.items() if k != "workspace_model"} == plain | {k: detail[k] for k in ("ts", "event_id")}
     assert _lines(caplog) == []
 
 
@@ -1093,7 +1104,7 @@ def test_a_fault_while_the_choice_is_taken_out_leaves_the_routers_id_and_relabel
 def test_the_two_places_that_name_the_filters_version_agree():
     source = (ROOT / "pipe" / "metering_filter.py").read_text(encoding="utf-8")
     assert [line for line in source.splitlines() if line.startswith("version: ")] == [f"version: {mf.__filter_version__}"]
-    assert mf.__filter_version__ == "1.6.0"
+    assert mf.__filter_version__ == "1.7.0"
 
 
 def test_the_hooks_take_what_they_read_by_the_names_open_webui_gives():
@@ -1397,6 +1408,7 @@ def test_an_event_still_refused_is_logged_whole_on_one_line(caplog):
     assert set(drop["detail"]) == {
         "sub", "user_id", "groups", "model", "lane", "chat_id", "message_id", "response_id",
         "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "usage_scope", "source", "ts",
+        "event_id",
     }  # fmt: skip
     for private in ("THE PROMPT TEXT", "THE REPLY TEXT", "person@example.com", "A Person", "must not carry"):
         assert private not in line
