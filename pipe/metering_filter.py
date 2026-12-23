@@ -4,7 +4,7 @@
 title: Usage Metering
 id: metering
 description: Captures per-message token usage to the metering EventBridge bus and shows soft-quota warnings. Part of the opt-in metering module (docs/METERING.md); enforcement lives at the gateway, not here.
-version: 1.6.0
+version: 1.7.0
 license: MIT-0
 """
 
@@ -25,6 +25,9 @@ license: MIT-0
 #     on one line (DROP_MARKER, then JSON) that docs/METERING.md shows how to
 #     send again. The line holds ids, group names, the model and token counts:
 #     no prompt, no reply, no email address.
+#     Each event has an id of its own (`event_id`), made once, so every send of
+#     it carries the same one. It is what tells two replies apart that have no
+#     chat id (a call to the API, the playground) and end in the same second.
 #     The counts are Open WebUI's sums over the model calls (`input_tokens`,
 #     `output_tokens`), not the last call's (`prompt_tokens`,
 #     `completion_tokens`), and `usage_scope` says what they sum: every call
@@ -72,7 +75,7 @@ license: MIT-0
 # Failure contract: metering must never break chat. Every code path swallows
 # its own exceptions and logs one line.
 
-__filter_version__ = "1.6.0"
+__filter_version__ = "1.7.0"
 
 import asyncio
 import json
@@ -82,6 +85,7 @@ import random
 import re
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 log = logging.getLogger(__name__)
@@ -646,6 +650,7 @@ class Filter:
                     "cached_tokens": read,
                     "cache_write_tokens": written,
                     "source": "FILTER",
+                    "event_id": uuid.uuid4().hex,
                     "ts": int(time.time()),
                 }
                 if detail["input_tokens"] == 0 and detail["output_tokens"] == 0:

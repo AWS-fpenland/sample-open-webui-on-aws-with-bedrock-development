@@ -495,9 +495,10 @@ METERING_USAGE_DROP {"attempts":4,"detail":{...},"reason":"InternalFailure"}
 `detail` is the event's detail as it was sent: the user's subject and Open
 WebUI ids, group names, the model, for a workspace model its id
 (`workspace_model`, a name its maker chose), the chat, message and response ids, the
-token counts, their `usage_scope` and the event time. It holds no prompt, no reply and no email
-address. `reason` is an error code or class name, never a message; `Backlog`
-means 200 sends were already waiting, `Deadline` that a send waited for
+token counts, their `usage_scope`, the event time and, from filter 1.7.0, the
+event's own id (`event_id`, a random value the filter makes once per event).
+It holds no prompt, no reply and no email address.
+`reason` is an error code or class name, never a message; `Backlog` means 200 sends were already waiting, `Deadline` that a send waited for
 a worker thread until after its deadline, and `Cancelled` that the server
 stopped during the retry (the last call may have been accepted). There is no queue
 between the filter and the bus: a task killed without a clean stop inside
@@ -654,15 +655,28 @@ The debit Lambda prices the event and attempts one DynamoDB transaction that:
 For an event that is not a `message` sum, provider response ID is the
 preferred idempotency input. The idempotency row does not hold the event time, so a second delivery of the same usage is one
 debit even when it carries another time; it expires with its ledger row. A
-response ID is the whole key. Any other key (chat and message ID, estimate key,
-or subject and event time) is extended with the event's input and output token
-counts, because two model calls can share it: a reply continued on the same
-message is a second call under the same message ID, and it is a debit of its
-own that consumes its own estimate. Duplicates are counted (`DuplicateSettles`)
-and write nothing; a duplicate response ID whose token counts differ from the
+response ID is the whole key. Any other key is extended with the event's input
+and output token counts, because two model calls can share it: a reply
+continued on the same message is a second call under the same message ID, and
+it is a debit of its own that consumes its own estimate. Those keys are, in
+order: chat and message ID; estimate key; the event's own id (`event_id`, sent
+by filter 1.7.0 and later); subject and event time. The filter makes the event
+id once, so a send it tries again, a second delivery and a dropped event you
+send again all carry the same one, and two replies with no chat ID that end in
+one second are two debits even with equal counts. The ledger row carries the
+same key. Deploy the debit function before the filter, as a deployment of all
+stacks does: a debit function from before `event_id` settles such an event by
+its time, and a redelivery after the upgrade would be charged again.
+
+A reply has no chat ID when it was not asked for in a chat: a call to Open
+WebUI's `/api/chat/completions` with no `chat_id` and, read at v0.14.3, the
+playground's Chat and Completions pages and the title a note is given on
+request.
+
+Duplicates are counted (`DuplicateSettles`) and write nothing; a duplicate response ID whose token counts differ from the
 settled row is also counted in `DuplicateSettleMismatch`, and the first debit
 stands. A debit settled before the idempotency row existed is recognised only
-when its redelivery carries the same event time.
+when it has a response ID and its redelivery carries the same event time.
 
 That is how an event is settled whose `usage_scope` is `turn` or absent, or
 that has no chat ID or no message ID: an event from Open WebUI before 0.12.5,
@@ -1750,7 +1764,10 @@ REPLAY
 Running it twice, or for a line whose event had arrived after all, changes
 nothing: the debit function settles one event once (`DuplicateSettles` counts
 the rest), and the event time in `detail` is the one the first send carried,
-so the ledger row lands on that day. A line of filter 1.2.0 or later carries its
+so the ledger row lands on that day. A line of filter 1.7.0 or later also
+carries the `event_id` of the first send; leave it as it is, since it is what
+makes the second send of a reply with no chat ID the same event.
+A line of filter 1.2.0 or later carries its
 `usage_scope` and is settled as the event would have been (a line of 1.3.0
 with its cache writes, [priced as such](#how-each-token-count-is-priced)): a `message` sum
 whose message has since been continued and settled is already inside that
@@ -2055,7 +2072,9 @@ canaries, the seeder and the filter.
   of index pages.
 - Two usage events with one response ID are one debit, the first, even when
   their token counts differ (`DuplicateSettleMismatch`). Without a response ID,
-  two events with the same key and the same token counts are one debit. Neither
+  two events with the same key and the same token counts are one debit. With a
+  filter before 1.7.0 that includes two replies of one person that have no
+  chat ID, end in the same second and have equal counts. Neither
   holds for a `message` sum, which is charged for what it adds to its record.
 - What a usage event holds depends on the Open WebUI release
   ([What the usage of a message holds](#what-the-usage-of-a-message-holds)):
