@@ -1,5 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
+import { createHash, createPublicKey, KeyObject } from 'node:crypto';
 import * as cdk from 'aws-cdk-lib';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
@@ -34,7 +35,16 @@ export interface AppEdgeOptions {
    * Nothing is created for it here: no function, no role, no statement.
    */
   edgeViewerRequestArn?: unknown;
+  /**
+   * `signedHealthPublicKey` in deploy.config.json: the public half, in PEM, of a key pair
+   * of the operator's own. `/health` then answers only a request with a
+   * CloudFront signature made with the private half, past the viewer-request function above.
+   */
+  signedHealthPublicKey?: unknown;
 }
+
+/** The one path a signed request may ask for: the check the load balancer makes of each task. */
+export const SIGNED_HEALTH_PATH = '/health';
 
 export interface AppEdge {
   /** For the distribution's default behavior. */
@@ -44,6 +54,12 @@ export interface AppEdge {
    * function when one is named, otherwise undefined (no association).
    */
   edgeLambdas?: cloudfront.EdgeLambda[];
+  /**
+   * For a behavior of its own on SIGNED_HEALTH_PATH: the key group whose
+   * signature a request must carry, when a public key is given; otherwise
+   * undefined (no such behavior).
+   */
+  signedHealthKeyGroup?: cloudfront.IKeyGroup;
   /** For the distribution itself. */
   distribution: Pick<cloudfront.DistributionProps, 'enableLogging' | 'logBucket' | 'logFilePrefix' | 'webAclId'>;
   /**
@@ -57,8 +73,9 @@ export interface AppEdge {
 
 /**
  * What the application's distribution carries at the edge: response headers,
- * an access log, a TLS floor and, when asked for, a web ACL and a
- * viewer-request function of the operator's.
+ * an access log, a TLS floor and, when asked for, a web ACL, a
+ * viewer-request function of the operator's and a key that may sign requests
+ * for the application's health.
  */
 export function appEdge(stack: cdk.Stack, options: AppEdgeOptions): AppEdge {
   // Standard logging writes through the bucket's ACL (the log-delivery
@@ -93,6 +110,7 @@ export function appEdge(stack: cdk.Stack, options: AppEdgeOptions): AppEdge {
     // CONTENT_SECURITY_POLICY setting).
     responseHeadersPolicy: cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
     edgeLambdas: edgeViewerRequest(stack, options.edgeViewerRequestArn),
+    signedHealthKeyGroup: signedHealthKeyGroup(stack, options.signedHealthPublicKey),
     // TLS 1.2 and 1.3 with forward-secret AEAD ciphers only. Stated, so that
     // the floor is this file's and not a default of the CDK version in use.
     minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
@@ -121,6 +139,53 @@ function edgeViewerRequest(stack: cdk.Stack, arn: unknown): cloudfront.EdgeLambd
     eventType: cloudfront.LambdaEdgeEventType.VIEWER_REQUEST,
     functionVersion: lambda.Version.fromVersionArn(stack, 'EdgeViewerRequest', arn),
   }];
+}
+
+function signedHealthKeyGroup(stack: cdk.Stack, given: unknown): cloudfront.IKeyGroup | undefined {
+  if (given === undefined) return undefined;
+  const encodedKey = cloudFrontPublicKey(given);
+  // CloudFront does not change the key of a public key that exists, so the
+  // logical id follows the key: another key is another resource, added to
+  // the group before the earlier one is deleted. The Region is in both names,
+  // which CDK makes of the construct's path alone: CloudFront's are one set
+  // for the whole account, and the same stack may stand in two Regions.
+  const id = createHash('sha256').update(`${stack.region} ${encodedKey}`).digest('hex').slice(0, 8);
+  const publicKey = new cloudfront.PublicKey(stack, `SignedHealthKey${id}`, {
+    encodedKey,
+    comment: `Verifies the signed requests for ${SIGNED_HEALTH_PATH}`,
+  });
+  new cdk.CfnOutput(stack, 'SignedHealthKeyPairId', {
+    value: publicKey.publicKeyId,
+    description: `Key-Pair-Id of a signed URL for ${SIGNED_HEALTH_PATH}`,
+  });
+  return new cloudfront.KeyGroup(stack, 'SignedHealthKeyGroup', {
+    keyGroupName: `${stack.stackName}-signed-health-${stack.region}`,
+    items: [publicKey],
+    comment: `May sign requests for ${SIGNED_HEALTH_PATH}`,
+  });
+}
+
+/** The key as CloudFront takes it: RSA 2048 or ECDSA P-256, a public key in PEM. */
+function cloudFrontPublicKey(given: unknown): string {
+  // What was given is not repeated in the error: it may be a private key.
+  const refusal = 'signedHealthPublicKey must be one public key in PEM (-----BEGIN PUBLIC KEY-----), '
+    + 'RSA of 2048 bits or ECDSA on P-256, and never the private key. Give it in deploy.config.json, '
+    + 'with \\n for each line end: the CDK CLI keeps only the first line of a -c value.';
+  // createPublicKey would also read a private key and derive the public one.
+  if (typeof given !== 'string' || !/^-----BEGIN PUBLIC KEY-----\s[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----\s*$/.test(given)) {
+    throw new Error(refusal);
+  }
+  let key: KeyObject;
+  try {
+    key = createPublicKey(given);
+  } catch {
+    throw new Error(refusal);
+  }
+  const details = key.asymmetricKeyDetails;
+  const rsa2048 = key.asymmetricKeyType === 'rsa' && details?.modulusLength === 2048;
+  const p256 = key.asymmetricKeyType === 'ec' && details?.namedCurve === 'prime256v1';
+  if (!rsa2048 && !p256) throw new Error(refusal);
+  return key.export({ type: 'spki', format: 'pem' }) as string;
 }
 
 function webAclArn(stack: cdk.Stack, options: AppEdgeOptions): string | undefined {
