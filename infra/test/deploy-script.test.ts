@@ -45,6 +45,13 @@ case "$*" in
       denied)  echo "An error occurred (AccessDeniedException) when calling the GetParameter operation" >&2; exit 254;;
       *)       echo "$STUB_BOOTSTRAP";;
     esac;;
+  # The stack of exclusions from VPC Block Public Access: its status.
+  *"cloudformation describe-stacks"*NetworkExclusions*)
+    case "\${STUB_EXCLUSIONS_STACK:-missing}" in
+      missing) echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id X does not exist" >&2; exit 254;;
+      denied)  echo "An error occurred (AccessDenied) when calling the DescribeStacks operation" >&2; exit 254;;
+      *)       echo "$STUB_EXCLUSIONS_STACK";;
+    esac;;
   # The image the Compute stack has: read only when its template has the service stopped.
   *"cloudformation describe-stacks"*AppImageUri*)
     [ "\${STUB_DEPLOYED_IMAGE:-}" = denied ] && { echo "An error occurred (AccessDenied) when calling the DescribeStacks operation" >&2; exit 254; }
@@ -1773,6 +1780,182 @@ describe('deploy.sh reads VPC Block Public Access before it makes anything', () 
     const app = fs.readFileSync(path.join(REPO, 'infra', 'bin', 'app.ts'), 'utf-8');
     expect(app).toContain('new NetworkStack(app, `${prefix}Network`');
     expect(app).not.toMatch(/networkStack\.addDependency/);
+  });
+
+  describe('with vpcBlockPublicAccessExclusions on', () => {
+    const optedIn = { ...saved, vpcBlockPublicAccessExclusions: 'on' };
+    const stackReads = (r: Run) => r.calls.filter((c) => c.includes('describe-stacks') && c.includes('NetworkExclusions'));
+    const GOES_ON = 'OpenWebUI-NetworkExclusions excludes the load balancer\'s private subnets';
+
+    test('block-ingress and nothing deployed yet: goes on, in one run, and makes no exclusion itself', () => {
+      const r = run({ config: optedIn, extraEnv: { STUB_VPC_BPA: 'block-ingress' } });
+      expect(r.status).toBe(0);
+      expect(r.out).toContain(GOES_ON);
+      expect(r.out).toContain('With them OpenWebUI-NetworkExclusions, before OpenWebUI-Compute');
+      expect(deploys(r)).toHaveLength(1);
+      expect(deploys(r)[0]).toContain('--all');
+      expect(r.calls.filter((c) => c.includes('create-vpc-block-public-access-exclusion'))).toEqual([]);
+      // With no network stack there is no stack of exclusions to look for.
+      expect(stackReads(r)).toEqual([]);
+      // The setting stays in the file for the next deploy.
+      expect(r.config.vpcBlockPublicAccessExclusions).toBe('on');
+    });
+
+    test.each(['missing', 'ROLLBACK_COMPLETE', 'ROLLBACK_FAILED', 'REVIEW_IN_PROGRESS'])('block-ingress, the network is there and the stack of exclusions is not (%s): goes on', (stack) => {
+      const r = run({ config: optedIn, extraEnv: { ...on, STUB_EXCLUSIONS_STACK: stack } });
+      expect(r.status).toBe(0);
+      expect(r.out).toContain(GOES_ON);
+      expect(stackReads(r)).toHaveLength(1);
+      expect(deploys(r)).toHaveLength(1);
+    });
+
+    test('a later deploy, with the stack and its exclusions there: goes on because the subnets are excluded', () => {
+      const r = run({ config: optedIn, extraEnv: { ...on, STUB_EXCLUSIONS_STACK: 'CREATE_COMPLETE', STUB_EXCLUSIONS: BOTH.join('\n') } });
+      expect(r.status).toBe(0);
+      expect(r.out).toContain(`Each private subnet of the deployment's VPC ${VPC} is excluded from it`);
+      expect(r.out).not.toContain(GOES_ON);
+      expect(deploys(r)).toHaveLength(1);
+    });
+
+    test('the stack is there and an exclusion was deleted: stops, because the stack does not make it again', () => {
+      const r = run({ config: optedIn, extraEnv: { ...on, STUB_EXCLUSIONS_STACK: 'CREATE_COMPLETE', STUB_EXCLUSIONS: BOTH[0] } });
+      expect(r.status).toBe(1);
+      expect(deploys(r)).toEqual([]);
+      expect(r.out).toContain('OpenWebUI-NetworkExclusions is there already: it does not make again');
+      expect(r.out).toContain(`--subnet-id ${SUBNETS[1]} --internet-gateway-exclusion-mode`);
+    });
+
+    test('whether the stack is there cannot be read: stops and names the action', () => {
+      const r = run({ config: optedIn, extraEnv: { ...on, STUB_EXCLUSIONS_STACK: 'denied' } });
+      expect(r.status).toBe(1);
+      expect(deploys(r)).toEqual([]);
+      expect(r.out).toContain('(cloudformation:DescribeStacks)');
+    });
+
+    test.each([
+      ['both subnets', BOTH.join('\n')],
+      ['one subnet', BOTH[0]],
+      ['a subnet, still being made', exclusion(EXCLUSION, SUBNETS[1], 'create-in-progress')],
+      ['the VPC', exclusion(EXCLUSION, VPC)],
+    ])('exclusions made by hand (%s) and no stack of them: stops and says to take the key out', (_name, listing) => {
+      const env = { ...on, STUB_EXCLUSIONS: listing };
+      const r = run({ config: optedIn, extraEnv: env });
+      expect(r.status).toBe(1);
+      expect(deploys(r)).toEqual([]);
+      expect(r.out).toContain('Take the key out of the file');
+      const go = run({ config: optedIn, args: ['--ignore-vpc-block-public-access'], extraEnv: env });
+      expect(go.status).toBe(0);
+      expect(deploys(go)).toHaveLength(1);
+    });
+
+    test('block-bidirectional: still stops, with the VPC\'s command, and says the setting is not enough', () => {
+      const r = run({ config: optedIn, extraEnv: { ...on, STUB_VPC_BPA: 'block-bidirectional' } });
+      expect(r.status).toBe(1);
+      expect(deploys(r)).toEqual([]);
+      expect(r.out).toContain('it excludes the private subnets alone, which is not enough under block-bidirectional');
+      expect(r.out).toContain('take the key out of');
+      expect(r.out).toContain(`--vpc-id ${VPC} `);
+    });
+
+    test('an account that may not make exclusions: still stops', () => {
+      const r = run({ config: optedIn, extraEnv: { STUB_VPC_BPA: 'block-ingress', STUB_VPC_BPA_EXCLUSIONS: 'not-allowed' } });
+      expect(r.status).toBe(1);
+      expect(deploys(r)).toEqual([]);
+      expect(r.out).toContain('ExclusionsAllowed: not-allowed');
+    });
+
+    describe('the mode is off', () => {
+      const off = { ...on, STUB_VPC_BPA: 'off' };
+
+      test.each([
+        ['nothing is deployed yet', {}],
+        ['the network is there, with no exclusion', off],
+        ['the stack is there, with its exclusions', { ...off, STUB_EXCLUSIONS_STACK: 'CREATE_COMPLETE', STUB_EXCLUSIONS: BOTH.join('\n') }],
+        ['the stack is there, and exclusions are no longer allowed', { ...off, STUB_EXCLUSIONS_STACK: 'CREATE_COMPLETE', STUB_VPC_BPA_EXCLUSIONS: 'not-allowed' }],
+        ['the VPC cannot be read', { ...off, STUB_VPC: 'denied' }],
+        ['the subnets cannot be read', { ...off, STUB_SUBNETS: 'denied' }],
+        ['the exclusions cannot be read', { ...off, STUB_EXCLUSIONS: 'denied' }],
+        ['the stack cannot be read', { ...off, STUB_EXCLUSIONS_STACK: 'denied', STUB_EXCLUSIONS: BOTH[0] }],
+      ])('%s: the stack of exclusions is part of the deploy', (_name, extraEnv) => {
+        const r = run({ config: optedIn, extraEnv });
+        expect(r.status).toBe(0);
+        expect(r.out).toContain('With them OpenWebUI-NetworkExclusions');
+        expect(deploys(r)).toHaveLength(1);
+      });
+
+      test.each([
+        ['both subnets are excluded by hand', { STUB_EXCLUSIONS: BOTH.join('\n') }, 'Take the key out of the file'],
+        ['one subnet is', { STUB_EXCLUSIONS: BOTH[1] }, 'Take the key out of the file'],
+        ['the VPC is', { STUB_EXCLUSIONS: exclusion(EXCLUSION, VPC) }, 'Take the key out of the file'],
+        ['the account may not make exclusions', { STUB_VPC_BPA_EXCLUSIONS: 'not-allowed' }, 'take the key out'],
+      ])('%s, and there is no stack of them: stops before the stack could fail', (_name, env, says) => {
+        const r = run({ config: optedIn, extraEnv: { ...off, ...env } });
+        expect(r.status).toBe(1);
+        expect(deploys(r)).toEqual([]);
+        expect(r.out).toContain(says);
+        const go = run({ config: optedIn, args: ['--ignore-vpc-block-public-access'], extraEnv: { ...off, ...env } });
+        expect(go.status).toBe(0);
+        // Without the setting none of this is read, and nothing stops.
+        const without = run({ config: saved, extraEnv: { ...off, ...env } });
+        expect(without.status).toBe(0);
+        expect(without.calls.filter((c) => c.includes('describe-vpc-block-public-access-exclusions'))).toEqual([]);
+      });
+    });
+
+    test.each(['denied', 'some-new-mode'])('the mode is not known (%s): goes on, and says what the setting is enough for', (mode) => {
+      const r = run({ config: optedIn, extraEnv: { STUB_VPC_BPA: mode } });
+      expect(r.status).toBe(0);
+      expect(r.out).toContain('which is enough where the mode is block-ingress');
+      expect(r.out).not.toContain('If it is on, OpenWebUI-Compute fails');
+    });
+
+    test.each([
+      ['block-bidirectional', 'allowed', 'take the key out of'],
+      ['block-ingress', 'not-allowed', 'cannot be excluded until'],
+    ])('--network-only under %s, exclusions %s: does not say that the next run excludes the subnets', (mode, allowed, says) => {
+      const r = run({ config: optedIn, args: ['--network-only'], extraEnv: { STUB_VPC_BPA: mode, STUB_VPC_BPA_EXCLUSIONS: allowed } });
+      expect(r.status).toBe(0);
+      expect(r.out).toContain(says);
+      expect(r.out).not.toContain('do not exclude them by hand');
+    });
+
+    test('--network-only: does not ask for exclusions by hand, which the next run\'s stack makes', () => {
+      const r = run({
+        config: optedIn, args: ['--network-only'], extraEnv: { STUB_VPC_BPA: 'block-ingress' },
+        stubOutputs: JSON.stringify({ 'OpenWebUI-Network': { VpcId: VPC, PrivateSubnetIds: SUBNETS.join(',') } }),
+      });
+      expect(r.status).toBe(0);
+      expect(r.out).toContain('do not exclude them by hand');
+      expect(r.out).not.toContain('have each of these private subnets');
+      expect(r.out).not.toContain('With them OpenWebUI-NetworkExclusions');
+    });
+
+    test('a named environment reads its own key, and not the default deployment\'s', () => {
+      const named = { args: ['--environment', 'dev'], stubOutputs: outputs('OpenWebUI-Dev-'), extraEnv: { STUB_VPC_BPA: 'block-ingress' } };
+      const own = run({ ...named, config: { devOpenWebuiImage: DIGEST, devAppHost: HOST, devVpcBlockPublicAccessExclusions: 'on' } });
+      expect(own.status).toBe(0);
+      expect(own.out).toContain('OpenWebUI-Dev-NetworkExclusions excludes');
+      const plain = run({ ...named, config: { devOpenWebuiImage: DIGEST, devAppHost: HOST, vpcBlockPublicAccessExclusions: 'on' } });
+      expect(plain.status).toBe(1);
+      expect(deploys(plain)).toEqual([]);
+    });
+
+    test('off: the stop is the one without the setting, and it names the setting', () => {
+      const r = run({ config: { ...saved, vpcBlockPublicAccessExclusions: 'off' }, extraEnv: on });
+      expect(r.status).toBe(1);
+      expect(deploys(r)).toEqual([]);
+      expect(r.out).not.toContain('vpcBlockPublicAccessExclusions is on');
+      expect(r.out).toContain('"vpcBlockPublicAccessExclusions": "on" in');
+      expect(stackReads(r)).toEqual([]);
+    });
+
+    test.each(['true', 'ON', true, 1])('a value the setting does not take (%p) stops the run at once', (value) => {
+      const r = run({ config: { ...saved, vpcBlockPublicAccessExclusions: value as string }, extraEnv: on });
+      expect(r.status).toBe(1);
+      expect(deploys(r)).toEqual([]);
+      expect(r.out).toContain('must be "on" or "off"');
+      expect(r.out).not.toContain('create-vpc-block-public-access-exclusion');
+    });
   });
 
   test('the guide and the help name the read, the error, both flags and the exclusion', () => {

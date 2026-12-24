@@ -6,13 +6,14 @@ import * as cdk from 'aws-cdk-lib';
 import * as fs from 'fs';
 import * as path from 'path';
 import { NetworkStack } from '../lib/network-stack';
+import { NetworkExclusionsStack } from '../lib/network-exclusions-stack';
 import { DataStack } from '../lib/data-stack';
 import { AuthStack } from '../lib/auth-stack';
 import { GatewayStack } from '../lib/gateway-stack';
 import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
 import { absent, checkedDataSettings } from '../lib/data-settings';
-import { checkedNetworkSettings } from '../lib/network-settings';
+import { checkedNetworkSettings, checkedVpcBlockPublicAccessExclusions } from '../lib/network-settings';
 import { checkDefaultUserRole, checkedGatewaySettings, permittedGroups } from '../lib/gateway-settings';
 import { checkedTerminationProtection, protectStacks } from '../lib/stack-settings';
 import { checkedHealthCheckGraceSeconds, checkedServiceStopped } from '../lib/service-settings';
@@ -218,6 +219,16 @@ const networkStack = new NetworkStack(app, `${prefix}Network`, {
   env,
   natGateways: networkSettings.natGateways,
 });
+
+// Exclusions from VPC Block Public Access for the load balancer's subnets
+// (lib/network-exclusions-stack.ts), for an account where the block is on:
+// `vpcBlockPublicAccessExclusions=on`, this deployment's own like
+// `natGateways`. Off unless asked for, and then the application has no such
+// stack. The Compute stack depends on it, below.
+const networkExclusionsStack = checkedVpcBlockPublicAccessExclusions(getDataSetting('vpcBlockPublicAccessExclusions'))
+  ? new NetworkExclusionsStack(app, `${prefix}NetworkExclusions`, { env, subnets: networkStack.vpc.privateSubnets })
+  : undefined;
+networkExclusionsStack?.addDependency(networkStack);
 
 // Data Stack
 const dataStack = new DataStack(app, `${prefix}Data`, {
@@ -431,6 +442,11 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
 computeStack.addDependency(dataStack);
 computeStack.addDependency(authStack);
 computeStack.addDependency(gatewayStack);
+if (networkExclusionsStack) {
+  // Nothing in the Compute stack reads from it: this line is what has the
+  // exclusions finished before the VPC origin is made.
+  computeStack.addDependency(networkExclusionsStack);
+}
 if (meteringStack) {
   computeStack.addDependency(meteringStack);
 }
