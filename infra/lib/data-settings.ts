@@ -6,6 +6,12 @@
  * not what the setting takes stops the synthesis and names the setting.
  */
 export interface DataSettings {
+  /**
+   * The Aurora PostgreSQL version of the cluster, a minor version of major 17
+   * as Amazon RDS writes it (`17.7`). Why the default is what it is:
+   * lib/data-stack.ts, at the cluster's engine.
+   */
+  auroraEngineVersion: string;
   /** Days Aurora keeps its automated backups (point-in-time restore window). */
   auroraBackupRetentionDays: number;
   /** Days ElastiCache keeps each daily snapshot of the Redis node; 0 takes none. */
@@ -55,6 +61,7 @@ export type RedisAccessControl = typeof REDIS_ACCESS_CONTROL[number];
 export const REDIS_APPLICATION_USER = 'openwebui';
 
 export const DATA_SETTING_DEFAULTS: DataSettings = {
+  auroraEngineVersion: '17.7',
   auroraBackupRetentionDays: 7,
   // 0, and not a day or more: the default has to pass on the update of a
   // deployment that exists. On a replication group that takes no snapshot
@@ -78,6 +85,25 @@ const REDIS_SNAPSHOT_DAYS = { min: 0, max: 35 };
 /** Not given: the next source, or the default, applies. */
 export function absent(value: unknown): boolean {
   return value === undefined || value === null || value === '';
+}
+
+/** The major version the sample runs on: another one is an upgrade of its own, not this setting. */
+export const AURORA_ENGINE_MAJOR = '17';
+
+function engineVersion(value: unknown): string {
+  if (absent(value)) return DATA_SETTING_DEFAULTS.auroraEngineVersion;
+  const takes = `auroraEngineVersion must be an Aurora PostgreSQL ${AURORA_ENGINE_MAJOR} minor version, `
+    + `such as "${DATA_SETTING_DEFAULTS.auroraEngineVersion}"`;
+  // A number has lost its last zero before it is read here: 17.10 is 17.1.
+  if (typeof value === 'number') {
+    throw new Error(`${takes}, got the number ${value}. Write it in quotes: as a number, 17.10 is 17.1.`);
+  }
+  const parts = typeof value === 'string' ? /^([1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.exec(value) : null;
+  if (!parts) throw new Error(`${takes}, got ${JSON.stringify(value)}.`);
+  if (parts[1] !== AURORA_ENGINE_MAJOR) {
+    throw new Error(`${takes}, got ${JSON.stringify(value)}. This setting does not change the major version.`);
+  }
+  return parts[0];
 }
 
 function wholeDays(name: string, value: unknown, range: { min: number; max: number }, fallback: number): number {
@@ -164,6 +190,7 @@ function passwordSerial(value: unknown, control: RedisAccessControl): number {
 }
 
 export function checkedDataSettings(raw: {
+  auroraEngineVersion?: unknown;
   auroraBackupRetentionDays?: unknown;
   redisSnapshotRetentionDays?: unknown;
   redisSnapshotNode?: unknown;
@@ -177,6 +204,7 @@ export function checkedDataSettings(raw: {
   );
   const redisAccessControl = accessControl(raw.redisAccessControl);
   return {
+    auroraEngineVersion: engineVersion(raw.auroraEngineVersion),
     auroraBackupRetentionDays: wholeDays(
       'auroraBackupRetentionDays', raw.auroraBackupRetentionDays, AURORA_BACKUP_DAYS,
       DATA_SETTING_DEFAULTS.auroraBackupRetentionDays,
