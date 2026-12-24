@@ -505,11 +505,47 @@ for when it attaches one (`lambda:GetFunction` and `lambda:EnableReplication*`,
 and `iam:CreateServiceLinkedRole` the first time an account uses Lambda@Edge).
 With the setting, every request from outside goes to your function first,
 and what it answers is what the caller gets: a health or smoke check from
-outside (`/health` included) sees the function's answer unless the function
-lets the request through, and the alarms in this guide keep watching the load
+outside (`/health` included, without the setting of the next section) sees the
+function's answer unless the function lets the request through, and the alarms in this guide keep watching the load
 balancer's targets behind it. To run a new version of the function,
 change the ARN and deploy again; removing the setting removes the function
 from the distribution.
+
+### A health check from outside, past your own function
+
+When a function of yours refuses every request without a session, a check from
+outside cannot tell whether the application still answers. For that one
+question, give a public key as `signedHealthPublicKey` in
+`infra/deploy.config.json` (a deployment made with `--environment` reads
+`devSignedHealthPublicKey` or `prodSignedHealthPublicKey`), its line ends
+written as `\n`:
+
+```json
+{ "signedHealthPublicKey": "-----BEGIN PUBLIC KEY-----\nMIIB...\n-----END PUBLIC KEY-----\n" }
+```
+
+The distribution then serves the path `/health` only to a request that carries
+a CloudFront signature made with the private key, such as a
+[signed URL](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-signed-urls.html). Your function does not run for that path. A
+request with no signature, an expired one or one made with another key gets
+HTTP 403 from CloudFront and does not reach the application. Every other path,
+`/health/db` included, stays behind your function.
+
+- **The key pair is yours.** CloudFront takes RSA of 2048 bits or ECDSA on
+  P-256. Give the sample the public key only; synthesis refuses anything else.
+  An asymmetric AWS KMS key for signing works well: the check calls `kms:Sign`
+  (`RSASSA_PKCS1_V1_5_SHA_256` for an RSA key, not a PSS algorithm) and nobody
+  holds the private key.
+- **What the check sends.** `Key-Pair-Id` is the Compute stack's output
+  `SignedHealthKeyPairId`. Sign with SHA-256, add `Hash-Algorithm=SHA256`, and
+  let each URL expire within a minute or so: until it does, anyone who has it
+  can use it.
+- **What a pass means.** `200` with `{"status":true}` came from an Open WebUI
+  task, through CloudFront and the load balancer. It says nothing about
+  sign-in, the database or a model.
+- **To change the key**, give the new one and deploy. The output changes with
+  it, and the check fails until it uses the new key and the new ID.
+- **To turn it off**, remove the setting and deploy.
 
 ### Data layer: backups and failover
 

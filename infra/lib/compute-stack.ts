@@ -20,7 +20,7 @@ import { Asset } from 'aws-cdk-lib/aws-s3-assets';
 import { APP_CLIENT_SECRET_SERIAL_DEFAULT } from './app-client-secret-settings';
 import { IMAGE_BY_DIGEST, checkedAppEnv, operatorDefaultsFor } from './app-settings';
 import { BedrockGatewaySettings } from './bedrock-gateway-settings';
-import { appEdge } from './app-edge';
+import { SIGNED_HEALTH_PATH, appEdge } from './app-edge';
 import { REDIS_APPLICATION_USER } from './data-settings';
 import { alarmNamePrefix } from './alarm-notification';
 import { guardDutyAgentPullStatements } from './guardduty-agent-pull';
@@ -102,6 +102,12 @@ export interface ComputeStackProps extends cdk.StackProps {
    * Validated in lib/app-edge.ts, whatever JSON the config file holds.
    */
   edgeViewerRequestArn?: unknown;
+  /**
+   * `signedHealthPublicKey` in deploy.config.json: the public key, in PEM, that verifies
+   * signed requests for `/health`. Unset: `/health` is a path like any
+   * other. Validated in lib/app-edge.ts.
+   */
+  signedHealthPublicKey?: unknown;
   /**
    * Open WebUI container image, pinned by digest (`name@sha256:…`). Required:
    * there is no default, and a tag is refused. From `-c openWebuiImage=…` or
@@ -783,11 +789,13 @@ export class ComputeStack extends cdk.Stack {
     const vpcOrigin = origins.VpcOrigin.withVpcOrigin(vpcOriginResource);
 
     // Response headers, access log, the optional web ACL, the optional
-    // viewer-request function, and the TLS floor for a custom domain.
+    // viewer-request function, the optional key for signed health requests,
+    // and the TLS floor for a custom domain.
     const edge = appEdge(this, {
       waf: props.waf,
       webAclArn: props.webAclArn,
       edgeViewerRequestArn: props.edgeViewerRequestArn,
+      signedHealthPublicKey: props.signedHealthPublicKey,
     });
 
     const distributionProps: cloudfront.DistributionProps = {
@@ -800,6 +808,25 @@ export class ComputeStack extends cdk.Stack {
         responseHeadersPolicy: edge.responseHeadersPolicy,
         ...(edge.edgeLambdas ? { edgeLambdas: edge.edgeLambdas } : {}),
       },
+      // Only this path, only to read it, and only with a signature:
+      // CloudFront answers 403 to a request without one. The viewer-request
+      // function does not run here, so an outside check that cannot sign in
+      // sees the application's own answer.
+      ...(edge.signedHealthKeyGroup
+        ? {
+            additionalBehaviors: {
+              [SIGNED_HEALTH_PATH]: {
+                origin: vpcOrigin,
+                viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+                allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+                cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+                originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER,
+                responseHeadersPolicy: edge.responseHeadersPolicy,
+                trustedKeyGroups: [edge.signedHealthKeyGroup],
+              },
+            },
+          }
+        : {}),
       ...edge.distribution,
       ...(props.domainName && props.certificateArn
         ? {

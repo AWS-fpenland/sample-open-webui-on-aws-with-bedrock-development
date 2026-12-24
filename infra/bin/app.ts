@@ -352,14 +352,20 @@ if (meteringEnabled) {
   meteringStack.addDependency(gatewayStack);
 }
 
-// A function of the operator's on the distribution's viewer requests
-// (lib/app-edge.ts). Everywhere else an empty value is a setting left out;
-// here that would take the function off a distribution that has one, so an
-// empty value is refused wherever this deployment would read it.
-for (const key of ['edgeViewerRequestArn', ...(envKey ? [`${envKey}EdgeViewerRequestArn`] : [])]) {
-  const scopedInFile = envKey ? key !== 'edgeViewerRequestArn' : true;
-  if (app.node.tryGetContext(key) === '' || (scopedInFile && fileConfig[key] === '')) {
-    throw new Error(`${key} is empty: give a function version ARN, or leave the setting out for no function.`);
+// A function of the operator's on the distribution's viewer requests, and a
+// key that may sign requests for the application's health (lib/app-edge.ts).
+// Everywhere else an empty value is a setting left out; here that would take
+// the function or the key off a distribution that has one, so an empty value
+// is refused wherever this deployment would read it.
+for (const [setting, instead] of [
+  ['edgeViewerRequestArn', 'give a function version ARN, or leave the setting out for no function'],
+  ['signedHealthPublicKey', 'give a public key in PEM, or leave the setting out for no signed health request'],
+]) {
+  for (const key of [setting, ...(envKey ? [`${envKey}${setting[0].toUpperCase()}${setting.slice(1)}`] : [])]) {
+    const readInFile = envKey ? key !== setting : true;
+    if (app.node.tryGetContext(key) === '' || (readInFile && fileConfig[key] === '')) {
+      throw new Error(`${key} is empty: ${instead}.`);
+    }
   }
 }
 const edgeViewerRequestArn = getDeploymentConfig('edgeViewerRequestArn');
@@ -425,6 +431,7 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   waf: getDeploymentConfig('waf'),
   webAclArn: getDeploymentConfig('webAclArn'),
   edgeViewerRequestArn,
+  signedHealthPublicKey: getDeploymentConfig('signedHealthPublicKey'),
   openWebuiImage,
   appEnv: getAppEnv(),
   cpu: fargateCpu ? Number(fargateCpu) : undefined,

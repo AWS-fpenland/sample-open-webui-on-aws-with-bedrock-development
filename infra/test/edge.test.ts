@@ -7,6 +7,7 @@
 // what may reach the internal load balancer (CloudFront's origin-facing
 // prefix list, nothing else).
 
+import { KeyPairKeyObjectResult, generateKeyPairSync } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -24,10 +25,30 @@ const EDGE_FUNCTION = 'arn:aws:lambda:us-east-1:111111111111:function:example-vi
 const EDGE_FUNCTION_VERSION = `${EDGE_FUNCTION}:7`;
 const TIMEOUT = 240_000;
 
+// Key pairs made for each test: none is written down here.
+const pem = ({ publicKey, privateKey }: KeyPairKeyObjectResult) => ({
+  publicKey: publicKey.export({ type: 'spki', format: 'pem' }) as string,
+  privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
+});
+const rsaKey = (modulusLength: number) => pem(generateKeyPairSync('rsa', { modulusLength }));
+const ecKey = (namedCurve: string) => pem(generateKeyPairSync('ec', { namedCurve }));
+
 function distribution(compute: Template): Record<string, any> {
   const found = resourcesOfType(compute, 'AWS::CloudFront::Distribution');
   if (found.length !== 1) throw new Error(`expected one distribution in Compute, found ${found.length}`);
   return found[0].resource.Properties.DistributionConfig;
+}
+
+/** A synthesis that reads its settings from a deploy.config.json of its own; the last deployConfig given wins. */
+function withConfigFile(settings: Record<string, unknown>, args: string[]): Synthesis {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-edge-test-'));
+  try {
+    const file = path.join(dir, 'deploy.config.json');
+    fs.writeFileSync(file, JSON.stringify(settings));
+    return synthesize([...args, '-c', `deployConfig=${file}`]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function refused(args: string[]): string {
@@ -326,6 +347,78 @@ describe('the web ACL option', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  }, TIMEOUT);
+
+  test('signedHealthPublicKey: /health alone gets a behavior that needs a signature and runs no function of the operator\'s', () => {
+    const functionArgs = [...ARGS, '-c', `edgeViewerRequestArn=${EDGE_FUNCTION_VERSION}`];
+    const without = synthesize(functionArgs);
+    const given = withConfigFile({ signedHealthPublicKey: rsaKey(2048).publicKey }, functionArgs);
+    if (given.status !== 0) throw new Error(given.output);
+    const compute = given.templates['OpenWebUI-Compute'];
+    const config = distribution(compute);
+    const [keyId] = Object.keys(compute.Resources).filter((id) => compute.Resources[id].Type === 'AWS::CloudFront::PublicKey');
+    const [groupId] = Object.keys(compute.Resources).filter((id) => compute.Resources[id].Type === 'AWS::CloudFront::KeyGroup');
+
+    expect(config.CacheBehaviors).toHaveLength(1);
+    const [behavior] = config.CacheBehaviors;
+    expect(behavior.PathPattern).toBe('/health');
+    expect(behavior.TrustedKeyGroups).toEqual([{ Ref: groupId }]);
+    expect(behavior.LambdaFunctionAssociations).toBeUndefined();
+    expect(behavior.AllowedMethods).toEqual(['GET', 'HEAD']);
+    expect(behavior.ViewerProtocolPolicy).toBe('https-only');
+    // The same way to the application as every other path, and never from a cache.
+    for (const key of ['TargetOriginId', 'CachePolicyId', 'OriginRequestPolicyId', 'ResponseHeadersPolicyId']) {
+      expect(behavior[key]).toEqual(config.DefaultCacheBehavior[key]);
+    }
+    expect(compute.Resources[groupId].Properties.KeyGroupConfig.Items).toEqual([{ Ref: keyId }]);
+    // Names are the whole account's in CloudFront: the Region tells two deployments apart.
+    expect(compute.Resources[groupId].Properties.KeyGroupConfig.Name).toBe('OpenWebUI-Compute-signed-health-us-east-1');
+    expect(compute.Outputs?.SignedHealthKeyPairId.Value).toEqual({ Ref: keyId });
+
+    // Nothing else changes: every other path keeps the function and needs no signature.
+    const before = distribution(without.templates['OpenWebUI-Compute']);
+    expect(before.CacheBehaviors).toBeUndefined();
+    expect({ ...config, CacheBehaviors: undefined }).toEqual({ ...before, CacheBehaviors: undefined });
+    expect(config.DefaultCacheBehavior.TrustedKeyGroups).toBeUndefined();
+  }, TIMEOUT);
+
+  test('signedHealthPublicKey: another key is another resource; an ECDSA P-256 key and a file\'s named key are taken', () => {
+    const args = [...ARGS, '-c', 'environment=dev'];
+    const keyIds = [rsaKey(2048).publicKey, ecKey('P-256').publicKey].map((publicKey) => {
+      const s = withConfigFile({ devSignedHealthPublicKey: publicKey }, args);
+      if (s.status !== 0) throw new Error(s.output);
+      const keys = Object.entries(s.templates['OpenWebUI-Dev-Compute'].Resources as Record<string, any>)
+        .filter(([, r]) => r.Type === 'AWS::CloudFront::PublicKey');
+      expect(keys).toHaveLength(1);
+      expect(keys[0][1].Properties.PublicKeyConfig.EncodedKey).toBe(publicKey);
+      return keys[0][0];
+    });
+    expect(new Set(keyIds).size).toBe(2);
+
+    // The plain key is the default deployment's: the dev deployment does not take it.
+    const s = withConfigFile({ signedHealthPublicKey: rsaKey(2048).publicKey }, args);
+    if (s.status !== 0) throw new Error(s.output);
+    expect(distribution(s.templates['OpenWebUI-Dev-Compute']).CacheBehaviors).toBeUndefined();
+  }, TIMEOUT);
+
+  test('signedHealthPublicKey given empty is refused: an empty value must not take the behavior off', () => {
+    const args = [...ARGS, '-c', 'environment=dev'];
+    expect(withConfigFile({ signedHealthPublicKey: '' }, ARGS).output).toContain('signedHealthPublicKey is empty');
+    expect(withConfigFile({ devSignedHealthPublicKey: '' }, args).output).toContain('devSignedHealthPublicKey is empty');
+  }, TIMEOUT);
+
+  test.each([
+    ['a private key', () => rsaKey(2048).privateKey],
+    ['a public key with the private key after it', () => { const k = rsaKey(2048); return k.publicKey + k.privateKey; }],
+    ['an RSA key of 3072 bits', () => rsaKey(3072).publicKey],
+    ['an ECDSA key on another curve', () => ecKey('P-384').publicKey],
+    ['text that only looks like a key', () => '-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n'],
+  ])('signedHealthPublicKey: %s is refused, and the message does not repeat it', (_what, make) => {
+    const value = make();
+    const { status, output } = withConfigFile({ signedHealthPublicKey: value }, ARGS);
+    expect(status).not.toBe(0);
+    expect(output).toContain('signedHealthPublicKey must be one public key in PEM');
+    for (const line of value.split('\n').filter((l) => l && !l.startsWith('-----'))) expect(output).not.toContain(line);
   }, TIMEOUT);
 
   test('waf=on outside us-east-1 is refused and says what to do instead', () => {
