@@ -62,6 +62,13 @@ describe('the data layer, as deployed by default', () => {
     expect(cluster(data).EngineVersion).toBe('17.7');
   });
 
+  test('automatic minor version upgrades stay at the service\'s default, on, as the guide says', () => {
+    const rds = Object.values<any>(data.Resources)
+      .filter((r) => ['AWS::RDS::DBCluster', 'AWS::RDS::DBInstance'].includes(r.Type));
+    expect(rds.length).toBeGreaterThan(1);
+    for (const r of rds) expect(r.Properties).not.toHaveProperty('AutoMinorVersionUpgrade');
+  });
+
   test('Aurora keeps its automated backups for 7 days', () => {
     expect(cluster(data).BackupRetentionPeriod).toBe(7);
   });

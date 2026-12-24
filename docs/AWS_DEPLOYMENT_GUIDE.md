@@ -633,7 +633,7 @@ A value a setting does not take stops the synthesis.
 | `redisFailover` | `off` | `on`, `off` | `on` adds a second Redis node in another Availability Zone and lets ElastiCache promote it when the first fails. |
 | `redisAccessControl` | `off` | `off`, `attached`, `optional`, `required` | Whether Redis asks its clients for a user name and a password. Four values, taken in order in a deployment that serves: [Redis access control](#redis-access-control). |
 | `redisPasswordSerial` | `1` | `1` to `9999` | Which generated password the application's Redis user has; raising it by one makes a new one ([Redis access control](#redis-access-control)). Refused while `redisAccessControl` is `off`. |
-| `auroraEngineVersion` | `17.7` | a `17.x` version, in quotes | The Aurora PostgreSQL version of the cluster: [Aurora engine version](#aurora-engine-version). |
+| `auroraEngineVersion` | `17.7` | a `17.x` version, in quotes in the file | The Aurora PostgreSQL version of the cluster: [Aurora engine version](#aurora-engine-version). |
 
 What keeps the data needs no setting. The stores a deployment cannot
 rebuild stay in the account when their stack is deleted or an update would
@@ -833,7 +833,8 @@ Know these before you change the settings:
   [long-term support releases](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Updates.LTS.html)).
 - **When to set it.** You want a newer minor version, or the cluster already
   runs one: the template leaves automatic minor version upgrades on, the
-  service's default, so AWS can move a cluster past the version named here.
+  service's default, so AWS can move a cluster past the version named here,
+  the default included.
   This prints the version it runs (`OpenWebUI-Dev-Data` or
   `OpenWebUI-Prod-Data` for a named environment):
 
@@ -846,7 +847,7 @@ Know these before you change the settings:
   ```
 
 - **What it takes.** A minor version of major 17 that your Region offers, in
-  quotes. The synthesis refuses another major version, a patch version
+  quotes in the file. The synthesis refuses another major version, a patch version
   (`17.7.1`) and a number without quotes; it does not check that the version
   exists.
 - **A cluster cannot go down a version.** Give the version the cluster runs or
@@ -856,10 +857,10 @@ Know these before you change the settings:
   maintenance window. The writer pauses for a short time and connections can
   drop, so deploy at a quiet hour
   ([minor version upgrades](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/USER_UpgradeDBInstance.PostgreSQL.MinorUpgrade.html)).
-- **The only way back is a point-in-time restore**, to a time before the
-  change and within `auroraBackupRetentionDays`. It makes a new cluster
-  without what was written since, and this sample does not connect the
-  application to it for you.
+- **The only way back is a restore**: to a point in time before the change,
+  within `auroraBackupRetentionDays`, or from a cluster snapshot you took
+  before it. It makes a new cluster without what was written since, and this
+  sample does not connect the application to it for you.
 
 ### Redis access control
 
