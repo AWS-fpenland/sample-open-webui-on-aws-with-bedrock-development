@@ -63,8 +63,8 @@ is a setting of one account in one Region that blocks internet traffic through
 the internet gateways of every VPC there; an organization can set it for its
 accounts with a
 [declarative policy](https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_declarative_policies.html).
-Where it is on, this sample does not deploy as it is. Read it before the first
-deploy:
+Where it is on, this sample does not deploy with its default settings. Read it
+before the first deploy:
 
 ```bash
 aws ec2 describe-vpc-block-public-access-options \
@@ -80,15 +80,72 @@ aws ec2 describe-vpc-block-public-access-options \
   rolls back, and the stacks made before it stay up and billed
   ([Troubleshooting](#compute-stack-fails-with-block-public-access-enabled)).
 
-What you can do where it is on:
+An exclusion takes one VPC or subnet out of the block. The second value of
+the read says whether this account may make one: with `not-allowed` its
+organization forbids them. What you can do where the block is on:
 
-- **An exclusion for the load balancer's subnets.** An exclusion takes one
-  VPC or subnet out of the block. The second value of the read says whether
-  this account may make one: with `not-allowed` its organization forbids them.
-  An exclusion is made in the account that owns the VPC, by someone allowed to
-  (`ec2:CreateVpcBlockPublicAccessExclusion`); the sample's stacks never make
-  one, because the block is a decision of whoever runs the account, and
-  opening it is theirs as well. The subnets to exclude are the two private
+- **The sample's own stack of exclusions** (`vpcBlockPublicAccessExclusions`),
+  for `block-ingress` where the second value of the read is `allowed`. With
+  the setting `on`, one more stack, `OpenWebUI-NetworkExclusions`, makes an
+  `allow-bidirectional` exclusion for each of the two private subnets of
+  `OpenWebUI-Network`, the ones the internal load balancer is in. It is
+  deployed after the network stack and before `OpenWebUI-Compute`, so the
+  exclusions stand when CloudFront is asked for the VPC origin, and the
+  deployment is one run of the script. It is `off` by default, because the
+  block is a decision of whoever runs the account, and opening it is theirs
+  as well: ask them first. To turn it on, write the key in
+  `infra/deploy.config.json`, before the first deploy too:
+
+  ```json
+  { "vpcBlockPublicAccessExclusions": "on" }
+  ```
+
+  Add it to the keys that are there. A deployment made with `--environment`
+  has its own key (`devVpcBlockPublicAccessExclusions`,
+  `prodVpcBlockPublicAccessExclusions`), and bare CDK takes
+  `-c vpcBlockPublicAccessExclusions=on`. There is no `deploy.sh` flag, and
+  any value but `on` or `off` stops the synthesis. Then run your deploy
+  command ([Deploy](#deploy)).
+
+  - **What it opens.** For these two subnets the block no longer applies, in
+    either direction. What then still keeps the internet out of them is the
+    sample's own network: they have no route to an internet gateway, the load
+    balancer is internal, and the security groups are unchanged.
+  - **What it does not open.** The public subnets with the NAT gateways,
+    every other VPC and subnet, and the account's setting itself stay as they
+    are. It is not enough under `block-bidirectional`, which also blocks the
+    NAT gateways: a first deploy stops there with the setting on as well.
+  - **What it needs.** CloudFormation makes the exclusions, under the
+    execution role of the CDK bootstrap stack. A bootstrap with a narrower
+    policy than the default has to allow
+    `ec2:CreateVpcBlockPublicAccessExclusion`,
+    `ec2:DescribeVpcBlockPublicAccessExclusions` and `ec2:CreateTags`, which
+    the resource type's schema lists for a create. AWS limits the number of
+    exclusions: 50 by default.
+  - **Before a block comes.** AWS states that exclusions can be made while
+    the mode is `off`, so that nothing is interrupted when the block is
+    turned on
+    ([Create and delete exclusions](https://docs.aws.amazon.com/vpc/latest/userguide/security-vpc-bpa-basics.html)).
+    A deployment that runs may turn the setting on for that.
+  - **Not together with exclusions that are there already**, made by hand (the
+    next way) or kept when `OpenWebUI-NetworkExclusions` was deleted. What a
+    second exclusion of the same subnet does is not measured, so the script
+    stops where the setting is on, its stack is not there, and a private
+    subnet or the VPC is excluded already: take the key out and keep the
+    exclusions you have.
+  - **Turning it off again deletes nothing.** The stack is no longer part of
+    the application, and it and its exclusions stay. An exclusion is kept
+    when the stack is deleted too, and when CloudFormation replaces it: one
+    that went before the VPC origin would put the block back on a load
+    balancer that serves. An exclusion is deleted by hand, and only after the
+    VPC origin, that is after `OpenWebUI-Compute`: [Cleanup](#cleanup).
+  - **One deleted by hand is not made again** by the next deploy, because
+    CloudFormation still counts it as there. The script then stops and prints
+    the command for the missing one.
+
+- **The same exclusions made by hand**, for an account where someone else
+  makes them. An exclusion is made in the account that owns the VPC, by
+  someone allowed to (`ec2:CreateVpcBlockPublicAccessExclusion`). The subnets to exclude are the two private
   subnets of `OpenWebUI-Network`: the internal load balancer is in them, they
   have no route to an internet gateway, and the public subnets, where the NAT
   gateways are, stay under the block. They are made by `OpenWebUI-Network`,
@@ -149,8 +206,8 @@ What you can do where it is on:
 
 - **Another account or Region** where the mode is `off`.
 
-An exclusion is in none of the sample's stacks, so removing the deployment
-does not remove it: [Cleanup](#cleanup) says when to delete it.
+Removing the deployment removes no exclusion, whichever way it was made:
+[Cleanup](#cleanup) says when to delete it.
 
 `deploy.sh` makes the same read before it creates or writes anything
 (`ec2:DescribeVpcBlockPublicAccessOptions`). With `off` it goes on. With a
@@ -167,12 +224,19 @@ the VPC). Where an exclusion it would accept is still being made
 (`create-in-progress`, `update-in-progress`), it names that exclusion and
 its state, prints no command to make another, and stops: run it again once
 the state is `create-complete`. `--network-only` is not stopped.
+With `vpcBlockPublicAccessExclusions` on, under `block-ingress`, it also goes
+on where no private subnet is excluded and `OpenWebUI-NetworkExclusions` is
+not there yet (`cloudformation:DescribeStacks`): that stack makes them. With
+the setting on and the mode `off` it makes the same reads, and stops only
+where that stack would be made and the subnets or the VPC are excluded
+already or the account may not make exclusions.
 `--ignore-vpc-block-public-access` makes the script go on whatever it found:
 use it when the reads of subnets or exclusions are refused to the deploying
 role and you know the exclusions are there. When the first read is refused,
 or the installed AWS CLI does not know the call, the script says that it
 could not read the setting and goes on. A deployment role that lists its
-actions needs the four named here for the check to decide anything.
+actions needs the four `ec2:` ones named here for the check to decide
+anything, and `cloudformation:DescribeStacks` with the setting on.
 
 What was measured, and what is AWS's statement:
 
@@ -191,6 +255,11 @@ What was measured, and what is AWS's statement:
   exclusions beside the deploy. So the script's own path under a block (stop,
   `--network-only`, go on once the subnets are excluded) is shown by its
   tests against a stand-in for the AWS CLI, not by a deployment.
+- Not measured: a deployment with `vpcBlockPublicAccessExclusions` on. The
+  stack makes the same two exclusions, in the same place in the order, as the
+  measured run had made beside its deploy. That it is deployed before
+  `OpenWebUI-Compute`, holds those subnets and keeps its exclusions is shown
+  by the tests of the synthesized application.
 - Not measured with this sample: an exclusion of the whole VPC. That it is
   enough is AWS's statement: AWS lists CloudFront VPC origins among what the
   block stops
@@ -1008,7 +1077,9 @@ more than one task; Open WebUI on the steps down and on a new password.
 
 ### Network: NAT gateways and VPC endpoints
 
-One setting of the Network stack, given like the data layer's: a key of
+The setting that excludes this VPC's private subnets from a block of the
+account is in [VPC Block Public Access](#vpc-block-public-access). Here is the
+one setting of the Network stack itself, given like the data layer's: a key of
 `infra/deploy.config.json` (`devNatGateways`, `prodNatGateways` for a
 deployment made with `--environment`), or `-c natGateways=1` with bare CDK.
 There is no `deploy.sh` flag, and a value the setting does not take stops
@@ -1932,8 +2003,8 @@ an address or an image. To bootstrap by hand in `infra/`, do the same
 the application first and, on a first deployment, stops at
 `No application address`.
 Before any of this the script reads the Region's VPC Block Public Access and
-stops when it is on and neither the deployment's private subnets nor its VPC
-are excluded;
+stops when it is on, neither the deployment's private subnets nor its VPC
+are excluded, and no setting has this deploy exclude them;
 `--network-only` and `--ignore-vpc-block-public-access` belong to that case:
 [VPC Block Public Access](#vpc-block-public-access).
 `--environment dev` (or `prod`) deploys the `OpenWebUI-Dev-*`
@@ -1946,8 +2017,9 @@ The supported script:
 
 1. validates local tools, AWS credentials, account, and configuration, and
    reads the Region's [VPC Block Public Access](#vpc-block-public-access):
-   where it is on and neither the deployment's private subnets nor its VPC
-   are excluded, the script stops here, before it has written or created
+   where it is on, neither the deployment's private subnets nor its VPC
+   are excluded, and no setting has this deploy exclude them, the script
+   stops here, before it has written or created
    anything;
 2. checks the application settings in `.env` and keeps them in
    `infra/deploy.config.json`;
@@ -2027,16 +2099,18 @@ message names the command.
 
 ### Stack graph
 
-The base application has five stacks; metering adds a sixth:
+The base application has five stacks. Metering adds one, and so does
+[`vpcBlockPublicAccessExclusions`](#vpc-block-public-access):
 
 | Stack | Depends on | Purpose |
 |---|---|---|
 | `OpenWebUI-Network` | — | VPC, subnets, NAT, endpoints, security groups |
+| `OpenWebUI-NetworkExclusions` | Network | Optional: exclusions of the private subnets from VPC Block Public Access |
 | `OpenWebUI-Data` | Network | Aurora, Redis, upload bucket |
 | `OpenWebUI-Auth` | — | Cognito user pool/client/domain/groups, app-client secret and the function that sets it |
 | `OpenWebUI-Gateway` | Auth | AgentCore gateway, interceptor, target, optional model refresh |
 | `OpenWebUI-Metering` | Gateway | Optional table, settlement/recovery/pricing/assurance, API, console |
-| `OpenWebUI-Compute` | Data, Auth, Gateway, and Metering when enabled; also consumes Network resources | Fargate, internal ALB, CloudFront, application secrets/runtime wiring |
+| `OpenWebUI-Compute` | Data, Auth, Gateway, and Metering and NetworkExclusions when enabled; also consumes Network resources | Fargate, internal ALB, CloudFront, application secrets/runtime wiring |
 
 CDK can deploy independent branches concurrently. Do not describe this graph as
 one fixed linear stack order.
@@ -3017,10 +3091,12 @@ aws ec2 describe-vpc-block-public-access-options \
 
 Then one of two:
 
-- **Go on in this account and Region.** The VPC and its subnets exist now:
-  read the private subnets with the `describe-subnets` command of
-  [VPC Block Public Access](#vpc-block-public-access), step 1, and have them
-  excluded as in its steps 2 and 3. A stack
+- **Go on in this account and Region.** The VPC and its subnets exist now.
+  Under `block-ingress` either turn on `vpcBlockPublicAccessExclusions`
+  ([VPC Block Public Access](#vpc-block-public-access)), so that the next
+  deploy excludes the private subnets before `OpenWebUI-Compute`, or do it by
+  hand (under `block-bidirectional` neither is enough): read the private subnets with the `describe-subnets` command of
+  that section, step 1, and have them excluded as in its steps 2 and 3. A stack
   whose first create rolled back cannot be updated, so delete
   `OpenWebUI-Compute` with the `delete-stack` and `wait` commands of the
   section above, "A failed create leaves the stack in `ROLLBACK_FAILED`" (it
@@ -3151,7 +3227,7 @@ above, and nothing from a clone of this repository: no
 them from any directory, with a new clone or with none. They remove a
 deployment whose first deploy never completed (no address was ever written,
 `OpenWebUI-Compute` in `ROLLBACK_COMPLETE` or absent) the same way as a
-complete one, with or without the Metering stack.
+complete one, with or without the Metering and NetworkExclusions stacks.
 
 `cdk destroy` is not the way out: the CDK CLI builds the application before it
 deletes anything, and the application refuses to build without the
@@ -3169,7 +3245,7 @@ For a named environment, set `STACK_PREFIX` to `OpenWebUI-Dev-` or
 
 ```bash
 STACK_PREFIX=OpenWebUI-
-for name in Compute Metering Gateway Auth Data Network; do
+for name in Compute NetworkExclusions Metering Gateway Auth Data Network; do
   stack="$STACK_PREFIX$name"
   if ! found=$(aws cloudformation describe-stacks \
       --profile "$PROFILE" --region "$REGION" --stack-name "$stack" \
@@ -3201,10 +3277,11 @@ longer than the hour `wait` allows ("Max attempts exceeded"). Do not replace
 the question with a fixed answer in an environment you have not independently
 verified.
 
-**Exclusions from VPC Block Public Access.** Where
-[VPC Block Public Access](#vpc-block-public-access) is on and exclusions
-were made for the deployment, they are in none of these stacks and stay
-until someone deletes them. In the measured run (us-east-1, 2026-12-15) they
+**Exclusions from VPC Block Public Access.** Where exclusions from
+[VPC Block Public Access](#vpc-block-public-access) were made for the
+deployment, whatever the mode is now, they stay until someone deletes them: those
+made by hand are in none of these stacks, and deleting
+`OpenWebUI-NetworkExclusions` keeps its exclusions. In the measured run (us-east-1, 2026-12-15) they
 were deleted after `OpenWebUI-Compute` was gone and before
 `OpenWebUI-Network` was asked, both read `delete-complete`, and the network
 stack's subnets were then deleted. Whether `OpenWebUI-Network` deletes while
@@ -3326,7 +3403,7 @@ aws cloudformation describe-stack-events \
   which changes nothing else:
 
   ```bash
-  for name in Compute Metering Gateway Auth Data Network; do
+  for name in Compute NetworkExclusions Metering Gateway Auth Data Network; do
     aws cloudformation update-termination-protection \
         --no-enable-termination-protection \
         --stack-name "$STACK_PREFIX$name" \
@@ -3366,9 +3443,9 @@ stack was given for every later operation on it, for anyone who is allowed
 that operation, whether or not they may pass the role
 ([CloudFormation service role](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-iam-servicerole.html)).
 So the profile needs neither `iam:PassRole` nor any permission on the
-resources in the stacks, and the commands name no role. The exclusions and
-GuardDuty's endpoint and group are in no stack, which is why their rows are
-in the table. Leave the bootstrap
+resources in the stacks, and the commands name no role. No stack
+deletes the exclusions or GuardDuty's endpoint and group, which is why their
+rows are in the table. Leave the bootstrap
 stack in place until these are gone. A stack that was created with no role
 (`aws cloudformation describe-stacks --profile "$PROFILE" --region "$REGION"
 --stack-name <stack> --query 'Stacks[0].RoleARN' --output text` answers

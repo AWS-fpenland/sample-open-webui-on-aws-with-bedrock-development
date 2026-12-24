@@ -42,3 +42,17 @@ function natGatewayCount(value: unknown): number {
   }
   return count;
 }
+
+/**
+ * `vpcBlockPublicAccessExclusions`: `on` or `off`, off when not given. `on`
+ * makes the stack of exclusions from VPC Block Public Access
+ * (lib/network-exclusions-stack.ts). A value such as `true` is refused and
+ * not read as off: the Compute stack would then fail at its VPC origin.
+ */
+export function checkedVpcBlockPublicAccessExclusions(value: unknown): boolean {
+  if (absent(value)) return false;
+  if (value !== 'on' && value !== 'off') {
+    throw new Error(`vpcBlockPublicAccessExclusions must be 'on' or 'off', got ${JSON.stringify(value)}.`);
+  }
+  return value === 'on';
+}
