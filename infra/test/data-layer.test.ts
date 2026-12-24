@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 //
-// The data layer's backups and failover, read from the templates of the REAL
+// The data layer's engine version, backups and failover, read from the templates of the REAL
 // composition root (bin/app.ts): how long Aurora keeps its automated
 // backups, whether the Redis node is snapshotted, and whether it has a
 // second node to fail over to. Each is a setting (lib/data-settings.ts) with
@@ -56,6 +56,11 @@ describe('the data layer, as deployed by default', () => {
     data = s.templates['OpenWebUI-Data'];
     auth = s.templates['OpenWebUI-Auth'];
   }, TIMEOUT);
+
+  test('Aurora PostgreSQL is 17.7, the long-term support version', () => {
+    expect(cluster(data).Engine).toBe('aurora-postgresql');
+    expect(cluster(data).EngineVersion).toBe('17.7');
+  });
 
   test('Aurora keeps its automated backups for 7 days', () => {
     expect(cluster(data).BackupRetentionPeriod).toBe(7);
@@ -136,6 +141,31 @@ describe('the data layer\'s settings', () => {
     expect(group.NumCacheClusters).toBe(2);
     expect(group.AutomaticFailoverEnabled).toBe(true);
     expect(group.MultiAZEnabled).toBe(true);
+  }, TIMEOUT);
+
+  test('auroraEngineVersion is the cluster\'s version, and changes nothing else in the stack', () => {
+    const before = synthesize(ARGS).templates['OpenWebUI-Data'];
+    // A version aws-cdk-lib has no constant for.
+    const s = synthesize([...ARGS, '-c', 'auroraEngineVersion=17.12']);
+    expect(s.status).toBe(0);
+    const after = s.templates['OpenWebUI-Data'];
+    expect(cluster(after).EngineVersion).toBe('17.12');
+    cluster(after).EngineVersion = cluster(before).EngineVersion;
+    expect(after).toEqual(before);
+  }, TIMEOUT);
+
+  test('auroraEngineVersion in the config file: a named environment reads its own key', () => {
+    const s = withConfigFile(
+      { auroraEngineVersion: '17.9', devAuroraEngineVersion: '17.10' }, ['-c', 'environment=dev']);
+    expect(s.status).toBe(0);
+    expect(cluster(s.templates['OpenWebUI-Dev-Data']).EngineVersion).toBe('17.10');
+  }, TIMEOUT);
+
+  test('another major version stops the synthesis and says so', () => {
+    const s = synthesize([...ARGS, '-c', 'auroraEngineVersion=18.3']);
+    expect(s.status).not.toBe(0);
+    expect(s.output).toContain('auroraEngineVersion must be an Aurora PostgreSQL 17 minor version');
+    expect(s.output).toContain('got "18.3". This setting does not change the major version.');
   }, TIMEOUT);
 
   test('redisSnapshotNode names the node the snapshot is taken from, beside the days', () => {
@@ -230,8 +260,9 @@ describe('the data layer\'s settings', () => {
 });
 
 describe('what each setting takes (lib/data-settings.ts)', () => {
-  test('nothing given is the defaults: 7 days, no Redis snapshot and no node named, no failover, no access control', () => {
+  test('nothing given is the defaults: Aurora 17.7, 7 days, no Redis snapshot and no node named, no failover, no access control', () => {
     expect(DATA_SETTING_DEFAULTS).toEqual({
+      auroraEngineVersion: '17.7',
       auroraBackupRetentionDays: 7, redisSnapshotRetentionDays: 0, redisSnapshotNode: undefined,
       redisFailover: false, redisAccessControl: 'off', redisPasswordSerial: 1,
     });
@@ -240,9 +271,31 @@ describe('what each setting takes (lib/data-settings.ts)', () => {
     expect(checkedDataSettings({}).redisSnapshotNode).toBeUndefined();
     expect(checkedDataSettings({ redisSnapshotRetentionDays: 5 }).redisSnapshotNode).toBeUndefined();
     expect(checkedDataSettings({
-      auroraBackupRetentionDays: '', redisSnapshotRetentionDays: null, redisSnapshotNode: '',
+      auroraEngineVersion: '', auroraBackupRetentionDays: '', redisSnapshotRetentionDays: null, redisSnapshotNode: '',
       redisFailover: undefined,
     })).toEqual(DATA_SETTING_DEFAULTS);
+  });
+
+  test.each(['17.7', '17.9', '17.10', '17.12'])('auroraEngineVersion takes %p', (version) => {
+    expect(checkedDataSettings({ auroraEngineVersion: version }).auroraEngineVersion).toBe(version);
+  });
+
+  test.each(['16.13', '18.3', '170.1', '1.7'])('auroraEngineVersion refuses another major version: %p', (version) => {
+    expect(() => checkedDataSettings({ auroraEngineVersion: version }))
+      .toThrow(`got "${version}". This setting does not change the major version.`);
+  });
+
+  test.each([
+    '17', '17.', '17.7.1', '17.07', 'v17.7', '17.7 ', ' 17.7', '17.7\n', '17.x', '17,7', 'latest', 'VER_17_7',
+    true, ['17.7'],
+  ])('auroraEngineVersion refuses %p: not a minor version', (value) => {
+    expect(() => checkedDataSettings({ auroraEngineVersion: value }))
+      .toThrow('auroraEngineVersion must be an Aurora PostgreSQL 17 minor version, such as "17.7", got ');
+  });
+
+  test('auroraEngineVersion refuses a number: 17.10 without quotes is 17.1', () => {
+    expect(() => checkedDataSettings({ auroraEngineVersion: 17.10 }))
+      .toThrow('got the number 17.1. Write it in quotes');
   });
 
   test.each([
