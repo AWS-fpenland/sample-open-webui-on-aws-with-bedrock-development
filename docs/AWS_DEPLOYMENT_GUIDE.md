@@ -831,10 +831,15 @@ Know these before you change the settings:
   critical stability and security issues only
   ([release calendar](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html),
   [long-term support releases](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Updates.LTS.html)).
+- **It is the version a cluster starts on, not one it stays on.** The template
+  leaves automatic minor version upgrade on, the service's default. Aurora
+  then moves the cluster to a newer minor version in the cluster's maintenance
+  window, typically twice a year, and off the long-term support version
+  ([automatic minor version upgrades](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.VersionPolicy.Upgrading.html)).
+  To stay on `17.7`, turn it off: [Stay on the long-term support
+  version](#stay-on-the-long-term-support-version).
 - **When to set it.** You want a newer minor version, or the cluster already
-  runs one: the template leaves automatic minor version upgrades on, the
-  service's default, so AWS can move a cluster past the version named here,
-  the default included.
+  runs one.
   This prints the version it runs (`OpenWebUI-Dev-Data` or
   `OpenWebUI-Prod-Data` for a named environment):
 
@@ -861,6 +866,39 @@ Know these before you change the settings:
   within `auroraBackupRetentionDays`, or from a cluster snapshot you took
   before it. It makes a new cluster without what was written since, and this
   sample does not connect the application to it for you.
+
+#### Stay on the long-term support version
+
+Aurora upgrades a cluster by itself only while every DB instance in it has
+automatic minor version upgrade on. After the first deployment, turn it off on
+the instances, with `CLUSTER` set as above:
+
+```bash
+for INSTANCE in $(aws rds describe-db-clusters --db-cluster-identifier "$CLUSTER" \
+    --query 'DBClusters[0].DBClusterMembers[].DBInstanceIdentifier' --output text); do
+  aws rds modify-db-instance --db-instance-identifier "$INSTANCE" \
+    --no-auto-minor-version-upgrade \
+    --query 'DBInstance.DBInstanceIdentifier' --output text
+done
+```
+
+Then read it back; each instance prints `False`:
+
+```bash
+aws rds describe-db-instances --filters "Name=db-cluster-id,Values=$CLUSTER" \
+  --query 'DBInstances[].[DBInstanceIdentifier,EngineVersion,AutoMinorVersionUpgrade]' \
+  --output text
+```
+
+- **Do it before AWS moves the cluster.** A cluster that already runs a newer
+  version does not go back to `17.7`.
+- **Patches are then yours to follow.** AWS patches a long-term support version
+  about once a year, and more often for critical fixes. In between,
+  `aws rds describe-pending-maintenance-actions` lists what waits for you.
+- **AWS can still upgrade the cluster** for a critical security issue, or when
+  its version reaches the end of support.
+- **Read it again after a deployment that replaces or adds an instance.** The
+  template does not carry this setting.
 
 ### Redis access control
 

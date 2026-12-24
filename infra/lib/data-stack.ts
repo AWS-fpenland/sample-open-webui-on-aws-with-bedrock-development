@@ -94,12 +94,15 @@ export class DataStack extends cdk.Stack {
     );
 
     this.auroraCluster = new rds.DatabaseCluster(this, 'AuroraCluster', {
-      // The default is pinned to an Aurora PostgreSQL **LTS** minor version on purpose. LTS
+      // The default is an Aurora PostgreSQL **LTS** minor version on purpose. LTS
       // minors get a multi-year standard-support window (17.7: through
-      // 2030-02-28), so a cloned sample will not be force-upgraded off an
-      // unsupported minor mid-demo. Non-LTS minors age out in ~12-18 months —
-      // this pin was previously 16.4, which had already passed end of standard
-      // support. When bumping, prefer the current LTS minor and re-check the
+      // 2030-02-28); the others age out in ~12-18 months. This is the version
+      // a cluster starts on, not one it is held to: automatic minor version
+      // upgrade is on, the service's default, and Aurora then moves the cluster
+      // to a newer minor in its maintenance window, off the LTS one. The guide,
+      // "Aurora engine version", says how to turn it off:
+      // https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Updates.LTS.html
+      // When bumping, prefer the current LTS minor and re-check the
       // release calendar rather than picking the newest available number:
       // https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html
       // A deployment names another 17 minor with `auroraEngineVersion`. Built
