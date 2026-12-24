@@ -11,7 +11,7 @@ import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import { Construct } from 'constructs';
 import { alarmNamePrefix, alarmTopicName } from './alarm-notification';
-import { DATA_SETTING_DEFAULTS, REDIS_APPLICATION_USER, RedisAccessControl } from './data-settings';
+import { AURORA_ENGINE_MAJOR, DATA_SETTING_DEFAULTS, REDIS_APPLICATION_USER, RedisAccessControl } from './data-settings';
 
 export interface DataStackProps extends cdk.StackProps {
   vpc: ec2.Vpc;
@@ -19,6 +19,8 @@ export interface DataStackProps extends cdk.StackProps {
   auroraMinCapacity?: number;
   auroraMaxCapacity?: number;
   auroraDeletionProtection?: boolean;
+  /** Context `auroraEngineVersion` (lib/data-settings.ts): a 17.x version. Default 17.7. */
+  auroraEngineVersion?: string;
   /** Context `auroraBackupRetentionDays` (lib/data-settings.ts): 1 to 35. Default 7. */
   auroraBackupRetentionDays?: number;
   /** Context `redisSnapshotRetentionDays`: 0 (no snapshot) to 35. Default 0. */
@@ -61,6 +63,7 @@ export class DataStack extends cdk.Stack {
     super(scope, id, props);
 
     const { vpc, ecsSecurityGroup } = props;
+    const auroraEngineVersion = props.auroraEngineVersion ?? DATA_SETTING_DEFAULTS.auroraEngineVersion;
     const auroraBackupRetentionDays = props.auroraBackupRetentionDays
       ?? DATA_SETTING_DEFAULTS.auroraBackupRetentionDays;
     const redisSnapshotRetentionDays = props.redisSnapshotRetentionDays
@@ -91,16 +94,22 @@ export class DataStack extends cdk.Stack {
     );
 
     this.auroraCluster = new rds.DatabaseCluster(this, 'AuroraCluster', {
-      // Pinned to an Aurora PostgreSQL **LTS** minor version on purpose. LTS
+      // The default is an Aurora PostgreSQL **LTS** minor version on purpose. LTS
       // minors get a multi-year standard-support window (17.7: through
-      // 2030-02-28), so a cloned sample will not be force-upgraded off an
-      // unsupported minor mid-demo. Non-LTS minors age out in ~12-18 months —
-      // this pin was previously 16.4, which had already passed end of standard
-      // support. When bumping, prefer the current LTS minor and re-check the
+      // 2030-02-28); the others age out in ~12-18 months. This is the version
+      // a cluster starts on, not one it is held to: automatic minor version
+      // upgrade is on, the service's default, and Aurora then moves the cluster
+      // to a newer minor in its maintenance window, off the LTS one. How to turn
+      // it off: docs/AWS_DEPLOYMENT_GUIDE.md, "Stay on the long-term support
+      // version". What AWS says of it:
+      // https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Updates.LTS.html
+      // When bumping, prefer the current LTS minor and re-check the
       // release calendar rather than picking the newest available number:
       // https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html
+      // A deployment names another 17 minor with `auroraEngineVersion`. Built
+      // with `of`, because aws-cdk-lib has no constant for the newest ones.
       engine: rds.DatabaseClusterEngine.auroraPostgres({
-        version: rds.AuroraPostgresEngineVersion.VER_17_7,
+        version: rds.AuroraPostgresEngineVersion.of(auroraEngineVersion, AURORA_ENGINE_MAJOR),
       }),
       vpc,
       vpcSubnets: {

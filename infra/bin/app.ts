@@ -182,6 +182,7 @@ function getDataSetting(key: string): unknown {
   return candidates.find((value) => !absent(value));
 }
 const dataSettings = checkedDataSettings({
+  auroraEngineVersion: getDataSetting('auroraEngineVersion'),
   auroraBackupRetentionDays: getDataSetting('auroraBackupRetentionDays'),
   redisSnapshotRetentionDays: getDataSetting('redisSnapshotRetentionDays'),
   redisSnapshotNode: getDataSetting('redisSnapshotNode'),
@@ -227,6 +228,7 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
   auroraMinCapacity: envConfig?.auroraMinCapacity,
   auroraMaxCapacity: envConfig?.auroraMaxCapacity,
   auroraDeletionProtection: envConfig?.auroraDeletionProtection,
+  auroraEngineVersion: dataSettings.auroraEngineVersion,
   auroraBackupRetentionDays: dataSettings.auroraBackupRetentionDays,
   redisSnapshotRetentionDays: dataSettings.redisSnapshotRetentionDays,
   redisSnapshotNode: dataSettings.redisSnapshotNode,
