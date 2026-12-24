@@ -14,9 +14,10 @@
  * empty directory, against a stand-in for `aws` that keeps a set of stacks.
  * The stand-in cancels the deletion of a stack while another stack still reads
  * one of its exports, as CloudFormation does, and which stack reads which is
- * taken from the templates of the real application (three syntheses: with metering, without, and
- * with `metering=detach`, the step between the two; the named environment once more). `npx`,
- * `npm` and `cdk` are stand-ins that fail: the section may not need them.
+ * taken from the templates of the real application (three
+ * syntheses: with metering and the stack of exclusions, without either, and with
+ * `metering=detach`, the step between the two; the named environment once more).
+ * `npx`, `npm` and `cdk` are stand-ins that fail: the section may not need them.
  *
  * Two things the section removes are in no stack: the exclusions from VPC Block
  * Public Access, and the interface endpoint and security group that Amazon
@@ -351,11 +352,13 @@ describe('the guide\'s Cleanup section', () => {
   };
 
   beforeAll(() => {
-    const s = synthesize([...OFFLINE_ARGS, '-c', 'metering=on']);
+    const s = synthesize([...OFFLINE_ARGS, '-c', 'metering=on', '-c', 'vpcBlockPublicAccessExclusions=on']);
     if (s.status !== 0) throw new Error(s.output);
     const off = synthesize(OFFLINE_ARGS);
     if (off.status !== 0) throw new Error(off.output);
-    withMetering = s.templates;
+    // The option's stack takes part in the order; the tests of metering's own removal are without it.
+    const { 'OpenWebUI-NetworkExclusions': _exclusions, ...rest } = s.templates;
+    withMetering = rest;
     withoutMetering = off.templates;
     readers = readersOf(s.templates);
     synthesized = Object.keys(s.templates);
@@ -383,7 +386,9 @@ describe('the guide\'s Cleanup section', () => {
     // The loop names every stack the application has, and no other.
     const names = /for name in ([^;]+); do/.exec(loop)![1].split(' ').map((n) => `OpenWebUI-${n}`);
     expect([...names].sort()).toEqual([...synthesized].sort());
-    expect(synthesized).toHaveLength(6);
+    expect(synthesized).toHaveLength(7);
+    // The option's stack reads the network's subnets, so it goes before the network.
+    expect(readers['OpenWebUI-Network']).toContain('OpenWebUI-NetworkExclusions');
   });
 
   test('a deployment whose first Compute never completed, no address anywhere, from an empty directory', () => {
@@ -422,7 +427,7 @@ describe('the guide\'s Cleanup section', () => {
 
   test('the stand-in does keep a stack deleted before its reader: the order is what removes them', () => {
     const a = an(COMPLETE, readers);
-    const backwards = all.replace('Compute Metering Gateway Auth Data Network', 'Network Data Auth Gateway Metering Compute');
+    const backwards = all.replace('Compute NetworkExclusions Metering Gateway Auth Data Network', 'Network Data Auth Gateway Metering NetworkExclusions Compute');
     expect(backwards).not.toBe(all);
     const r = a.run(backwards, [...ORDER].reverse());
     expect(a.stacks()).toEqual(COMPLETE);
@@ -596,6 +601,15 @@ describe('the guide\'s Cleanup section', () => {
     // The section gives the order as what one run did, and says what it did not measure.
     expect(SECTION).toContain('Whether `OpenWebUI-Network` deletes while\nan exclusion of its subnets or VPC still stands is not measured.');
     expect(SECTION).toContain('Do not delete them while\n`OpenWebUI-Compute` stands');
+  });
+
+  test('the option\'s stack of exclusions: deleted after Compute, and its exclusions are left for the steps by hand', () => {
+    const a = an({ ...COMPLETE, 'OpenWebUI-NetworkExclusions': 'CREATE_COMPLETE' }, readers);
+    const order = ['OpenWebUI-Compute', 'OpenWebUI-NetworkExclusions', ...ORDER.slice(1)];
+    const r = a.run(all, order);
+    expect(a.stacks()).toEqual({});
+    expect(deleted(r.calls)).toEqual(order);
+    expect(SECTION.replace(/\s+/g, ' ')).toContain('deleting `OpenWebUI-NetworkExclusions` keeps its exclusions');
   });
 
   test('a public sample: the section gives no account, no resource of the measured run', () => {

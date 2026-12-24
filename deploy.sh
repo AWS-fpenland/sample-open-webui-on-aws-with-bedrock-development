@@ -618,15 +618,39 @@ fi
 #                       finished): every private subnet of the VPC that
 #                       ${STACK_PREFIX}Network made, or that VPC itself. It
 #                       also goes on when the run is --network-only (which
-#                       makes that VPC and nothing else), or the operator said
-#                       --ignore-vpc-block-public-access.
+#                       makes that VPC and nothing else), when the operator
+#                       said --ignore-vpc-block-public-access, or when the
+#                       stacks are about to make the exclusions themselves
+#                       (vpcBlockPublicAccessExclusions, below).
 #   no answer           (the read is refused, or this AWS CLI does not know
 #                       the call) the script says so and goes on.
-# The script never makes an exclusion: the block is someone's decision, and
-# opening it is theirs too.
+# The script never makes an exclusion, and the stacks make them only where
+# infra/deploy.config.json says vpcBlockPublicAccessExclusions "on": the block
+# is someone's decision, and opening it is theirs too. With the setting on,
+# ${STACK_PREFIX}NetworkExclusions excludes the private subnets before
+# ${STACK_PREFIX}Compute is made. That is enough under block-ingress, for a
+# stack that is not there yet: one that is there does not make a second time
+# an exclusion somebody deleted.
+VPC_BPA_EXCLUSIONS_KEY="$(config_key vpcBlockPublicAccessExclusions)"
+VPC_BPA_EXCLUSIONS="$(config_get "$VPC_BPA_EXCLUSIONS_KEY")"
 VPC_BPA_GUIDE='docs/AWS_DEPLOYMENT_GUIDE.md, "VPC Block Public Access"'
-# The mode the check read, for what --network-only says at its end.
+# The mode the check read, and whether the account may make exclusions, for
+# what --network-only says at its end.
 VPC_BPA_MODE=""
+VPC_BPA_ALLOWED=""
+# A value the setting does not take stops the synthesis; read as "off" here,
+# it would first send its reader to make the exclusions by hand.
+check_exclusions_setting() {
+  CONFIG_PATH="$DEPLOY_CONFIG" CONFIG_KEY="$VPC_BPA_EXCLUSIONS_KEY" python3 - <<'PYEOF' || { err "$VPC_BPA_EXCLUSIONS_KEY in $DEPLOY_CONFIG must be \"on\" or \"off\"."; exit 1; }
+import json, os, sys
+try:
+    with open(os.environ['CONFIG_PATH']) as f:
+        value = json.load(f).get(os.environ['CONFIG_KEY'], '')
+except OSError:
+    value = ''
+sys.exit(0 if value in ('', 'on', 'off') else 1)
+PYEOF
+}
 vpc_bpa_options() {
   aws_cmd ec2 describe-vpc-block-public-access-options \
     --query 'VpcBlockPublicAccessOptions.[InternetGatewayBlockMode,ExclusionsAllowed]' \
@@ -686,22 +710,97 @@ vpc_bpa_exclusion_of() {
   [[ -n "$pending" ]] && echo "$pending"
   return 0
 }
+# Whether ${STACK_PREFIX}NetworkExclusions is there: "yes", "no" or "unread".
+# One whose first create failed is not: cdk deploy deletes it and makes it anew.
+exclusions_stack() {
+  local status
+  if status=$(aws_cmd cloudformation describe-stacks --stack-name "${STACK_PREFIX}NetworkExclusions" \
+      --query 'Stacks[0].StackStatus' --output text 2>&1); then
+    case "${status%$'\r'}" in
+      ROLLBACK_COMPLETE|ROLLBACK_FAILED|REVIEW_IN_PROGRESS) echo no;;
+      *) echo yes;;
+    esac
+  elif [[ "$status" == *"does not exist"* ]]; then
+    echo no
+  else
+    echo unread
+  fi
+}
+# What a deploy meets where the mode could not be read and the block is on.
+vpc_bpa_unknown() {
+  if [[ "$VPC_BPA_EXCLUSIONS" == "on" ]]; then
+    warn "$VPC_BPA_EXCLUSIONS_KEY is on, which is enough where the mode is block-ingress: $VPC_BPA_GUIDE."
+  else
+    warn "If it is on, ${STACK_PREFIX}Compute fails at its CloudFront VPC origin: $VPC_BPA_GUIDE."
+  fi
+}
+# The setting is on, its stack is not there, and the deployment's VPC ($1) or a
+# private subnet of it is excluded already. What EC2 answers to a second
+# exclusion of the same subnet is not measured, so none is asked for.
+exclusions_there_already() {
+  [[ "$IGNORE_VPC_BPA" == "true" ]] && return 0
+  err "$VPC_BPA_EXCLUSIONS_KEY is on in $DEPLOY_CONFIG, and there is no ${STACK_PREFIX}NetworkExclusions, but"
+  err "the deployment's VPC $1 or a private subnet of it already holds an allow-bidirectional exclusion: one made"
+  err "by hand, or one kept when that stack was deleted. Whether the stack can make its own beside it is not measured."
+  err "Take the key out of the file and run this command again: it then reads which exclusions are there, and says"
+  err "what is still missing. To deploy as things are: --ignore-vpc-block-public-access. More: $VPC_BPA_GUIDE."
+  exit 1
+}
+# The mode is off and the setting is on: the VPC origin is not at risk, but the
+# stack of exclusions is made all the same, so what would fail it is read here.
+# $1: ExclusionsAllowed.
+check_exclusions_before_a_block() {
+  local vpc subnets listing id
+  if ! vpc="$(deployment_vpc)"; then
+    warn "Could not read whether the deployment's subnets are excluded already (ec2:DescribeVpcs refused): going on."
+    return 0
+  fi
+  if [[ -n "$vpc" ]]; then
+    case "$(exclusions_stack)" in
+      yes)    return 0;;
+      unread) warn "Could not read whether ${STACK_PREFIX}NetworkExclusions is there (cloudformation:DescribeStacks refused): going on."
+              return 0;;
+    esac
+  fi
+  if [[ "$1" == "not-allowed" && "$IGNORE_VPC_BPA" != "true" ]]; then
+    err "$VPC_BPA_EXCLUSIONS_KEY is on in $DEPLOY_CONFIG, but this account may not make exclusions"
+    err "(ExclusionsAllowed: not-allowed, set by its organization). The mode is off, so none is needed now: take the key out."
+    err "To deploy as things are: --ignore-vpc-block-public-access. More: $VPC_BPA_GUIDE."
+    exit 1
+  fi
+  [[ -n "$vpc" ]] || return 0
+  if ! listing="$(vpc_bpa_exclusions)" || ! subnets="$(deployment_private_subnets "$vpc")"; then
+    warn "Could not read whether the deployment's subnets are excluded already (ec2:DescribeSubnets or"
+    warn "ec2:DescribeVpcBlockPublicAccessExclusions refused): going on."
+    return 0
+  fi
+  for id in $vpc $subnets; do
+    if [[ -n "$(vpc_bpa_exclusion_of "$id" "$listing")" ]]; then exclusions_there_already "$vpc"; fi
+  done
+}
 check_vpc_block_public_access() {
   local answer mode exclusions_allowed vpc="" unread=""
+  check_exclusions_setting
   if ! answer="$(vpc_bpa_options)"; then
     warn "Could not read VPC Block Public Access in $ACCOUNT_ID/$AWS_REGION (most often ec2:DescribeVpcBlockPublicAccessOptions"
     warn "is refused, or this AWS CLI does not know the call): going on without the check."
-    warn "If it is on, ${STACK_PREFIX}Compute fails at its CloudFront VPC origin: $VPC_BPA_GUIDE."
+    vpc_bpa_unknown
     return 0
   fi
   read -r mode exclusions_allowed <<< "${answer%$'\r'}" || true
   VPC_BPA_MODE="$mode"
+  VPC_BPA_ALLOWED="$exclusions_allowed"
   case "$mode" in
-    off) log "VPC Block Public Access is off in $ACCOUNT_ID/$AWS_REGION"; return 0;;
+    off)
+      log "VPC Block Public Access is off in $ACCOUNT_ID/$AWS_REGION"
+      if [[ "$VPC_BPA_EXCLUSIONS" == "on" && "$NETWORK_ONLY" != "true" ]]; then
+        check_exclusions_before_a_block "$exclusions_allowed"
+      fi
+      return 0;;
     block-ingress|block-bidirectional) ;;
     *)
       warn "VPC Block Public Access in $ACCOUNT_ID/$AWS_REGION: the read gave no mode this script knows ('$mode'): going on without the check."
-      warn "If it is on, ${STACK_PREFIX}Compute fails at its CloudFront VPC origin: $VPC_BPA_GUIDE."
+      vpc_bpa_unknown
       return 0;;
   esac
 
@@ -755,6 +854,21 @@ check_vpc_block_public_access() {
       done
     fi
   fi
+  # The setting is on: does the stack of exclusions make what is missing?
+  local option_stack=""
+  if [[ "$VPC_BPA_EXCLUSIONS" == "on" && -z "$unread" ]]; then
+    option_stack=no
+    if [[ -n "$vpc" ]]; then option_stack="$(exclusions_stack)"; fi
+    if [[ "$option_stack" == "no" ]]; then
+      if [[ -n "$vpc_done$vpc_waiting$subnet_waiting" || ( -n "$subnets" && "$missing" != "$subnets" ) ]]; then
+        exclusions_there_already "$vpc"
+      elif [[ "$mode" == "block-ingress" && "$exclusions_allowed" != "not-allowed" && ( -z "$vpc" || -n "$subnets" ) ]]; then
+        log "$VPC_BPA_EXCLUSIONS_KEY is on: ${STACK_PREFIX}NetworkExclusions excludes the load balancer's private subnets"
+        log "(allow-bidirectional) before ${STACK_PREFIX}Compute makes its VPC origin: going on."
+        return 0
+      fi
+    fi
+  fi
   if [[ -n "$vpc_done" ]]; then
     log "The deployment's VPC $vpc is excluded from it ($vpc_done, allow-bidirectional): going on."
     info "That a VPC origin is accepted under an exclusion of the whole VPC is AWS's statement; this sample has not measured it."
@@ -800,6 +914,18 @@ check_vpc_block_public_access() {
     bpa_say "The deployment's VPC $vpc holds no finished allow-bidirectional exclusion, and of its private subnets"
     bpa_say "($subnets) these hold none either: $missing."
     if [[ -n "$waiting" ]]; then bpa_say "Still being made: $waiting."; fi
+  fi
+  if [[ "$VPC_BPA_EXCLUSIONS" == "on" && "$only_waiting" != "true" ]]; then
+    case "$option_stack" in
+      yes)    bpa_say "$VPC_BPA_EXCLUSIONS_KEY is on, but ${STACK_PREFIX}NetworkExclusions is there already: it does not make again"
+              bpa_say "an exclusion that was deleted.";;
+      unread) bpa_say "$VPC_BPA_EXCLUSIONS_KEY is on, but whether ${STACK_PREFIX}NetworkExclusions is there could not be read"
+              bpa_say "(cloudformation:DescribeStacks).";;
+      *)      if [[ "$mode" == "block-bidirectional" ]]; then
+                bpa_say "$VPC_BPA_EXCLUSIONS_KEY is on, but it excludes the private subnets alone, which is not enough under $mode:"
+                bpa_say "take the key out of $DEPLOY_CONFIG before you have the VPC excluded."
+              fi;;
+    esac
   fi
   if [[ "$go_on" == "true" ]]; then
     warn "--ignore-vpc-block-public-access: going on."
@@ -874,6 +1000,10 @@ check_vpc_block_public_access() {
         for subnet in $missing; do bpa_create "--subnet-id $subnet"; done
       fi
       err "  2. Run this command again as it is, once each exclusion's State is create-complete."
+    fi
+    if [[ "$VPC_BPA_EXCLUSIONS" != "on" && "$mode" == "block-ingress" && ( -z "$vpc" || ( -n "$subnets" && "$missing" == "$subnets" ) ) ]]; then
+      err "  Or, in place of these steps, have the deploy make them, if whoever set the block agrees:"
+      err "  \"$VPC_BPA_EXCLUSIONS_KEY\": \"on\" in $DEPLOY_CONFIG, and this command again."
     fi
     err "  Or deploy in an account or Region where the mode is off."
   fi
@@ -1116,6 +1246,9 @@ elif [[ "$METERING" == "detach" ]]; then
 else
   info "Deploying the five base stacks (CDK resolves dependencies)."
 fi
+if [[ "$VPC_BPA_EXCLUSIONS" == "on" && "$NETWORK_ONLY" != "true" ]]; then
+  info "With them ${STACK_PREFIX}NetworkExclusions, before ${STACK_PREFIX}Compute ($VPC_BPA_EXCLUSIONS_KEY is on)."
+fi
 info "No image build — ECS pulls the unmodified official Open WebUI image."
 # The model-refresher Lambda is enabled by the CDK context flag
 # `enableModelRefresh`. Forward it from the ENABLE_MODEL_REFRESH env var (.env
@@ -1357,10 +1490,16 @@ if [[ "$NETWORK_ONLY" == "true" ]]; then
   echo -e "  ${GREEN}VPC:${NC}              ${BOLD}${NETWORK_VPC:-<not in $OUTPUTS_FILE: read the VpcId output of ${STACK_PREFIX}Network>}${NC}"
   echo -e "  ${GREEN}Private subnets:${NC}  ${BOLD}${NETWORK_SUBNETS:-<not in $OUTPUTS_FILE: read the PrivateSubnetIds output of ${STACK_PREFIX}Network>}${NC}"
   echo ""
-  if [[ "$VPC_BPA_MODE" == "block-bidirectional" ]]; then
+  if [[ "$VPC_BPA_EXCLUSIONS" == "on" && "$VPC_BPA_MODE" != "block-bidirectional" && "$VPC_BPA_ALLOWED" != "not-allowed" ]]; then
+    info "Nothing else is deployed. $VPC_BPA_EXCLUSIONS_KEY is on: a run without --network-only has"
+    info "${STACK_PREFIX}NetworkExclusions exclude these private subnets, so do not exclude them by hand: $VPC_BPA_GUIDE."
+  elif [[ "$VPC_BPA_MODE" == "block-bidirectional" ]]; then
     info "Nothing else is deployed. VPC Block Public Access is on here (block-bidirectional): have the VPC excluded"
     info "(allow-bidirectional) before the next run. Its private subnets alone are not enough by AWS's statement, which"
     info "has the NAT gateways in the public subnets blocked as well: $VPC_BPA_GUIDE."
+    if [[ "$VPC_BPA_EXCLUSIONS" == "on" ]]; then
+      info "$VPC_BPA_EXCLUSIONS_KEY is on, which excludes the private subnets alone: take the key out of $DEPLOY_CONFIG."
+    fi
   else
     info "Nothing else is deployed. Where VPC Block Public Access is on, have each of these private subnets"
     info "excluded (allow-bidirectional), or the VPC, before the next run: $VPC_BPA_GUIDE."

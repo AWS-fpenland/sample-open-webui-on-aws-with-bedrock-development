@@ -52,6 +52,8 @@ export interface Synthesis {
   warnings: string[];
   /** Termination protection by stack name, as the assembly's manifest gives it to `cdk deploy`. */
   terminationProtection: Record<string, boolean>;
+  /** The stacks each stack is deployed after, by stack name, as the manifest gives them to `cdk deploy`. */
+  dependencies: Record<string, string[]>;
 }
 
 /**
@@ -70,15 +72,20 @@ export function synthesize(args: string[], without: string[] = []): Synthesis {
     const templates: Record<string, Template> = {};
     const warnings: string[] = [];
     const terminationProtection: Record<string, boolean> = {};
+    const dependencies: Record<string, string[]> = {};
     if (r.status === 0) {
       for (const file of fs.readdirSync(outDir).filter((f) => f.endsWith('.template.json'))) {
         templates[file.replace('.template.json', '')] = JSON.parse(fs.readFileSync(path.join(outDir, file), 'utf-8'));
       }
       const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf-8'));
-      for (const [id, artifact] of Object.entries(manifest.artifacts as Record<string, any>)) {
+      const artifacts = manifest.artifacts as Record<string, any>;
+      const stackName = (id: string): string => artifacts[id].properties.stackName ?? id;
+      for (const [id, artifact] of Object.entries(artifacts)) {
         if (artifact.type === 'aws:cloudformation:stack') {
+          dependencies[stackName(id)] = ((artifact.dependencies ?? []) as string[])
+            .filter((d) => artifacts[d].type === 'aws:cloudformation:stack').map(stackName).sort();
           // The manifest names the stack only where its name is not the artifact's id.
-          terminationProtection[artifact.properties.stackName ?? id] = artifact.properties.terminationProtection === true;
+          terminationProtection[stackName(id)] = artifact.properties.terminationProtection === true;
         }
         // Annotations are in the manifest, or in the file the manifest names.
         const metadata = artifact.additionalMetadataFile
@@ -91,7 +98,7 @@ export function synthesize(args: string[], without: string[] = []): Synthesis {
         }
       }
     }
-    return { status: r.status, output: `${r.stdout}\n${r.stderr}`, templates, warnings, terminationProtection };
+    return { status: r.status, output: `${r.stdout}\n${r.stderr}`, templates, warnings, terminationProtection, dependencies };
   } finally {
     fs.rmSync(outDir, { recursive: true, force: true });
   }
