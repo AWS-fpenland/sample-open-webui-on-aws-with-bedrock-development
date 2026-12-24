@@ -892,10 +892,10 @@ aws rds describe-db-instances --filters "Name=db-cluster-id,Values=$CLUSTER" \
 
 - **Do it before AWS moves the cluster.** A cluster that already runs a newer
   version does not go back to `17.7`.
-- **Patches are then yours to follow.** AWS patches a long-term support version
-  about once a year, and more often for critical fixes. In between,
-  `aws rds describe-pending-maintenance-actions` lists what waits for you.
-- **AWS can still upgrade the cluster** for a critical security issue, or when
+- **AWS still patches the cluster within `17.7`**, about once a year and sooner
+  for critical fixes. To take a patch earlier, look for it with
+  `aws rds describe-pending-maintenance-actions`.
+- **AWS can still move it to a newer version** for a critical security issue, or when
   its version reaches the end of support.
 - **Read it again after a deployment that replaces or adds an instance.** The
   template does not carry this setting.

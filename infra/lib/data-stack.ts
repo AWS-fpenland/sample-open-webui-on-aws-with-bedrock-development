@@ -99,8 +99,9 @@ export class DataStack extends cdk.Stack {
       // 2030-02-28); the others age out in ~12-18 months. This is the version
       // a cluster starts on, not one it is held to: automatic minor version
       // upgrade is on, the service's default, and Aurora then moves the cluster
-      // to a newer minor in its maintenance window, off the LTS one. The guide,
-      // "Aurora engine version", says how to turn it off:
+      // to a newer minor in its maintenance window, off the LTS one. How to turn
+      // it off: docs/AWS_DEPLOYMENT_GUIDE.md, "Stay on the long-term support
+      // version". What AWS says of it:
       // https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Updates.LTS.html
       // When bumping, prefer the current LTS minor and re-check the
       // release calendar rather than picking the newest available number:
