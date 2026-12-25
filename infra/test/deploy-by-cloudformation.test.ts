@@ -122,7 +122,8 @@ describe('the default deployment, its address given with appHost', () => {
   });
 
   // On, the orjson library parses each request body and renders each JSON
-  // response; the image's default is on from v0.12.0 (PYSEC-2026-4403 to 4406).
+  // response; the image's default is on from v0.12.0 to v0.14.0, and later
+  // releases ignore the name (PYSEC-2026-4403, 4405 and 4406).
   test('orjson is off in the task definition, and is no operator setting', () => {
     expect(appEnvironment(s.templates['OpenWebUI-Compute']).ENABLE_ORJSON).toBe('false');
     expect(SETTINGS.setByStack.ENABLE_ORJSON).toBe('false');
@@ -314,7 +315,7 @@ describe('appEnv is held to the list of operator settings', () => {
     ['a URL with a key in its query', '{"OPENAI_API_BASE_URLS":"https://proxy.example.com/v1?api_key=example-value"}', 'OPENAI_API_BASE_URLS'],
     // Off, the application signs every visitor in as an administrator.
     ['sign-in switched off', '{"WEBUI_AUTH":"False"}', 'WEBUI_AUTH'],
-    // On, orjson parses every request body (PYSEC-2026-4403 to 4406).
+    // On, orjson parses every request body (PYSEC-2026-4403, 4405 and 4406).
     ['orjson switched on', '{"ENABLE_ORJSON":"true"}', 'ENABLE_ORJSON'],
     ['something that is not an object', '["WEBUI_NAME"]', 'appEnv'],
   ])('%s: synth refuses, names it and does not print the value', (_what, appEnv, name) => {
