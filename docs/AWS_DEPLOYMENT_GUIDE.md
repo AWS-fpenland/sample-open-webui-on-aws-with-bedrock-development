@@ -410,25 +410,38 @@ Whichever release you name, the Compute stack sets `ENABLE_ORJSON=false` in
 the task definition (`setByStack` in
 [`config/app-settings.json`](../config/app-settings.json)): `appEnv` cannot
 change it, and a `.env` line that gives it any value but `false` stops the
-deploy. With that setting on, the `orjson` library parses every request body
-and renders every JSON response. It is off by default at v0.11.3 and on by
-default from v0.12.0, and the release of the library that Open WebUI pins
-(3.11.9, read at v0.11.3, v0.12.0, v0.13.5 and v0.14.0) is in the range of
-four advisories that had no fixed release on 2026-12-11: PYSEC-2026-4403,
-PYSEC-2026-4404, PYSEC-2026-4405 and PYSEC-2026-4406. A deployment made from
-an earlier commit of this sample with an image of v0.12.0 or later runs with
-the setting on: deploy it again from this commit or a later one, with the same
-image.
+deploy. What it does depends on the release:
 
-The setting covers Open WebUI's own JSON code and nothing else. The library is
-still in the image, and other packages there call it by themselves (read in
-the packages that `backend/requirements.txt` brings in at v0.11.3 and v0.14.0,
-not run): `chromadb` and `pymilvus` as the vector store, which the stack fixes
-to pgvector; `pymilvus` and, from 1.20.0 (at v0.14.0), `qdrant-client` behind
-an external knowledge connection to Milvus or Qdrant, which only an
-administrator can add; and `langsmith` before 0.16.11, when LangSmith tracing
-is switched on, which no setting of this sample does. Until a fixed release is
-in the image, add no Milvus or Qdrant knowledge connection.
+- **v0.11.3 to v0.14.0.** With the setting on, the `orjson` library parses
+  every request body and renders every JSON response. It is off by default at
+  v0.11.3 and on by default from v0.12.0. The release of the library that Open
+  WebUI pins (3.11.9, read at v0.11.3, v0.12.0, v0.13.5 and v0.14.0) is in the
+  range of three advisories that had no fixed release on 2026-12-25:
+  PYSEC-2026-4403, PYSEC-2026-4405 and PYSEC-2026-4406. A deployment made from
+  an earlier commit of this sample with an image of v0.12.0 to v0.14.0 may run
+  with the setting on: deploy it again from this commit or a later one, with
+  the same image.
+- **v0.14.1 and later.** Open WebUI ignores the setting: its own code parses
+  JSON with the `jiter` library instead (read at v0.14.1 and v0.14.3). The
+  stack still sets it, for a deployment that names an earlier release. It
+  leaves `ENABLE_JITER` at its default, on: api.osv.dev listed no advisory for
+  `jiter` on 2026-12-25.
+
+At every one of these releases the `orjson` library is still in the image, and
+other packages there call it by themselves, whatever the setting (read in the
+packages, not run):
+
+- `chromadb`, as the vector store, which the stack fixes to pgvector;
+- `qdrant-client` from 1.20.0 (v0.13.5 and later; v0.12.0 has 1.18.0) and
+  `pymilvus` 2.6.14 (up to v0.14.0; the 2.6.19 of v0.14.1 and v0.14.3 does
+  not), behind an external knowledge connection to Qdrant or Milvus, which
+  only an administrator can add;
+- `langsmith` before 0.16.11 (at v0.11.3 and v0.14.0; not in the image at
+  v0.14.1 and v0.14.3), when LangSmith tracing is switched on, which no
+  setting of this sample does.
+
+Until a fixed release is in the image, add no Qdrant knowledge connection, and
+no Milvus one before v0.14.1.
 
 Whichever release you name, a PDF that a person uploads is read inside the
 application task, by the `pypdf` library, as long as no content extraction

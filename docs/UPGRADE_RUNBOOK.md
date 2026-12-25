@@ -77,12 +77,13 @@ Release notes are published at
 <https://github.com/open-webui/open-webui/releases>. Choose an official release
 that you have reviewed rather than asserting that the newest release is safe.
 
-The stack sets `ENABLE_ORJSON=false` for every release, because the `orjson`
-release Open WebUI pins is under four advisories with no fixed release
+The stack sets `ENABLE_ORJSON=false` for every release. It matters for a target
+up to v0.14.0, whose `orjson` library is under advisories with no fixed
+release; from v0.14.1 Open WebUI ignores it
 ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#2-select-the-upstream-image-behavior)).
-In the target's `backend/requirements.txt`, read which `orjson` it pins, and
-whether the release notes name a package the image now uses in its place. The
-setting stays until the pinned release is outside all four ranges.
+There is nothing to change for either. Other packages in the image still call
+`orjson`: before you add a Qdrant knowledge connection, read which release the
+target's `backend/requirements.lock` pins, and whether an advisory lists it.
 
 Preview resolution without changing AWS resources:
 

@@ -516,16 +516,18 @@ export class ComputeStack extends cdk.Stack {
         // users it refuses sign-in. Fixed here so no operator setting can
         // change it.
         WEBUI_AUTH: 'true',
-        // Open WebUI's own JSON code stays on Python's json module. With
-        // ENABLE_ORJSON on (the image's default from v0.12.0; off at v0.11.3)
-        // the orjson library parses every request body and renders every JSON
-        // response, and the release Open WebUI pins (3.11.9, read at v0.11.3,
-        // v0.12.0, v0.13.5 and v0.14.0) is in the range of four advisories
-        // that have no fixed release: PYSEC-2026-4403, PYSEC-2026-4404,
+        // For an image from v0.11.3 to v0.14.0: Open WebUI's own JSON code
+        // stays on Python's json module. With ENABLE_ORJSON on (the image's
+        // default from v0.12.0 to v0.14.0) the orjson library parses every
+        // request body and renders every JSON response, and the release Open
+        // WebUI pins (3.11.9) is in the range of three advisories that have
+        // no fixed release (read 2026-12-25): PYSEC-2026-4403,
         // PYSEC-2026-4405 and PYSEC-2026-4406. Fixed here so no operator
         // setting can turn it on.
-        // It goes back to the application's default once an orjson release
-        // fixes all four and the Open WebUI release deployed pins that one.
+        // From v0.14.1 Open WebUI parses with jiter and ignores this name. It
+        // stays because an operator can name an earlier release, and it costs
+        // nothing on a later one. ENABLE_JITER is left at its default (on):
+        // no advisory is listed for jiter.
         // What it does not cover: docs/AWS_DEPLOYMENT_GUIDE.md, "Select the
         // upstream image behavior".
         ENABLE_ORJSON: 'false',
