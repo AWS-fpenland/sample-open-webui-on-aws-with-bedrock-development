@@ -2237,7 +2237,7 @@ describe('scripts/deploy-settings.py: which .env lines the task carries', () => 
   });
 
   test('orjson cannot be switched on: ENABLE_ORJSON is the stack\'s, and another value stops', () => {
-    // On, the orjson library parses every request body (PYSEC-2026-4403 to 4406).
+    // On, the orjson library parses every request body (PYSEC-2026-4403, 4405 and 4406).
     for (const value of ['True', 'true', '1']) {
       const r = settings(`WEBUI_NAME=A\nENABLE_ORJSON=${value}\n`);
       expect(r.status).toBe(2);

@@ -424,20 +424,22 @@ deploy. What it does depends on the release:
 - **v0.14.1 and later.** Open WebUI ignores the setting: its own code parses
   JSON with the `jiter` library instead (read at v0.14.1 and v0.14.3). The
   stack still sets it, for a deployment that names an earlier release. It
-  leaves `ENABLE_JITER` at its default, on: api.osv.dev listed no advisory for
-  `jiter` on 2026-12-25.
+  leaves `ENABLE_JITER` at its default, on. Open WebUI's release notes say to
+  turn that off if you had turned `ENABLE_ORJSON` off to keep Python's parser;
+  here it was off for the advisories, and api.osv.dev listed none for `jiter`
+  on 2026-12-25.
 
-At every one of these releases the `orjson` library is still in the image, and
-other packages there call it by themselves, whatever the setting (read in the
-packages, not run):
+At every one of these releases the `orjson` library is still in the standard
+image, and other packages there call it by themselves, whatever the setting
+(read in the packages, not run):
 
-- `chromadb`, as the vector store, which the stack fixes to pgvector;
-- `qdrant-client` from 1.20.0 (v0.13.5 and later; v0.12.0 has 1.18.0) and
+- `chromadb`, only where it is the vector store; the stack uses pgvector;
+- `qdrant-client` from 1.20.0 (v0.13.4 and later; v0.13.3 has 1.18.0) and
   `pymilvus` 2.6.14 (up to v0.14.0; the 2.6.19 of v0.14.1 and v0.14.3 does
   not), behind an external knowledge connection to Qdrant or Milvus, which
   only an administrator can add;
-- `langsmith` before 0.16.11 (at v0.11.3 and v0.14.0; not in the image at
-  v0.14.1 and v0.14.3), when LangSmith tracing is switched on, which no
+- `langsmith` before 0.16.11 (up to v0.14.0; not in the image at v0.14.1 and
+  v0.14.3), when LangSmith tracing is switched on, which no
   setting of this sample does.
 
 Until a fixed release is in the image, add no Qdrant knowledge connection, and

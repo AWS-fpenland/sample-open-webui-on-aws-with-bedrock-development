@@ -82,8 +82,9 @@ up to v0.14.0, whose `orjson` library is under advisories with no fixed
 release; from v0.14.1 Open WebUI ignores it
 ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#2-select-the-upstream-image-behavior)).
 There is nothing to change for either. Other packages in the image still call
-`orjson`: before you add a Qdrant knowledge connection, read which release the
-target's `backend/requirements.lock` pins, and whether an advisory lists it.
+`orjson`: before you add a Qdrant knowledge connection, or a Milvus one before
+v0.14.1, read which release the target's `backend/requirements.lock` pins
+(`backend/requirements.txt` before v0.13.4), and whether an advisory lists it.
 
 Preview resolution without changing AWS resources:
 
