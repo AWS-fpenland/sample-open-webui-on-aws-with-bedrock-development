@@ -395,7 +395,7 @@ Of the names the stack takes or sets, these are stored:
 | Name | Where to change it on a deployment that exists |
 |---|---|
 | `WEBUI_URL` | Admin Panel → Settings → General, **WebUI URL** ([below](#the-stored-address)) |
-| `DEFAULT_USER_ROLE`, `ENABLE_SIGNUP` | Admin Panel → Settings → Authentication, **Default User Role** and **New Sign Ups** |
+| `DEFAULT_USER_ROLE`, `ENABLE_SIGNUP` | Admin Panel → Settings → Authentication, **Default User Role** and **New Sign Ups**. **New Sign Ups** has no effect here while **Login Form** is off, as the stack sets it, and does not govern sign-in through Cognito. |
 | `ENABLE_LOGIN_FORM` | Admin Panel → Settings → Authentication, **Login Form** |
 | `ENABLE_OLLAMA_API` | Admin Panel → Settings → Connections |
 | `ENABLE_OPENAI_API`, `OPENAI_API_BASE_URLS` | Admin Panel → Settings → Connections. The sample's seeder adds its own connections there at each start and turns the setting on when it does. |
@@ -437,7 +437,14 @@ To set it, as an administrator:
 
 1. Read `AppUrl` ([Confirm stack state and outputs](#1-confirm-stack-state-and-outputs)).
 2. Open Admin Panel → Settings → General and write that value in **WebUI URL**.
-3. Save, and reload the pages that are open.
+3. Save. Close pages that are open at any other address, and reload those at
+   `AppUrl`.
+
+The setting holds one address, so from v0.14.2 only `AppUrl` works without the
+fault. A deployment with a custom domain still answers on its `cloudfront.net`
+name, and a chat opened there reconnects without pause although the setting is
+right. After you add a domain, tell people to close their pages on the
+`cloudfront.net` name and to open `AppUrl`.
 
 Do this before an upgrade to v0.14.2 or later
 ([upgrade runbook](UPGRADE_RUNBOOK.md#before-v0142-check-the-stored-address)).
@@ -2399,7 +2406,9 @@ The stack can attach a custom domain/certificate to CloudFront, but it does not
 create Route 53 records. Create the appropriate DNS record after deployment.
 The app client's callback and sign-out addresses name the domain from the same
 deploy. Open WebUI's own stored address does not follow: on a deployment that
-exists, set it after the deploy ([The stored address](#the-stored-address)). If
+exists, set it after the deploy, and have people close their pages on the
+`cloudfront.net` name and open `AppUrl`
+([The stored address](#the-stored-address)). If
 you set `CORS_ALLOW_ORIGIN`, add the new address to it in the same deploy.
 
 ### Additional providers
@@ -3335,9 +3344,15 @@ that call until you add `bedrock-mantle:CreateInference` to it
 
 ### An open chat reconnects without pause
 
-On Open WebUI v0.14.2 or v0.14.3 the likely cause is a stored address that is
-not the one people open. Set it as in
-[The stored address](#the-stored-address).
+On Open WebUI v0.14.2 or v0.14.3 the likely cause is that the address in the
+browser is not the stored one. Check in this order:
+
+1. Compare the address in the browser with the `AppUrl` output. If they
+   differ, for example because the page is open on the `cloudfront.net` name of
+   a deployment with a custom domain, close the page and open `AppUrl`.
+   Reloading it does not help.
+2. If they are equal, compare **WebUI URL** with `AppUrl`, and set it as in
+   [The stored address](#the-stored-address).
 
 What it looks like:
 

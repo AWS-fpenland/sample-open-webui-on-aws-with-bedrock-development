@@ -216,6 +216,9 @@ address is a row.
 2. As an administrator, open Admin Panel → Settings → General and read
    **WebUI URL**.
 3. If it is empty or is not `AppUrl`, write `AppUrl` there and save.
+4. If the deployment has a custom domain, tell people to close their pages on
+   its `cloudfront.net` name and to open `AppUrl`: from v0.14.2 a chat on the
+   other name reconnects without pause.
 
 A database restored or copied into another deployment holds the address of the
 first one. Set **WebUI URL** there to that deployment's own `AppUrl`.
