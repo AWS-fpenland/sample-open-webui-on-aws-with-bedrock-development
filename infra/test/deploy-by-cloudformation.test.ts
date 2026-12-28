@@ -105,9 +105,16 @@ describe('the default deployment, its address given with appHost', () => {
     expect(appEnvironment(s.templates['OpenWebUI-Compute']).DEFAULT_USER_ROLE).toBe('pending');
     const container = resourcesOfType(s.templates['OpenWebUI-Compute'], 'AWS::ECS::TaskDefinition')[0]
       .resource.Properties.ContainerDefinitions[0];
-    expect((container.Environment as any[]).slice(-3).map((e) => e.Name))
-      .toEqual(['WEBUI_NAME', 'ENABLE_SIGNUP', 'DEFAULT_USER_ROLE']);
-    expect(SETTINGS.operatorDefaults).toEqual({ DEFAULT_USER_ROLE: 'pending' });
+    expect((container.Environment as any[]).slice(-5).map((e) => e.Name)).toEqual([
+      'WEBUI_NAME', 'ENABLE_SIGNUP', 'DEFAULT_USER_ROLE', 'PDF_LOADER_MAX_CONTENT_BYTES', 'PDF_LOADER_MAX_TEXT_CHARS',
+    ]);
+    expect(SETTINGS.operatorDefaults.DEFAULT_USER_ROLE).toBe('pending');
+  });
+
+  test('an appEnv without the PDF limits: the task definition carries the stack\'s values', () => {
+    const env = appEnvironment(s.templates['OpenWebUI-Compute']);
+    expect(env.PDF_LOADER_MAX_CONTENT_BYTES).toBe('75000000');
+    expect(env.PDF_LOADER_MAX_TEXT_CHARS).toBe('60000000');
   });
 
   test('a default is given to operator settings only, so appEnv can replace each', () => {
@@ -119,6 +126,17 @@ describe('the default deployment, its address given with appHost', () => {
     expect(appEnvironment(s.templates['OpenWebUI-Compute']).WEBUI_AUTH).toBe('true');
     expect(SETTINGS.setByStack.WEBUI_AUTH).toBe('true');
     expect(SETTINGS.operatorSettings).not.toContain('WEBUI_AUTH');
+  });
+
+  // Open WebUI takes this value for WEBUI_AUTH_COOKIE_SECURE too, when that
+  // name is not set: so it must stay unset, or say the same.
+  test('sign-in cookies go over HTTPS only, and that is no operator setting', () => {
+    const env = appEnvironment(s.templates['OpenWebUI-Compute']);
+    expect(env.WEBUI_SESSION_COOKIE_SECURE).toBe('true');
+    expect(env).not.toHaveProperty('WEBUI_AUTH_COOKIE_SECURE');
+    expect(SETTINGS.setByStack.WEBUI_SESSION_COOKIE_SECURE).toBe('true');
+    expect(SETTINGS.operatorSettings).not.toContain('WEBUI_SESSION_COOKIE_SECURE');
+    expect(SETTINGS.operatorSettings).not.toContain('WEBUI_AUTH_COOKIE_SECURE');
   });
 
   // On, the orjson library parses each request body and renders each JSON
@@ -270,11 +288,11 @@ describe('the config file: each deployment has its own image, address and settin
     const container = resourcesOfType(s.templates['OpenWebUI-Dev-Compute'], 'AWS::ECS::TaskDefinition')[0]
       .resource.Properties.ContainerDefinitions[0];
     expect((container.Environment as any[]).filter((e) => e.Name === 'DEFAULT_USER_ROLE')).toHaveLength(1);
-    // The operator's settings close the environment in the order given, as
-    // before there were defaults: a deployment that names the setting gets
-    // the task definition it had.
-    expect((container.Environment as any[]).slice(-2)).toEqual([
+    // The operator's settings keep the order given; the defaults it leaves
+    // out follow them.
+    expect((container.Environment as any[]).slice(-4)).toEqual([
       { Name: 'WEBUI_NAME', Value: 'Dev Chat' }, { Name: 'DEFAULT_USER_ROLE', Value: 'user' },
+      { Name: 'PDF_LOADER_MAX_CONTENT_BYTES', Value: '75000000' }, { Name: 'PDF_LOADER_MAX_TEXT_CHARS', Value: '60000000' },
     ]);
   }, 240_000);
 
