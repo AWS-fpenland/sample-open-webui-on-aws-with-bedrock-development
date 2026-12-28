@@ -205,26 +205,30 @@ the upgrade
 
 ### Before v0.14.2: check the stored address
 
-Do this before the deploy when the target is v0.14.2 or later and the running
-release is earlier. From v0.14.2 Open WebUI compares the browser's address with
-the one stored in its database, and a chat that is open reconnects without
-pause when they differ. The deploy does not correct the stored one: the task's
-`WEBUI_URL` counts only on a database with no row for the setting, and an empty
-address is a row.
+This section applies when the target is v0.14.2 or later and the running release
+is earlier. From v0.14.2 Open WebUI compares the browser's address with the one
+stored in its database, and a chat that is open reconnects without pause when
+they differ.
 
-1. Read the Compute stack's `AppUrl` output.
-2. As an administrator, open Admin Panel → Settings → General and read
-   **WebUI URL**.
-3. If it is empty or is not `AppUrl`, write `AppUrl` there and save.
+The sample writes the stored address: at each start of a task its seeder makes
+it equal to the stack's address. A database restored or copied from another
+deployment is put right in the same way. What is left to do:
+
+1. Deploy this version of the sample with the upgrade or before it. An earlier
+   version does not write the address.
+2. Read the Compute stack's `AppUrl` output.
+3. After the deploy, find the seeder's line that names `webui.url` in the
+   application's log. It says that the address was written, that it was equal
+   already, or that there was no row yet and Open WebUI writes it. All three are
+   good. If there is no such line, open Admin Panel → Settings → General as an
+   administrator, write `AppUrl` in **WebUI URL** and save.
 4. If the deployment has a custom domain, tell people to close their pages on
    its `cloudfront.net` name and to open `AppUrl`: from v0.14.2 a chat on the
    other name reconnects without pause.
 
-A database restored or copied into another deployment holds the address of the
-first one. Set **WebUI URL** there to that deployment's own `AppUrl`.
-
-If the deploy was made first, do the same before anyone opens a chat. The
-reason, and what the fault looks like, are in the deployment guide
+A value an administrator saved in **WebUI URL** is replaced at the next start.
+How to change the address, the seeder's lines, and what the fault looks like are
+in the deployment guide
 ([The stored address](AWS_DEPLOYMENT_GUIDE.md#the-stored-address),
 [An open chat reconnects without pause](AWS_DEPLOYMENT_GUIDE.md#an-open-chat-reconnects-without-pause)).
 

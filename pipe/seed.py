@@ -33,6 +33,14 @@ app's migrations, then idempotently upserts:
      only where a set does not name `store` yet: a value an administrator
      gave it, `true` too, stays.
 
+  4. The address people open (config `webui.url`, "WebUI URL" in the Admin
+     Panel), made equal to the task's WEBUI_URL. Open WebUI writes that row
+     once, on a database that has none, and reads the row from then on; from
+     v0.14.2 it compares the browser's `Origin` with the row when a page
+     opens its live connection. So this one is not kept as an administrator left it: a row
+     that differs is written at each start. A row that is missing is left to
+     Open WebUI, which writes it at the same start from the same WEBUI_URL.
+
 Together the three lanes expose the native capability snapshot plus dynamically
 discovered Claude models through one user-authenticated gateway. Availability
 still depends on the deployment account, region, and current service state.
@@ -41,6 +49,7 @@ Upsert semantics: INSERT the full row/config on a fresh install; on an existing
 install, refresh only the pipe `content` and (re)assert the two connections if
 absent — admin edits to valves, model visibility, or connection settings are
 preserved. `store` is put back where it is missing from a set of defaults.
+`webui.url` alone is replaced whenever it differs from the task's WEBUI_URL.
 Idempotent; failure never blocks the app.
 
 The connection lists (`openai.api_base_urls`, `openai.api_keys`,
@@ -50,11 +59,14 @@ under a lock that each seeder of this sample that writes them takes first
 connection once. The key `store` of the two sets of defaults is read and
 written inside the same transaction, under the same lock, by this seeder and
 by pipe/bedrock_gateway_seed.py, each with the same rule (seed_store_default):
-whichever comes second finds it named and writes nothing.
+whichever comes second finds it named and writes nothing. `webui.url` is read
+and written in a transaction of its own under the same lock.
 
 Environment (set by the CDK compute stack):
   GATEWAY_INFERENCE_URL  - gateway …/inference base URL (required to seed connections
                            and the `store` default; the compute stack always sets it)
+  WEBUI_URL              - the address people open, as Open WebUI itself gets it
+                           (`webui.url` is left alone without it)
   DATABASE_URL           - composed by the container command
 """
 
@@ -72,6 +84,9 @@ PIPE_PATH = os.environ.get("CLAUDE_PIPE_PATH", "/tmp/gateway_anthropic_pipe.py")
 FUNCTION_ID = "gateway_anthropic"
 WAIT_SECONDS = int(os.environ.get("SEED_TIMEOUT", "600"))
 GATEWAY_INFERENCE_URL = os.environ.get("GATEWAY_INFERENCE_URL", "").strip()
+# In lower case, because Open WebUI compares it to the letter with the browser's
+# `Origin`, which is. The stack gives a scheme and a host name, no path.
+WEBUI_URL = os.environ.get("WEBUI_URL", "").strip().lower()
 
 # The key of the PostgreSQL advisory lock under which a seeder of this sample
 # reads and writes Open WebUI's connection lists. The same number in every
@@ -247,10 +262,29 @@ def seed_store_default(cur) -> str:
     return "store: the default request parameters name it already, or are not a set this seeder can add to; left as they are"
 
 
+def seed_address(cur) -> str:
+    """Make Open WebUI's stored address equal to the task's WEBUI_URL."""
+    if not WEBUI_URL:
+        return "webui.url skipped (no WEBUI_URL)"
+    with connections_transaction(cur):
+        # Not _cfg_get: a missing row is not the same as a row that holds null.
+        cur.execute("SELECT value FROM config WHERE key = %s", ("webui.url",))
+        row = cur.fetchone()
+        if row is None:
+            # Not inserted here: Open WebUI may be inserting it now, and in some
+            # releases its start fails on a row that appeared meanwhile.
+            return "webui.url has no row yet; Open WebUI writes it from WEBUI_URL"
+        if row[0] == WEBUI_URL:
+            return "webui.url equals WEBUI_URL already; not written"
+        _cfg_set(cur, "webui.url", WEBUI_URL)
+        return "webui.url written: it differed from WEBUI_URL"
+
+
 def main():
     content = open(PIPE_PATH).read()
     deadline = time.time() + WAIT_SECONDS
     pipe_done = False
+    address_done = False
     conns_done = False
     while time.time() < deadline:
         try:
@@ -268,18 +302,22 @@ def main():
                         log.info(upsert_pipe(cur, content))
                         pipe_done = True
 
+                    if not address_done and table_exists(cur, "config"):
+                        log.info(seed_address(cur))
+                        address_done = True
+
                     if not conns_done and table_exists(cur, "config"):
                         log.info(seed_connections(cur))
                         conns_done = True
 
-            if pipe_done and conns_done:
+            if pipe_done and address_done and conns_done:
                 log.info("seeding complete")
                 return
         except Exception as e:  # noqa: BLE001
             log.info(f"waiting for database ({e.__class__.__name__}: {e})")
         time.sleep(10)
     log.warning(
-        f"gave up after {WAIT_SECONDS}s (pipe_done={pipe_done}, conns_done={conns_done}); "
+        f"gave up after {WAIT_SECONDS}s (pipe_done={pipe_done}, address_done={address_done}, conns_done={conns_done}); "
         "finish setup via the admin UI — see docs/GATEWAY_INTEGRATION_GUIDE.md"
     )
 

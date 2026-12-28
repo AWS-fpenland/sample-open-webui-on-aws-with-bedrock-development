@@ -3,7 +3,8 @@
 """pipe/seed.py and pipe/metering_seed.py: a second run changes nothing an
 administrator set, and what each writes the first time. For pipe/seed.py
 that is the Claude pipe, the two connections, and `store: false` in Open
-WebUI's two sets of default request parameters.
+WebUI's two sets of default request parameters. Its one exception is the
+stored address, `webui.url`, which follows the task's WEBUI_URL.
 
 The seeders write Open WebUI's `function` and `config` tables through
 psycopg2. The double below is that database: it answers exactly the
@@ -31,7 +32,7 @@ STORE_DEFAULTS = {key: {"custom_params": {"store": False}} for key in ("models.d
 
 
 def _load(name, monkeypatch, **env):
-    for key in ("METERING_ENABLED", "GATEWAY_INFERENCE_URL", "SEED_TIMEOUT", "DATABASE_URL"):
+    for key in ("METERING_ENABLED", "GATEWAY_INFERENCE_URL", "SEED_TIMEOUT", "DATABASE_URL", "WEBUI_URL"):
         monkeypatch.delenv(key, raising=False)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -250,6 +251,7 @@ class Cursor:
         elif text == "ROLLBACK":
             conn.end(commit=False)
         elif text == "SELECT value FROM config WHERE key = %s":
+            assert "config" in db.tables, f"{params[0]} read before the migrations made the table"
             assert conn in db.locks.values(), f"{params[0]} read by a connection that holds no lock"
             rows = {**db.config, **(conn.pending or {})}
             self.rows = [(json.loads(json.dumps(rows[params[0]])),)] if params[0] in rows else []
@@ -675,9 +677,120 @@ def test_a_chat_and_open_webui_s_own_request_on_gwr_over_the_seeded_database_say
     assert gateway.requests[-2][2]["store"] is True and "store" not in gateway.requests[-1][2] and len(gateway.kept) == 3
 
 
+# The stored address: Open WebUI writes `webui.url` once and reads the row from
+# then on, so the seeder makes it follow the task's WEBUI_URL.
+
+ADDRESS = "https://chat.example.com"
+
+
+def _address_writes(db):
+    return [key for _, key in db.config_writes if key == "webui.url"]
+
+
+@pytest.mark.parametrize("stored", ["", None, "https://dXXXXXXXXXXXXX.cloudfront.net", "http://chat.example.com", f"{ADDRESS}/", "https://Chat.example.com"])
+def test_a_stored_address_that_is_empty_or_another_is_replaced_once(monkeypatch, tmp_path, caplog, stored):
+    db = Database()
+    db.config["webui.url"] = stored
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY, WEBUI_URL=ADDRESS)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert db.config["webui.url"] == ADDRESS
+    assert "webui.url written" in caplog.text
+    assert db.lock_keys == {module.CONNECTIONS_LOCK} and db.locks == {} and db.refused == []
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        module.main()  # the next start finds it equal
+    assert _address_writes(db) == ["webui.url"]
+    assert "webui.url equals WEBUI_URL already; not written" in caplog.text
+
+
+def test_a_stored_address_that_is_equal_is_not_written(monkeypatch, tmp_path, caplog):
+    db = Database()
+    db.config["webui.url"] = ADDRESS
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY, WEBUI_URL=ADDRESS)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert db.config["webui.url"] == ADDRESS and _address_writes(db) == []
+    assert "webui.url equals WEBUI_URL already; not written" in caplog.text
+    assert "webui.url written" not in caplog.text
+
+
+def test_a_stored_address_with_no_row_is_left_to_open_webui(monkeypatch, tmp_path, caplog):
+    """Open WebUI inserts the row at the same start; a row the seeder put in
+    between its read and its insert could stop that start."""
+    db = Database()
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY, WEBUI_URL=ADDRESS)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert "webui.url" not in db.config and _address_writes(db) == []
+    assert "webui.url has no row yet" in caplog.text and "seeding complete" in caplog.text
+    assert db.locks == {} and db.refused == []
+
+
+@pytest.mark.parametrize("env", [{}, {"WEBUI_URL": ""}, {"WEBUI_URL": "  "}])
+def test_without_a_webui_url_the_stored_address_is_neither_read_nor_written(monkeypatch, tmp_path, caplog, env):
+    db = Database()
+    db.config["webui.url"] = "https://kept.example.com"
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, **env)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert db.config == {"webui.url": "https://kept.example.com"} and db.config_writes == []
+    assert db.lock_keys == set()  # no transaction: with no gateway either, nothing asks for the lock
+    assert "webui.url skipped (no WEBUI_URL)" in caplog.text and "seeding complete" in caplog.text
+
+
+def test_the_stored_address_is_written_in_lower_case_as_a_browser_sends_it(monkeypatch, tmp_path):
+    db = Database()
+    db.config["webui.url"] = ADDRESS
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, WEBUI_URL="https://Chat.Example.com")
+    module.main()
+    assert db.config["webui.url"] == ADDRESS and _address_writes(db) == []
+    db.config["webui.url"] = "https://Chat.Example.com"
+    module.main()
+    assert db.config["webui.url"] == ADDRESS
+
+
+def test_the_stored_address_needs_no_gateway_and_stays_written_when_the_connections_fail(monkeypatch, tmp_path, caplog):
+    db = Database()
+    db.config["webui.url"] = ""
+    db.config["openai.api_base_urls"] = 7  # not a list: the connections' step raises at every look
+    module, _, clock = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY, WEBUI_URL=ADDRESS)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert db.config["webui.url"] == ADDRESS and _address_writes(db) == ["webui.url"]
+    assert "address_done=True, conns_done=False" in caplog.text and sum(clock["slept"]) == 600
+
+    db = Database()
+    db.config["webui.url"] = ""
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, WEBUI_URL=ADDRESS)
+    module.main()
+    assert db.config == {"webui.url": ADDRESS}
+
+
+def test_a_stored_address_whose_write_fails_is_written_at_the_next_look(monkeypatch, tmp_path, caplog):
+    db = Database()
+    db.config["webui.url"] = ""
+    module, _, clock = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY, WEBUI_URL=ADDRESS)
+    write, failures = module._cfg_set, [ConnectionError("lost")]
+
+    def fails_once(cur, key, value):
+        if key == "webui.url" and failures:
+            raise failures.pop()
+        write(cur, key, value)
+
+    monkeypatch.setattr(module, "_cfg_set", fails_once)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert db.config["webui.url"] == ADDRESS and clock["slept"] == [10]
+    assert len(_gateway_connections(db)) == 2 and db.locks == {}
+    assert "seeding complete" in caplog.text
+
+
 def test_the_seeder_waits_for_the_config_table_without_writing_the_pipe_twice(monkeypatch, tmp_path):
     db = Database(tables=("function", "user"))
-    module, _, clock = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    module, _, clock = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY, WEBUI_URL=ADDRESS)
+    db.config["webui.url"] = ""  # the row the table comes with
     real_sleep = module.time.sleep
     updated = []
 
@@ -691,7 +804,8 @@ def test_the_seeder_waits_for_the_config_table_without_writing_the_pipe_twice(mo
     module.main()
     assert clock["slept"] == [10, 10, 10]
     assert db.functions["gateway_anthropic"]["updated_at"] == updated[0] == 1000  # written once, on the first look
-    assert len(_gateway_connections(db)) == 2
+    assert len(_gateway_connections(db)) == 2 and db.config["webui.url"] == ADDRESS
+    assert db.refused == []
 
 
 def test_the_seeder_gives_up_without_raising(monkeypatch, tmp_path):

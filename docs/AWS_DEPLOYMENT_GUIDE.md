@@ -388,13 +388,14 @@ a row for every setting that has none, with the task's value, and from then on
 it reads the row (`models/config.py`, `seed_defaults` and `get`, at v0.14.3).
 So the task's value counts only at the first start that finds no row, and a
 later change of it in `.env` or `appEnv` changes nothing. Change such a
-setting in the Admin Panel instead.
+setting in the Admin Panel instead. `WEBUI_URL` is the exception: the sample
+writes it into its row at each start that finds another value there.
 
 Of the names the stack takes or sets, these are stored:
 
 | Name | Where to change it on a deployment that exists |
 |---|---|
-| `WEBUI_URL` | Admin Panel → Settings → General, **WebUI URL** ([below](#the-stored-address)) |
+| `WEBUI_URL` | Not in the Admin Panel: in the stack's settings, by the domain ([below](#the-stored-address)) |
 | `DEFAULT_USER_ROLE`, `ENABLE_SIGNUP` | Admin Panel → Settings → Authentication, **Default User Role** and **New Sign Ups**. **New Sign Ups** has no effect here while **Login Form** is off, as the stack sets it, and does not govern sign-in through Cognito. |
 | `ENABLE_LOGIN_FORM` | Admin Panel → Settings → Authentication, **Login Form** |
 | `ENABLE_OLLAMA_API` | Admin Panel → Settings → Connections |
@@ -420,36 +421,48 @@ the stored address, and signs the connection in only if they are equal
 an open chat reconnects without pause
 ([the symptom](#an-open-chat-reconnects-without-pause)).
 
-On a new deployment the stored address is right from the first start, because
-the stack gives the task `WEBUI_URL`. It is wrong in these cases:
+You do not set it. At each start of a task the sample's seeder compares the
+stored address with the task's `WEBUI_URL`, which the stack makes from your
+domain or, without one, from the distribution's name. If they differ, it writes
+the task's, in lower case. So the stored address follows by itself when:
 
-- **The address changed**, for example when you added a custom domain. The
-  database still holds the earlier one.
-- **The database was first started without `WEBUI_URL`.** The database then
-  holds an empty address, and the application compares with the address of the
-  request as the task sees it. That one starts with `http://`, because
-  CloudFront ends HTTPS, so it never matches. An empty address is a stored
-  value too: a later start does not replace it.
-- **The database was restored or copied from another deployment.** It holds
-  that deployment's address.
+- **the address changes**, for example because you add a custom domain;
+- **the stored address is empty**, because the database was first started
+  without `WEBUI_URL`;
+- **the database was restored or copied from another deployment** and holds that
+  deployment's address.
 
-To set it, as an administrator:
+**Do not change the address in the Admin Panel.** A value saved there in
+**WebUI URL** is replaced at the next start of a task. Change it in the stack's
+settings: `domainName` with `certificateArn` (`--domain` and `--cert-arn`), then
+deploy ([Custom domain and DNS](#custom-domain-and-dns)). Give the domain in
+lower case: on a new database Open WebUI stores it as you wrote it, and the
+sample puts it in lower case only at the next start.
 
-1. Read `AppUrl` ([Confirm stack state and outputs](#1-confirm-stack-state-and-outputs)).
-2. Open Admin Panel → Settings → General and write that value in **WebUI URL**.
-3. Save. Close pages that are open at any other address, and reload those at
-   `AppUrl`.
+To see what a start did, read the application's log
+([Confirm runtime seeding](#3-confirm-runtime-seeding)). One line of
+`bedrock-gateway-seeder:` names `webui.url`:
 
-The setting holds one address, so from v0.14.2 only `AppUrl` works without the
-fault. A deployment with a custom domain still answers on its `cloudfront.net`
-name, and a chat opened there reconnects without pause although the setting is
-right. After you add a domain, tell people to close their pages on the
-`cloudfront.net` name and to open `AppUrl`.
+| The line says | What it means |
+|---|---|
+| `webui.url written: it differed from WEBUI_URL` | The stored address was replaced. |
+| `webui.url equals WEBUI_URL already; not written` | It was right. |
+| `webui.url has no row yet; Open WebUI writes it from WEBUI_URL` | The database had no address yet, as a new one has none. Open WebUI stores it itself at this start. |
 
-Do this before an upgrade to v0.14.2 or later
-([upgrade runbook](UPGRADE_RUNBOOK.md#before-v0142-check-the-stored-address)).
-After a change of the address, do it right after the deploy, before anyone
-opens a chat.
+Three limits:
+
+- The setting holds one address, so from v0.14.2 only `AppUrl` works without the
+  fault. A deployment with a custom domain still answers on its `cloudfront.net`
+  name, and a chat opened there reconnects without pause although the setting is
+  right. After you add a domain, tell people to close their pages on the
+  `cloudfront.net` name and to open `AppUrl`.
+- The task that started last decides. While a deploy that changes the address is
+  under way, or after it was rolled back, the stored address can be the other
+  version's. When the service is steady, compare **WebUI URL** with `AppUrl`. If
+  they differ, save `AppUrl` there: that works at once.
+- The Admin Panel saves the whole **General** page. If you had it open during
+  such a deploy, reload it before you save anything on it, or you save the
+  earlier address again.
 
 ### 2. Select the upstream image behavior
 
@@ -2352,7 +2365,8 @@ aws logs tail /ecs/open-webui \
 
 Confirm it installed/refreshed the Claude pipe and native `gw`/`gwr`
 connections, and that a line of it names `store`
-([Data protection and retention](#gwr-store)). With `bedrockGatewayId`, the lines of
+([Data protection and retention](#gwr-store)) and another `webui.url`
+([The stored address](#the-stored-address)). With `bedrockGatewayId`, the lines of
 `bedrock-gateway-connections-seeder:` say the same of the `bgw` connection
 and its function
 ([Connections for an Amazon Bedrock Gateway](#connections-for-an-amazon-bedrock-gateway)). An application health check alone does not prove the integrations
@@ -2405,10 +2419,11 @@ Open WebUI visibility controls.
 The stack can attach a custom domain/certificate to CloudFront, but it does not
 create Route 53 records. Create the appropriate DNS record after deployment.
 The app client's callback and sign-out addresses name the domain from the same
-deploy. Open WebUI's own stored address does not follow: on a deployment that
-exists, set it after the deploy, and have people close their pages on the
-`cloudfront.net` name and open `AppUrl`
-([The stored address](#the-stored-address)). If
+deploy, and Open WebUI's stored address follows when the deploy's task starts
+([The stored address](#the-stored-address)). From then on a chat on the
+`cloudfront.net` name reconnects without pause, so on a deployment that people
+use create the record right after the deploy. When the name resolves, have them
+close their pages on the `cloudfront.net` name and open `AppUrl`. If
 you set `CORS_ALLOW_ORIGIN`, add the new address to it in the same deploy.
 
 ### Additional providers
@@ -3351,8 +3366,12 @@ browser is not the stored one. Check in this order:
    differ, for example because the page is open on the `cloudfront.net` name of
    a deployment with a custom domain, close the page and open `AppUrl`.
    Reloading it does not help.
-2. If they are equal, compare **WebUI URL** with `AppUrl`, and set it as in
-   [The stored address](#the-stored-address).
+2. If they are equal, compare Admin Panel → Settings → General, **WebUI URL**,
+   with `AppUrl`. If those differ, save `AppUrl` there, which works at once, and
+   reload the pages that are open. The likely causes are a value someone saved
+   since the last start, a deploy that was rolled back, or a seeder that did not
+   finish: its lines in the log say how far it came
+   ([Confirm runtime seeding](#3-confirm-runtime-seeding)).
 
 What it looks like:
 
