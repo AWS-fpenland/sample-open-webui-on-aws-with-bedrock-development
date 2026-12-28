@@ -104,6 +104,9 @@ This list is not exhaustive; it identifies repository-specific seams that need
 explicit attention:
 
 - container startup command and `bash start.sh`;
+- the stored settings a request is compared with, such as the application's
+  address from v0.14.2
+  ([below](#before-v0142-check-the-stored-address));
 - `/health` behavior and startup timing;
 - supported environment variables for OIDC, S3, Redis/WebSocket state, and
   pgvector;
@@ -197,6 +200,35 @@ the middle of the migration if that is where it is. If the migration's time
 plus 240 seconds is more than the grace, set the grace to that sum before
 the upgrade
 ([the grace period](#the-grace-period-covers-the-migration)).
+
+### Before v0.14.2: check the stored address
+
+This section applies when the target is v0.14.2 or later and the running release
+is earlier. From v0.14.2 Open WebUI compares the browser's address with the one
+stored in its database, and a chat that is open reconnects without pause when
+they differ.
+
+The sample writes the stored address: at each start of a task its seeder makes
+it equal to the stack's address. A database restored or copied from another
+deployment is put right in the same way. What is left to do:
+
+1. Deploy this version of the sample with the upgrade or before it. An earlier
+   version does not write the address.
+2. Read the Compute stack's `AppUrl` output.
+3. After the deploy, find the seeder's line that names `webui.url` in the
+   application's log. It says that the address was written, that it was equal
+   already, or that there was no row yet and Open WebUI writes it. All three are
+   good. If there is no such line, open Admin Panel → Settings → General as an
+   administrator, write `AppUrl` in **WebUI URL** and save.
+4. If the deployment has a custom domain, tell people to close their pages on
+   its `cloudfront.net` name and to open `AppUrl`: from v0.14.2 a chat on the
+   other name reconnects without pause.
+
+A value an administrator saved in **WebUI URL** is replaced at the next start.
+How to change the address, the seeder's lines, and what the fault looks like are
+in the deployment guide
+([The stored address](AWS_DEPLOYMENT_GUIDE.md#the-stored-address),
+[An open chat reconnects without pause](AWS_DEPLOYMENT_GUIDE.md#an-open-chat-reconnects-without-pause)).
 
 ## 5. Deploy the target
 
@@ -748,6 +780,8 @@ may be migrated in full, in part or not at all.
 - [ ] Claude discovery and Messages translation work in a region where Claude
       is available.
 - [ ] Uploads, retrieval, WebSocket updates, and restart persistence work.
+- [ ] From v0.14.2: **WebUI URL** in the Admin Panel equals `AppUrl`, and a
+      chat left open in Chrome or Edge keeps one WebSocket connection.
 - [ ] If metering is enabled: a representative request creates/settles usage,
       pricing remains fresh, admin/self-service authorization works, and no new
       DLQ/alarm condition appears.

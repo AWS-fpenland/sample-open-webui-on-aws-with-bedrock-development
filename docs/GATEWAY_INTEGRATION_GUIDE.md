@@ -98,7 +98,9 @@ model-list interceptor for discovery.
 tables, then:
 
 - upserts the Claude pipe as active and global;
-- inserts or reasserts the two native gateway connections; and
+- inserts or reasserts the two native gateway connections;
+- makes Open WebUI's stored address equal to the task's `WEBUI_URL`
+  ([The stored address](AWS_DEPLOYMENT_GUIDE.md#the-stored-address)); and
 - uses a `system` owner when no admin row exists yet.
 
 Seeding is tied to schema readiness, not to a first-user or first-admin sign-in
@@ -113,7 +115,7 @@ event. It runs in the background and does not replace or patch upstream code.
 | [`gateway/metering-interceptor/index.py`](../gateway/metering-interceptor/index.py) | Model listing plus optional quota admission, reservation, request mutation, and attribution headers |
 | [`config/model-capabilities.json`](../config/model-capabilities.json) | Checked-in, dated lane snapshot for a specific probe context |
 | [`gateway/refresher/`](../gateway/refresher/) | Optional scheduled catalog probe, collapse guard, write of the served list, target refresh, and SNS diff |
-| [`pipe/seed.py`](../pipe/seed.py) | Idempotent installation of runtime connections and pipe |
+| [`pipe/seed.py`](../pipe/seed.py) | Idempotent installation of runtime connections and pipe; Open WebUI's stored address |
 | [`pipe/gateway_anthropic_pipe.py`](../pipe/gateway_anthropic_pipe.py) | Claude discovery, OAuth lookup, Messages translation, invocation, streaming, tools, images, and usage normalization |
 
 ## Native model listing
