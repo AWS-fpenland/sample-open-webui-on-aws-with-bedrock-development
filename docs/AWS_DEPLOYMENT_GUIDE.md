@@ -355,9 +355,9 @@ Web search is two of the operator settings: `ENABLE_WEB_SEARCH=true` and
 `WEB_SEARCH_ENGINE=<engine>`, the names Open WebUI reads (in its `config.py`
 at v0.11.3, v0.13.5 and v0.14.0). An engine's key or address is not a line
 of `.env`: set it in the application (Admin Panel → Settings → Web Search).
-What you save there is the application's own, and it may keep it over the
-task's value, as it does the default role
-([Review registration and groups](#4-review-registration-and-groups)): on a
+What you save there is the application's own, and it keeps it over the
+task's value
+([Settings the application stores](#settings-the-application-stores)): on a
 deployment that exists, read the setting in the application after the
 deploy. `ENABLE_RAG_WEB_SEARCH` and `RAG_WEB_SEARCH_ENGINE` are not operator
 settings, and those releases do not read them: in `.env` such a line is named
@@ -380,6 +380,69 @@ application's live connection (Socket.IO) takes the same list and compares
 the browser's `Origin` with each entry as written: where no entry matches
 to the character (a trailing slash, a space, a capital letter), it refuses
 the connection of a page of that origin, and the application still starts.
+
+#### Settings the application stores
+
+Open WebUI keeps most of its settings in its database. At each start it writes
+a row for every setting that has none, with the task's value, and from then on
+it reads the row (`models/config.py`, `seed_defaults` and `get`, at v0.14.3).
+So the task's value counts only at the first start that finds no row, and a
+later change of it in `.env` or `appEnv` changes nothing. Change such a
+setting in the Admin Panel instead.
+
+Of the names the stack takes or sets, these are stored:
+
+| Name | Where to change it on a deployment that exists |
+|---|---|
+| `WEBUI_URL` | Admin Panel → Settings → General, **WebUI URL** ([below](#the-stored-address)) |
+| `DEFAULT_USER_ROLE`, `ENABLE_SIGNUP` | Admin Panel → Settings → Authentication, **Default User Role** and **New Sign Ups** |
+| `ENABLE_LOGIN_FORM` | Admin Panel → Settings → Authentication, **Login Form** |
+| `ENABLE_OLLAMA_API` | Admin Panel → Settings → Connections |
+| `ENABLE_OPENAI_API`, `OPENAI_API_BASE_URLS` | Admin Panel → Settings → Connections. The sample's seeder adds its own connections there at each start and turns the setting on when it does. |
+| `ENABLE_WEB_SEARCH`, `WEB_SEARCH_ENGINE` | Admin Panel → Settings → Web Search |
+| `ENABLE_IMAGE_GENERATION`, `IMAGE_GENERATION_ENGINE` | Admin Panel → Settings → Images |
+| `DEFAULT_MODELS` | Admin Panel → Settings → Models |
+
+The OAuth and OpenID settings the stack sets (such as `OAUTH_CLIENT_ID` and
+`OPENID_PROVIDER_URL`) are not in the table: the stack sets
+`ENABLE_OAUTH_PERSISTENT_CONFIG=false`, so Open WebUI reads those from the task
+at each start.
+
+<a id="the-stored-address"></a>
+
+#### The stored address ("WebUI URL")
+
+From v0.14.2, Open WebUI's stored address must be the address people open: the
+Compute stack's `AppUrl` output, in lower case. When a page opens its live
+connection (WebSocket), the application compares the browser's `Origin` with
+the stored address, and signs the connection in only if they are equal
+(`utils/sessions.py`, `same_origin`, at v0.14.2 and v0.14.3). When they differ,
+an open chat reconnects without pause
+([the symptom](#an-open-chat-reconnects-without-pause)).
+
+On a new deployment the stored address is right from the first start, because
+the stack gives the task `WEBUI_URL`. It is wrong in these cases:
+
+- **The address changed**, for example when you added a custom domain. The
+  database still holds the earlier one.
+- **The database was first started without `WEBUI_URL`.** The database then
+  holds an empty address, and the application compares with the address of the
+  request as the task sees it. That one starts with `http://`, because
+  CloudFront ends HTTPS, so it never matches. An empty address is a stored
+  value too: a later start does not replace it.
+- **The database was restored or copied from another deployment.** It holds
+  that deployment's address.
+
+To set it, as an administrator:
+
+1. Read `AppUrl` ([Confirm stack state and outputs](#1-confirm-stack-state-and-outputs)).
+2. Open Admin Panel → Settings → General and write that value in **WebUI URL**.
+3. Save, and reload the pages that are open.
+
+Do this before an upgrade to v0.14.2 or later
+([upgrade runbook](UPGRADE_RUNBOOK.md#before-v0142-check-the-stored-address)).
+After a change of the address, do it right after the deploy, before anyone
+opens a chat.
 
 ### 2. Select the upstream image behavior
 
@@ -2296,8 +2359,11 @@ In the browser:
 2. confirm Chat Completions, Responses, and Claude entries appear as expected
    for the current region/account;
 3. send one non-sensitive test prompt through a model in each non-empty lane;
-4. verify streaming and final usage presentation where available; and
-5. inspect gateway/interceptor and ECS logs for errors.
+4. verify streaming and final usage presentation where available;
+5. with that chat open and nobody typing, confirm in the browser's network
+   tools that the page does not open one connection after another
+   ([the symptom](#an-open-chat-reconnects-without-pause)); and
+6. inspect gateway/interceptor and ECS logs for errors.
 
 A populated model dropdown is not sufficient proof of invocation. Conversely,
 a legitimately empty regional Claude catalog is not necessarily a pipe defect.
@@ -2332,7 +2398,9 @@ Open WebUI visibility controls.
 The stack can attach a custom domain/certificate to CloudFront, but it does not
 create Route 53 records. Create the appropriate DNS record after deployment.
 The app client's callback and sign-out addresses name the domain from the same
-deploy; there is nothing to reconcile afterwards.
+deploy. Open WebUI's own stored address does not follow: on a deployment that
+exists, set it after the deploy ([The stored address](#the-stored-address)). If
+you set `CORS_ALLOW_ORIGIN`, add the new address to it in the same deploy.
 
 ### Additional providers
 
@@ -3264,6 +3332,39 @@ Cognito sign-in. Enabling fallback switches to a shared Fargate task-role call
 and loses per-user gateway attribution; the task role as deployed is refused
 that call until you add `bedrock-mantle:CreateInference` to it
 ([Identity and permissions](#identity-and-permissions)).
+
+### An open chat reconnects without pause
+
+On Open WebUI v0.14.2 or v0.14.3 the likely cause is a stored address that is
+not the one people open. Set it as in
+[The stored address](#the-stored-address).
+
+What it looks like:
+
+- **In the browser's network tools**, with a chat open: one WebSocket
+  connection after another to `/ws/socket.io/`, each closed by the server at
+  once, and with each the requests for the chat, the chat list and the folders
+  again. A page with no chat open is disconnected only every 30 seconds or so.
+- **On the load balancer**: `RequestCount` is high while few people use the
+  application. The service can scale out for it.
+- **In the page**: replies can still appear, because each new connection loads
+  the chat again. The upstream report also describes a page that flickers, a
+  jump to the new-chat page, and `net::ERR_INSUFFICIENT_RESOURCES` in the
+  browser's console.
+- **Not in the application's log**: the requests answer 200 and no error is
+  logged.
+
+The comparison is made when the browser sends no `Sec-Fetch-Site` header with
+the WebSocket request. Chrome and Edge are such browsers; whether Firefox and
+Safari are was not determined. A browser that sends the header as `same-origin`
+does not show the fault, so test with Chrome or Edge.
+
+It is reported upstream as
+[issue 36814](https://github.com/open-webui/open-webui/issues/36814), which was
+closed as a matter of configuration. A later upstream commit (`4a332ffb`, in no
+release on 2026-12-28) makes the page wait 5 seconds before it
+reconnects and logs `WebSocket sign-in ignored: Origin does not match`. The
+stored address must still be right there.
 
 ### Application returns 5xx/504
 

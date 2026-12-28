@@ -106,6 +106,9 @@ This list is not exhaustive; it identifies repository-specific seams that need
 explicit attention:
 
 - container startup command and `bash start.sh`;
+- the stored settings a request is compared with, such as the application's
+  address from v0.14.2
+  ([below](#before-v0142-check-the-stored-address));
 - `/health` behavior and startup timing;
 - supported environment variables for OIDC, S3, Redis/WebSocket state, and
   pgvector;
@@ -199,6 +202,28 @@ the middle of the migration if that is where it is. If the migration's time
 plus 240 seconds is more than the grace, set the grace to that sum before
 the upgrade
 ([the grace period](#the-grace-period-covers-the-migration)).
+
+### Before v0.14.2: check the stored address
+
+Do this before the deploy when the target is v0.14.2 or later and the running
+release is earlier. From v0.14.2 Open WebUI compares the browser's address with
+the one stored in its database, and a chat that is open reconnects without
+pause when they differ. The deploy does not correct the stored one: the task's
+`WEBUI_URL` counts only on a database with no row for the setting, and an empty
+address is a row.
+
+1. Read the Compute stack's `AppUrl` output.
+2. As an administrator, open Admin Panel → Settings → General and read
+   **WebUI URL**.
+3. If it is empty or is not `AppUrl`, write `AppUrl` there and save.
+
+A database restored or copied into another deployment holds the address of the
+first one. Set **WebUI URL** there to that deployment's own `AppUrl`.
+
+If the deploy was made first, do the same before anyone opens a chat. The
+reason, and what the fault looks like, are in the deployment guide
+([The stored address](AWS_DEPLOYMENT_GUIDE.md#the-stored-address),
+[An open chat reconnects without pause](AWS_DEPLOYMENT_GUIDE.md#an-open-chat-reconnects-without-pause)).
 
 ## 5. Deploy the target
 
@@ -750,6 +775,8 @@ may be migrated in full, in part or not at all.
 - [ ] Claude discovery and Messages translation work in a region where Claude
       is available.
 - [ ] Uploads, retrieval, WebSocket updates, and restart persistence work.
+- [ ] From v0.14.2: **WebUI URL** in the Admin Panel equals `AppUrl`, and a
+      chat left open in Chrome or Edge keeps one WebSocket connection.
 - [ ] If metering is enabled: a representative request creates/settles usage,
       pricing remains fresh, admin/self-service authorization works, and no new
       DLQ/alarm condition appears.
