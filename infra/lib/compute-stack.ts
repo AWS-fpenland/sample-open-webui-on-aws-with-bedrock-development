@@ -317,7 +317,8 @@ export class ComputeStack extends cdk.Stack {
     // official image) and runs it in the background. The installer waits for
     // the required database tables, then upserts the pipe function and the two
     // OpenAI connections (chat_completions + responses) that point at the
-    // gateway. Idempotent; never blocks or crashes app start.
+    // gateway, and makes Open WebUI's stored address equal to WEBUI_URL
+    // below. Idempotent; never blocks or crashes app start.
     const pipeAsset = new Asset(this, 'ClaudePipeAsset', {
       path: path.join(__dirname, '..', '..', 'pipe', 'gateway_anthropic_pipe.py'),
     });
