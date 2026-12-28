@@ -562,24 +562,30 @@ one the image pins in `backend/requirements.txt`:
   ([Review registration and groups](#4-review-registration-and-groups)). With
   registration open and a default role of `user`, anyone who can register can
   upload.
-- **How much of one PDF is read.** Two operator settings bound it, from
-  v0.14.2 on (earlier releases ignore them; read in `env.py` and
-  `retrieval/loaders/pdf.py` at v0.14.3).
-  `PDF_LOADER_MAX_CONTENT_BYTES` (the stack's default: 75,000,000) bounds the
-  bytes of page content after decompression, and is also the most that one
-  compressed stream in the file may unpack to: `pypdf`'s own limit for a
-  stream is 75,000,000, so a higher value raises that too.
-  `PDF_LOADER_MAX_TEXT_CHARS` (default: 60,000,000) bounds the characters of
-  text. A person whose PDF passes a limit sees a warning, "PDF content is too
-  large after decompression" or "PDF extracted text exceeds limit", and the
-  file is stored as failed, with none of its text. By page content, 75,000,000
-  bytes is about 1,860 pages of the Amazon S3 User Guide, and more than all
-  3,120 pages of the PostgreSQL 17 manual (`pypdf` 6.21.4). Give whole numbers
-  above 0: the application does not start with a value that is not a number.
-  Both are read from the task's environment at each start, not from the Admin
-  Panel. They bound what is read from one file, not the memory or the time
-  that reading it takes. If you admit people you do not know, set a content
-  extraction engine as well, with every field filled in (below).
+- **Limits on one PDF.** Two operator settings, read by Open WebUI from
+  v0.14.2 on, from the task's environment at each start (`env.py` and
+  `retrieval/loaders/pdf.py` at v0.14.3):
+
+  | Setting | The stack's default | What it bounds |
+  |---|---|---|
+  | `PDF_LOADER_MAX_CONTENT_BYTES` | 75,000,000 | The pages' own content after decompression, added up over the file. Also the largest single compressed stream `pypdf` unpacks while it reads a page's text. |
+  | `PDF_LOADER_MAX_TEXT_CHARS` | 60,000,000 | The characters of text, added up over the file. |
+
+  - A person whose PDF passes one of these sums sees a warning, "PDF content is
+    too large after decompression" or "PDF extracted text exceeds limit", and
+    the file is stored as failed, without its text.
+  - Under the defaults the PostgreSQL 17 manual passes whole (3,120 pages);
+    the Amazon S3 User Guide (4,065 pages) does not: the first limit is reached
+    after about 1,860 of its pages (`pypdf` 6.21.4).
+  - 75,000,000 is also `pypdf`'s own limit for one stream. A higher value
+    admits a larger single stream too, so raise the task's memory with it.
+    `pypdf` has other limits that give the first warning and that this
+    setting does not move.
+  - Give whole numbers above 0. With a value that is not a number the
+    application does not start and the deployment rolls back.
+  - The limits do not cap the memory or the time one file takes. If you admit
+    people you do not know, set a content extraction engine, with every field
+    filled in (below).
 - **The version to look for.** The seven advisories are fixed in `pypdf`
   6.21.3 (four) and 6.21.4 (three), so look for 6.21.4 or later: the first
   release that none of them lists. v0.14.0, the newest Open WebUI release on

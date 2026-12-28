@@ -2247,6 +2247,12 @@ describe('scripts/deploy-settings.py: which .env lines the task carries', () => 
       .toMatchObject({ status: 0, stdout: '{"WEBUI_NAME": "A"}' });
   });
 
+  test('the PDF limits are the operator\'s: a .env line is passed on', () => {
+    const r = settings('PDF_LOADER_MAX_CONTENT_BYTES=20000000\nPDF_LOADER_MAX_TEXT_CHARS=5000000\n');
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ PDF_LOADER_MAX_CONTENT_BYTES: '20000000', PDF_LOADER_MAX_TEXT_CHARS: '5000000' });
+  });
+
   test('orjson cannot be switched on: ENABLE_ORJSON is the stack\'s, and another value stops', () => {
     // On, the orjson library parses every request body (PYSEC-2026-4403, 4405 and 4406).
     for (const value of ['True', 'true', '1']) {
