@@ -469,6 +469,12 @@ export class ComputeStack extends cdk.Stack {
         // users it refuses sign-in. Fixed here so no operator setting can
         // change it.
         WEBUI_AUTH: 'true',
+        // The browser sends the application's sign-in cookies over HTTPS only.
+        // People reach the application through CloudFront, on HTTPS; the task
+        // itself is spoken to over HTTP, so it cannot tell by itself. One name
+        // is enough: WEBUI_AUTH_COOKIE_SECURE takes this value when it is not
+        // set (env.py, read at v0.11.3 and v0.14.3).
+        WEBUI_SESSION_COOKIE_SECURE: 'true',
         // Open WebUI's own JSON code stays on Python's json module. With
         // ENABLE_ORJSON on (the image's default from v0.12.0; off at v0.11.3)
         // the orjson library parses every request body and renders every JSON
@@ -798,7 +804,7 @@ export class ComputeStack extends cdk.Stack {
   /**
    * The stack's own environment, the operator's checked settings, then the
    * default of each operator setting that has one and was not given
-   * or was given empty (DEFAULT_USER_ROLE=pending). The defaults come last,
+   * or was given empty (`operatorDefaults`). The defaults come last,
    * so a deployment whose `appEnv` already names them keeps its task
    * definition as it was.
    */

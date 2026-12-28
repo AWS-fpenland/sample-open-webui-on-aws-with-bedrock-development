@@ -312,6 +312,12 @@ the browser's `Origin` with each entry as written: where no entry matches
 to the character (a trailing slash, a space, a capital letter), it refuses
 the connection of a page of that origin, and the application still starts.
 
+The stack sets `WEBUI_SESSION_COOKIE_SECURE=true` (`setByStack`): the browser
+sends the application's sign-in cookies over HTTPS only, which is how people
+reach it. Open WebUI takes the same value for `WEBUI_AUTH_COOKIE_SECURE`, which
+the stack leaves unset (its `env.py` at v0.11.3 and v0.14.3). No operator
+setting changes it.
+
 ### 2. Select the upstream image behavior
 
 There is no default image. The first deploy names one, the script keeps its
@@ -389,6 +395,30 @@ one the image pins in `backend/requirements.txt`:
   ([Review registration and groups](#4-review-registration-and-groups)). With
   registration open and a default role of `user`, anyone who can register can
   upload.
+- **Limits on one PDF.** Two operator settings, read by Open WebUI from
+  v0.14.2 on, from the task's environment at each start (`env.py` and
+  `retrieval/loaders/pdf.py` at v0.14.3):
+
+  | Setting | The stack's default | What it bounds |
+  |---|---|---|
+  | `PDF_LOADER_MAX_CONTENT_BYTES` | 75,000,000 | The pages' own content after decompression, added up over the file. Also the largest single compressed stream `pypdf` unpacks while it reads a page's text. |
+  | `PDF_LOADER_MAX_TEXT_CHARS` | 60,000,000 | The characters of text, added up over the file. |
+
+  - A person whose PDF passes one of these sums sees a warning, "PDF content is
+    too large after decompression" or "PDF extracted text exceeds limit", and
+    the file is stored as failed, without its text.
+  - Under the defaults the PostgreSQL 17 manual passes whole (3,120 pages);
+    the Amazon S3 User Guide (4,065 pages) does not: the first limit is reached
+    after about 1,860 of its pages (`pypdf` 6.21.4).
+  - 75,000,000 is also `pypdf`'s own limit for one stream. A higher value
+    admits a larger single stream too, so raise the task's memory with it.
+    `pypdf` has other limits that give the first warning and that this
+    setting does not move.
+  - Give whole numbers above 0. With a value that is not a number the
+    application does not start and the deployment rolls back.
+  - The limits do not cap the memory or the time one file takes. If you admit
+    people you do not know, set a content extraction engine, with every field
+    filled in (below).
 - **The version to look for.** The seven advisories are fixed in `pypdf`
   6.21.3 (four) and 6.21.4 (three), so look for 6.21.4 or later: the first
   release that none of them lists. v0.14.0, the newest Open WebUI release on
