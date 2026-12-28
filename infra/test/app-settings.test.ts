@@ -15,25 +15,39 @@ const settings = (operatorDefaults?: Record<string, unknown>): AppSettings => ({
   derivedByStack: ['WEBUI_URL'],
 });
 
+const PDF_LIMITS = { PDF_LOADER_MAX_CONTENT_BYTES: '75000000', PDF_LOADER_MAX_TEXT_CHARS: '60000000' };
+
 describe('operatorDefaultsFor', () => {
-  test('the file as committed: DEFAULT_USER_ROLE=pending when the operator gives none', () => {
-    expect(operatorDefaultsFor({})).toEqual({ DEFAULT_USER_ROLE: 'pending' });
-    expect(operatorDefaultsFor({ WEBUI_NAME: 'Team Chat' })).toEqual({ DEFAULT_USER_ROLE: 'pending' });
-    expect(loadAppSettings().operatorSettings).toContain('DEFAULT_USER_ROLE');
+  test('the file as committed: each default when the operator gives none', () => {
+    const all = { DEFAULT_USER_ROLE: 'pending', ...PDF_LIMITS };
+    expect(operatorDefaultsFor({})).toEqual(all);
+    expect(operatorDefaultsFor({ WEBUI_NAME: 'Team Chat' })).toEqual(all);
+    expect(loadAppSettings().operatorSettings).toEqual(expect.arrayContaining(Object.keys(all)));
   });
 
   test('a name the operator gave a value gets no default', () => {
-    expect(operatorDefaultsFor({ DEFAULT_USER_ROLE: 'user' })).toEqual({});
-    expect(operatorDefaultsFor({ DEFAULT_USER_ROLE: 'pending' })).toEqual({});
+    expect(operatorDefaultsFor({ DEFAULT_USER_ROLE: 'user' })).toEqual(PDF_LIMITS);
+    expect(operatorDefaultsFor({ DEFAULT_USER_ROLE: 'pending' })).toEqual(PDF_LIMITS);
+    expect(operatorDefaultsFor({ DEFAULT_USER_ROLE: 'user', PDF_LOADER_MAX_CONTENT_BYTES: '20000000' }))
+      .toEqual({ PDF_LOADER_MAX_TEXT_CHARS: '60000000' });
+  });
+
+  // Open WebUI reads both with int(): it does not start with "75 MB".
+  test('the PDF limits are plain whole numbers above 0', () => {
+    for (const name of Object.keys(PDF_LIMITS)) {
+      expect(loadAppSettings().operatorDefaults![name]).toMatch(/^[1-9][0-9]*$/);
+    }
   });
 
   // Open WebUI reads an empty DEFAULT_USER_ROLE as the role itself, and
   // deploy.sh drops an empty .env line: bare `-c appEnv` behaves the same.
   test('an empty value is not a value: the default stands, in the operator\'s place', () => {
     const operator = { DEFAULT_USER_ROLE: '', WEBUI_NAME: 'Team Chat' };
-    expect(operatorDefaultsFor(operator)).toEqual({ DEFAULT_USER_ROLE: 'pending' });
+    expect(operatorDefaultsFor(operator)).toEqual({ DEFAULT_USER_ROLE: 'pending', ...PDF_LIMITS });
     const merged = { ...operator, ...operatorDefaultsFor(operator) };
-    expect(Object.entries(merged)).toEqual([['DEFAULT_USER_ROLE', 'pending'], ['WEBUI_NAME', 'Team Chat']]);
+    expect(Object.entries(merged)).toEqual([
+      ['DEFAULT_USER_ROLE', 'pending'], ['WEBUI_NAME', 'Team Chat'], ...Object.entries(PDF_LIMITS),
+    ]);
   });
 
   test('a file without operatorDefaults gives none', () => {

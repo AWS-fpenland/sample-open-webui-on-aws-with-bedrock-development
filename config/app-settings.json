@@ -13,10 +13,14 @@
     "IMAGE_GENERATION_ENGINE",
     "DEFAULT_MODELS",
     "HF_HUB_OFFLINE",
-    "CORS_ALLOW_ORIGIN"
+    "CORS_ALLOW_ORIGIN",
+    "PDF_LOADER_MAX_CONTENT_BYTES",
+    "PDF_LOADER_MAX_TEXT_CHARS"
   ],
   "operatorDefaults": {
-    "DEFAULT_USER_ROLE": "pending"
+    "DEFAULT_USER_ROLE": "pending",
+    "PDF_LOADER_MAX_CONTENT_BYTES": "75000000",
+    "PDF_LOADER_MAX_TEXT_CHARS": "60000000"
   },
   "setByStack": {
     "PORT": "8080",
@@ -43,6 +47,7 @@
     "OAUTH_AUTO_REDIRECT": "true",
     "ENABLE_LOGIN_FORM": "false",
     "WEBUI_AUTH": "true",
+    "WEBUI_SESSION_COOKIE_SECURE": "true",
     "ENABLE_ORJSON": "false",
     "ENABLE_VALVE_ENCRYPTION": "true",
     "VECTOR_DB": "pgvector"

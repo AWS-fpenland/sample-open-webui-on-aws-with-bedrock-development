@@ -381,6 +381,12 @@ the browser's `Origin` with each entry as written: where no entry matches
 to the character (a trailing slash, a space, a capital letter), it refuses
 the connection of a page of that origin, and the application still starts.
 
+The stack sets `WEBUI_SESSION_COOKIE_SECURE=true` (`setByStack`): the browser
+sends the application's sign-in cookies over HTTPS only, which is how people
+reach it. Open WebUI takes the same value for `WEBUI_AUTH_COOKIE_SECURE`, which
+the stack leaves unset (its `env.py` at v0.11.3 and v0.14.3). No operator
+setting changes it.
+
 #### Settings the application stores
 
 Open WebUI keeps most of its settings in its database. At each start it writes
@@ -556,6 +562,24 @@ one the image pins in `backend/requirements.txt`:
   ([Review registration and groups](#4-review-registration-and-groups)). With
   registration open and a default role of `user`, anyone who can register can
   upload.
+- **How much of one PDF is read.** Two operator settings bound it, from
+  v0.14.2 on (earlier releases ignore them; read in `env.py` and
+  `retrieval/loaders/pdf.py` at v0.14.3).
+  `PDF_LOADER_MAX_CONTENT_BYTES` (the stack's default: 75,000,000) bounds the
+  bytes of page content after decompression, and is also the most that one
+  compressed stream in the file may unpack to: `pypdf`'s own limit for a
+  stream is 75,000,000, so a higher value raises that too.
+  `PDF_LOADER_MAX_TEXT_CHARS` (default: 60,000,000) bounds the characters of
+  text. A person whose PDF passes a limit sees a warning, "PDF content is too
+  large after decompression" or "PDF extracted text exceeds limit", and the
+  file is stored as failed, with none of its text. By page content, 75,000,000
+  bytes is about 1,860 pages of the Amazon S3 User Guide, and more than all
+  3,120 pages of the PostgreSQL 17 manual (`pypdf` 6.21.4). Give whole numbers
+  above 0: the application does not start with a value that is not a number.
+  Both are read from the task's environment at each start, not from the Admin
+  Panel. They bound what is read from one file, not the memory or the time
+  that reading it takes. If you admit people you do not know, set a content
+  extraction engine as well, with every field filled in (below).
 - **The version to look for.** The seven advisories are fixed in `pypdf`
   6.21.3 (four) and 6.21.4 (three), so look for 6.21.4 or later: the first
   release that none of them lists. v0.14.0, the newest Open WebUI release on

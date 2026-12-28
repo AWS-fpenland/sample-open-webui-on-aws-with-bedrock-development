@@ -2236,6 +2236,17 @@ describe('scripts/deploy-settings.py: which .env lines the task carries', () => 
     expect(settings('WEBUI_NAME=A\nWEBUI_AUTH=true\n')).toMatchObject({ status: 0, stdout: '{"WEBUI_NAME": "A"}' });
   });
 
+  test('sign-in cookies stay on HTTPS: WEBUI_SESSION_COOKIE_SECURE is the stack\'s, and another value stops', () => {
+    for (const value of ['False', 'false', '0']) {
+      const r = settings(`WEBUI_NAME=A\nWEBUI_SESSION_COOKIE_SECURE=${value}\n`);
+      expect(r.status).toBe(2);
+      expect(r.stdout).toBe('');
+      expect(r.stderr).toContain('STOP WEBUI_SESSION_COOKIE_SECURE');
+    }
+    expect(settings('WEBUI_NAME=A\nWEBUI_SESSION_COOKIE_SECURE=true\n'))
+      .toMatchObject({ status: 0, stdout: '{"WEBUI_NAME": "A"}' });
+  });
+
   test('orjson cannot be switched on: ENABLE_ORJSON is the stack\'s, and another value stops', () => {
     // On, the orjson library parses every request body (PYSEC-2026-4403, 4405 and 4406).
     for (const value of ['True', 'true', '1']) {
