@@ -12,6 +12,12 @@ export interface DataSettings {
    * lib/data-stack.ts, at the cluster's engine.
    */
   auroraEngineVersion: string;
+  /**
+   * Automatic minor version upgrade, on the cluster and on every instance in
+   * it: whether Aurora moves the cluster to a newer minor version by itself.
+   * Off by default, so that a cluster stays on the long-term support version.
+   */
+  auroraAutoMinorVersionUpgrade: boolean;
   /** Days Aurora keeps its automated backups (point-in-time restore window). */
   auroraBackupRetentionDays: number;
   /** Days ElastiCache keeps each daily snapshot of the Redis node; 0 takes none. */
@@ -62,6 +68,7 @@ export const REDIS_APPLICATION_USER = 'openwebui';
 
 export const DATA_SETTING_DEFAULTS: DataSettings = {
   auroraEngineVersion: '17.7',
+  auroraAutoMinorVersionUpgrade: false,
   auroraBackupRetentionDays: 7,
   // 0, and not a day or more: the default has to pass on the update of a
   // deployment that exists. On a replication group that takes no snapshot
@@ -191,6 +198,7 @@ function passwordSerial(value: unknown, control: RedisAccessControl): number {
 
 export function checkedDataSettings(raw: {
   auroraEngineVersion?: unknown;
+  auroraAutoMinorVersionUpgrade?: unknown;
   auroraBackupRetentionDays?: unknown;
   redisSnapshotRetentionDays?: unknown;
   redisSnapshotNode?: unknown;
@@ -205,6 +213,10 @@ export function checkedDataSettings(raw: {
   const redisAccessControl = accessControl(raw.redisAccessControl);
   return {
     auroraEngineVersion: engineVersion(raw.auroraEngineVersion),
+    auroraAutoMinorVersionUpgrade: onOff(
+      'auroraAutoMinorVersionUpgrade', raw.auroraAutoMinorVersionUpgrade,
+      DATA_SETTING_DEFAULTS.auroraAutoMinorVersionUpgrade,
+    ),
     auroraBackupRetentionDays: wholeDays(
       'auroraBackupRetentionDays', raw.auroraBackupRetentionDays, AURORA_BACKUP_DAYS,
       DATA_SETTING_DEFAULTS.auroraBackupRetentionDays,
