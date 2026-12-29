@@ -4,14 +4,14 @@
 Metering sweeper Lambda — resolves orphaned admission estimates.
 
 Runs on a schedule (every 5 minutes). Any interceptor estimate still OPEN
-after MAX_STREAM_SECONDS (default 900 = 15 min) can no longer settle — the
-stream died client-side, the usage event was lost, or the caller never
-produced one (direct-to-gateway callers with no capture point).
+after MAX_STREAM_SECONDS (default 900 = 15 min) is closed here: the request
+was refused by the provider, the reply was cut before the end that carries its
+usage (a reader who stopped it, a lost connection), or its usage could not be
+handed over or matched (docs/METERING.md, "Replies that are not matched").
 
 Default resolution: REFUND — subtract the estimate from the counter and mark
-the estimate REFUNDED (design §4.2: a lost usage event must not permanently
-consume quota; the refunded volume is itself the abort/direct-caller
-measurement). Strict mode (SWEEPER_MODE=settle) converts the estimate to a
+the estimate REFUNDED (design §4.2: a reply whose usage was not seen must not
+permanently consume quota; the refunded volume measures such replies). Strict mode (SWEEPER_MODE=settle) converts the estimate to a
 settled ledger row instead — spend-conservative deployments over-charge
 rather than under-count.
 

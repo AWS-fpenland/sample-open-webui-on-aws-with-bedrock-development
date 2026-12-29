@@ -5,6 +5,14 @@ SPDX-License-Identifier: MIT-0
 
 # 01 — Landscape: what exists today (verified 2026-07-14)
 
+> **Correction, 2026-12-29.** This record says that a response interceptor
+> cannot see a streamed reply. AWS has since added response interception for
+> streamed replies of inference targets, and the module uses it: the interceptor
+> reads the provider's usage at the end of each reply, and that is what a charge is
+> made from ([`METERING.md`](../../METERING.md#where-a-charge-comes-from)). The text below is
+> kept as it was written; the places that say otherwise are marked *(corrected
+> above)*.
+
 Two halves: **(a)** AWS-native primitives for LLM metering/enforcement, each verified
 against current documentation this session (URL + retrieval date) and, where possible,
 against live account telemetry or a disposable probe; **(b)** how the LLM-gateway
@@ -43,7 +51,7 @@ proven this session.
 | **Bedrock model-invocation logging** | "Calls made through other endpoints, such as … the `bedrock-mantle` endpoint, are **not currently captured** by invocation logging" | model-invocation-logging.html (retrieved 2026-07-14) [A] |
 | **Per-request metadata tagging (billing)** | "Per-request metadata tagging is not available on the `bedrock-mantle` endpoint, so per-prompt cost detail is not currently available" | cost-mgmt-projects.html (retrieved 2026-07-14) [A] |
 | **IAM-principal billing attribution** | "Support for `bedrock-mantle` APIs is **coming soon**" — not today | cost-mgmt-iam-principal-tracking.html (retrieved 2026-07-14) [A] |
-| **Gateway RESPONSE interceptor on streams** | "HTTP targets support both REQUEST and RESPONSE interceptors **in buffered mode** … **Interceptors are not yet supported in streaming mode**" — the 2026-07-09 finding, now explicit in docs; MCP targets *did* gain streaming response interceptors, inference targets did not | gateway-interceptors-types (retrieved 2026-07-14) [C] |
+| **Gateway RESPONSE interceptor on streams** | "HTTP targets support both REQUEST and RESPONSE interceptors **in buffered mode** … **Interceptors are not yet supported in streaming mode**" — the 2026-07-09 finding, now explicit in docs; MCP targets *did* gain streaming response interceptors, inference targets did not *(corrected above)* | gateway-interceptors-types (retrieved 2026-07-14) [C] |
 | **Gateway token/usage telemetry** | No token metric, no per-caller dimension on any gateway metric; token metrics in `AWS/Bedrock-AgentCore` are Memory-only; vended logs = APPLICATION_LOGS with MCP-oriented content (no tokens, no JWT sub), no USAGE_LOGS for gateways; live: our inference gateway emits only `InboundAuthorizationSuccess/Failure` — not even request counts | observability-gateway-metrics + live probes (2026-07-14) [C][S8] |
 | **AgentCore Policy (Cedar) as quota engine** | Principal = JWT claims as tags (incl. `cognito:groups`) but action space is MCP-tool-shaped; **no usage/counter/dynamic state** — only interceptor-injected context attributes; no documented Cedar entities for inference operations | policy-* docs (retrieved 2026-07-14) [A][C] |
 | **Gateway "token limit policies"** | Referenced by the inference-connector docs ("configure a token limit policy on your gateway target") and June-2026 release notes, but the linked page 404s and the control-plane API model contains **no such field** — telegraphed, not shipped; re-check before build | gateway-target-inference-connector.html + botocore model grep (2026-07-14) [A][C] |

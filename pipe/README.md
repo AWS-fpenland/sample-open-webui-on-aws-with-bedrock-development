@@ -13,7 +13,7 @@ source.
 |---|---|---|
 | [`gateway_anthropic_pipe.py`](gateway_anthropic_pipe.py) | Always | Global Claude manifold pipe: direct task-role catalog discovery, per-user gateway invocation, OpenAI↔Anthropic Messages translation, streaming/tools/images/usage. |
 | [`seed.py`](seed.py) | Always | Waits for required schema tables, then idempotently installs the Claude pipe and native `gw`/`gwr` connections, and adds `store: false` to Open WebUI's default request parameters where they do not name it (Amazon Bedrock keeps a Responses request for 30 days without it; see [the deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md#gwr-store)). Makes Open WebUI's stored address (`webui.url`) equal to the task's `WEBUI_URL` ([The stored address](../docs/AWS_DEPLOYMENT_GUIDE.md#the-stored-address)). Uses owner `system` when no admin exists. |
-| [`metering_filter.py`](metering_filter.py) | `--metering` | Global inlet/outlet filter: soft-limit snapshot and fail-soft emission of persisted normalized usage to EventBridge. |
+| [`metering_filter.py`](metering_filter.py) | `--metering` | Global inlet/outlet filter: the soft-limit warning, and one event per reply with the usage Open WebUI stored. The event is for display or for a rule of your own; no charge is made from it. |
 | [`metering_seed.py`](metering_seed.py) | `--metering` | Idempotently installs/refreshes the metering filter while preserving operator valve state. |
 | [`bedrock_gateway_anthropic_pipe.py`](bedrock_gateway_anthropic_pipe.py) | `bedrockGatewayId` | The part of the function `bedrock_gateway_anthropic` that is its own; the seeder installs the Claude pipe's source with this file after it. Lists and serves an Amazon Bedrock Gateway's Anthropic address with the signed-in person's token; never the task role. A person the gateway refused reads a sentence without the gateway's ARN; the gateway's answer goes to the log. |
 | [`bedrock_gateway_seed.py`](bedrock_gateway_seed.py) | `bedrockGatewayId` | Idempotently installs that function and the native `bgw` connection (Responses API, held to it at every start), after `seed.py`'s connections are there. Writes `store: false` into Open WebUI's default request parameters by the same rule as `seed.py`, which runs first: where `seed.py` wrote it or left an administrator's value, this seeder writes nothing. Touches no other row. See [the deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md#connections-for-an-amazon-bedrock-gateway). |
@@ -78,26 +78,19 @@ is added to it, and discovery in another Region is refused too.
 | `SIGV4_FALLBACK` | `false` | Opt-in shared task-role inference when no user OAuth token exists. Needs `bedrock-mantle:CreateInference` added to the task role. |
 | `EMIT_USAGE` | `true` | Emit final OpenAI-shaped usage data when provider usage is available. |
 
-## Metering capture boundary
+## Metering boundary
 
-The metering filter consumes usage Open WebUI persisted on an assistant
-message, but for a reply through the opt-in connections for an Amazon
-Bedrock Gateway, which it does not report
+A reply is charged from the usage the gateway sees in it, not from anything in
+this folder
+([`../docs/METERING.md`](../docs/METERING.md#where-a-charge-comes-from)). The
+metering filter shows the soft-limit warning and sends the usage Open WebUI
+persisted on an assistant message to the metering event bus, which no rule of
+the module reads. For a reply through the opt-in connections for an Amazon
+Bedrock Gateway it sends nothing
 ([why](../docs/AWS_DEPLOYMENT_GUIDE.md#connections-for-an-amazon-bedrock-gateway)).
-Only streamed Chat Completions has `include_usage` forced by the
-interceptor; the other lanes depend on provider/upstream normalization. A
-capture failure preserves chat and can leave an OPEN estimate for the sweeper.
 AWS calls run off the event loop; an event that fails is retried in a task of
-its own and, if still refused, logged on one `METERING_USAGE_DROP` line that
-[`../docs/METERING.md`](../docs/METERING.md#send-a-dropped-usage-event-again)
-shows how to send again.
-The event's input is whole, with the tokens read from a prompt cache and
-those written to one as parts of it; the Claude pipe reports its usage in
-that shape (cache counts inside the input, in `prompt_tokens_details`) and
-does not itself ask for caching.
-[`../docs/METERING.md`](../docs/METERING.md#how-each-token-count-is-priced)
-says how each count is priced.
-The capture canary starts at EventBridge and does not test this filter.
-
-See [`../docs/METERING.md`](../docs/METERING.md) before changing capture or
-settlement semantics.
+its own and, if still refused, logged on one `METERING_USAGE_DROP` line, which
+[needs no action](../docs/METERING.md#send-a-dropped-usage-event-again).
+The Claude pipe reports its usage with the whole input (cache counts inside
+it, in `prompt_tokens_details`) and does not itself ask for caching; that is
+what the chat shows. No canary tests this filter.

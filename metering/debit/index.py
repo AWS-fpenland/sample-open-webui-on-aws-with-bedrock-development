@@ -1,41 +1,42 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 """
-Metering debit Lambda — settles usage events against the quota counter.
+Metering debit Lambda — settles a reply's usage against the quota counter.
 
-Triggered by the metering EventBridge bus (detail-type "usage", emitted by the
-seeded Open WebUI filter and, for estimates, by the gateway interceptor).
+Invoked, asynchronously, by the gateway interceptor with the usage it read in
+the reply the gateway was passing on:
+
+  {"gateway_usage": {"request_id", "ts", "input_tokens", "output_tokens",
+                     "cached_tokens", "cache_write_tokens"}}
+
+`request_id` is the gateway's id of the request. The interceptor stored the
+request's admission estimate under it (EST#est#<request_id> / EST), and that
+row says everything else a charge needs: the subject, the groups, the lane,
+the model and its routing, all as they were when the request was admitted. So
+the counts come from the provider's reply, the rest from the admitted request,
+and nothing from the application or the browser.
 
 Settlement contract (design §4.2 E2):
   TransactWriteItems {
-    Put idempotency row IF attribute_not_exists(pk)  ← first-writer-wins
-    Put ledger row      IF attribute_not_exists(pk)
-    Update user counter ADD used_usd/actual tokens, subtract the matching estimate
+    Put ledger row        IF attribute_not_exists(pk)
+    Update user counter   ADD used_usd/actual tokens, subtract the estimate
     Update the estimate   OPEN → SETTLED, IF it is still OPEN
   }
+The estimate is the idempotency guard: it leaves OPEN once, in the same
+transaction as the debit, so usage that arrives twice is one debit. Usage with
+no open estimate under its id settles nothing (_not_open).
 The estimate comes off the counter that holds it, the one of the month it was
-admitted in. When that is not the month of the usage event (a reply that ends
-after a month's last midnight), the transaction holds two counter updates: the
-event's month gets the charge, the estimate's month loses the estimate.
-The idempotency row (IDEM#<key> / IDEM) does not hold the event time, so a
-redelivery of the same usage with another time is still one debit. A key that
-is not a provider response id ends with the token counts (_idempotency_key).
-The transaction makes the idempotency guard and the counter increment atomic:
-a crash between them cannot drop or double-apply a debit. Group rollups are
-NOT in the transaction (hot-partition risk) — the rollup Lambda builds them
-from this table's DynamoDB Stream.
+admitted in. When that is not the month of the reply (one that ends after a
+month's last midnight), the transaction holds two counter updates: the reply's
+month gets the charge, the estimate's month loses the estimate.
+Group rollups are NOT in the transaction (hot-partition risk) — the rollup
+Lambda builds them from this table's DynamoDB Stream.
 
-Idempotency key preference (design §4.1): provider response id →
-(chat_id, message_id) → caller-supplied estimate key → the id the filter gave
-the event (`event_id`, filter 1.7.0 and later) → subject and event time.
+An event of the metering bus (`detail`), which the application's filter sends,
+charges nothing and writes nothing here (handler).
 
-An event whose `usage_scope` is "message" carries the sum of every model call
-made under its message id, not one call's counts. It is settled against a
-record of what was already charged (DEBITED#<digest> / DEBITED) instead of an
-idempotency row: the charge is the sum less the record (_settle_message_sum).
-
-The input of an event is whole. Two parts of it have rates of their own: the
-tokens read from a prompt cache (`cached_tokens`) and those written to one
+The input is whole. Two parts of it have rates of their own: the tokens read
+from a prompt cache (`cached_tokens`) and those written to one
 (`cache_write_tokens`). The rest is charged at the input rate (_input_classes,
 _charge).
 
@@ -45,7 +46,6 @@ through the shared resolver — no bundled snapshot (Requirement 8.2).
 """
 
 import datetime
-import hashlib
 import json
 import logging
 import os
@@ -61,7 +61,6 @@ for _p in (_HERE, os.path.join(_HERE, "..")):  # Lambda task root / repo tree
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from pricing.identity import parse_model_ref  # noqa: E402
 from pricing.resolver import resolve_rate, unwrap_item  # noqa: E402
 
 log = logging.getLogger()
@@ -69,17 +68,6 @@ log.setLevel(logging.INFO)
 
 TABLE = os.environ["TABLE"]
 SNS_TOPIC = os.environ.get("SNS_TOPIC", "")
-# Same precedence list the interceptor uses (config/metering-groups.json order)
-# so estimate rows and settled ledger rows agree on billing_group.
-GROUP_ORDER = json.loads(os.environ.get("GROUP_ORDER", "[]"))
-
-
-def _billing_group(groups: list) -> str:
-    for configured in GROUP_ORDER:
-        if configured in groups:
-            return configured
-    return "unassigned"
-
 ddb = boto3.client("dynamodb")
 sns = boto3.client("sns") if SNS_TOPIC else None
 cw = boto3.client("cloudwatch")
@@ -129,50 +117,6 @@ def _catalog_entry(model: str) -> dict:
     return entry
 
 
-# ── Open-estimate lookup ─────────────────────────────────────────────────────
-# The estimates index is keyed by state, so every user's OPEN estimate shares
-# one partition and the filter on (sub, model) runs after each page is read.
-# Pages are followed until a match or the end of the partition; the bound, per
-# lookup, keeps a settle inside the function timeout when the partition is very
-# large. A timeout before the write leaves nothing written: the event is retried.
-_ESTIMATE_MAX_PAGES = max(1, int(os.environ.get("ESTIMATE_LOOKUP_MAX_PAGES", "10")))
-# Estimates one settle tries to close. Each lost round means another writer (a
-# settlement of the same user and model, the sweeper, a reset) closed the one
-# it had read; after the last the charge is written without an estimate.
-_ESTIMATE_MAX_ROUNDS = 5
-
-
-def _find_open_estimate(sub: str, model: str, refused: set) -> dict | None:
-    """Oldest OPEN estimate of (sub, model) whose pk is not in `refused`, or
-    None. The index is eventually consistent: an estimate that a transaction
-    has just found closed can still be in it as OPEN."""
-    kwargs = {
-        "TableName": TABLE,
-        "IndexName": "estimates",
-        "KeyConditionExpression": "#s = :open",
-        "FilterExpression": "#sub = :sub AND #m = :model",
-        "ExpressionAttributeNames": {"#s": "state", "#sub": "sub", "#m": "model"},
-        "ExpressionAttributeValues": {
-            ":open": {"S": "OPEN"},
-            ":sub": {"S": sub},
-            ":model": {"S": model},
-        },
-        "ScanIndexForward": True,  # oldest first
-    }
-    for _ in range(_ESTIMATE_MAX_PAGES):
-        page = ddb.query(**kwargs)
-        for item in page.get("Items", []):
-            if item["pk"]["S"] not in refused:
-                return item
-        last = page.get("LastEvaluatedKey")
-        if not last:
-            return None
-        kwargs["ExclusiveStartKey"] = last
-    log.warning(f"estimate lookup stopped after {_ESTIMATE_MAX_PAGES} pages without a match")
-    _metric("EstimateLookupTruncated")
-    return None
-
-
 def _month_window(ts: int) -> str:
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m")
 
@@ -187,32 +131,6 @@ def _estimate_window(est: dict, default: str) -> str:
     if "created_at" in est:
         return _month_window(int(float(est["created_at"]["N"])))
     return default
-
-
-def _idempotency_key(d: dict, tin: int, tout: int) -> str:
-    """What names one debit: in the idempotency row, in the ledger row's sort
-    key and as that row's `idem`, by which the rollup counts a row once.
-
-    A provider response id names one model call, so it is the whole key. Any
-    other name can be shared by two calls (a reply continued on the same
-    message runs a new call under the same message id; two calls with no ids
-    can end in one second), so the event's token counts are part of the key:
-    the same event again is one debit, an event with other counts is a debit
-    of its own.
-    """
-    if d.get("response_id"):
-        return f"resp#{d['response_id']}"
-    if d.get("chat_id") and d.get("message_id"):
-        name = f"msg#{d['chat_id']}#{d['message_id']}"
-    elif d.get("estimate_key"):
-        name = f"est#{d['estimate_key']}"
-    elif d.get("event_id"):
-        # made by the filter once per event: a send tried again, a redelivery
-        # and a logged drop sent again all carry it
-        name = f"evt#{d['event_id']}"
-    else:
-        name = f"ts#{d.get('sub','?')}#{d.get('ts', int(time.time()))}"
-    return f"{name}#{tin}#{tout}"
 
 
 def _metric(name: str, value: float = 1, unit: str = "Count", dims: dict | None = None):
@@ -230,51 +148,13 @@ def _metric(name: str, value: float = 1, unit: str = "Count", dims: dict | None 
         log.warning(f"metric {name} failed: {e}")
 
 
-CANARY_SOURCE = "CANARY"
-
-
-def _is_synthetic(detail: dict) -> bool:
-    """True for a usage event that no model call stands behind: the capture
-    canary's, which proves that an event on the bus is settled and is not
-    spend.
-
-    The mark is not a field of the event. Whoever may put events on the bus
-    writes every field of one, and the application's role is among them. It is
-    a row of this table, which that role cannot write: the policy row of the
-    event's subject, where the capture canary sets `synthetic` at each run
-    before it sends its event (metering/canary/index.py, _set_policy). The
-    event's `source` only says when to look, so an event of the application's
-    filter costs no read.
-
-    The read is a consistent one of the row the canary has just written. One
-    that fails raises: the invocation fails before anything is written and the
-    retry settles the event whole, as for a failed catalog read.
-    """
-    if detail.get("source") != CANARY_SOURCE:
-        return False
-    policy = ddb.get_item(
-        TableName=TABLE,
-        Key={"pk": {"S": f"POLICY#USER#{detail.get('sub', 'unknown')}"}, "sk": {"S": "POLICY"}},
-        ConsistentRead=True,
-    ).get("Item") or {}
-    return policy.get("synthetic", {}).get("BOOL") is True
-
-
-SCOPE_MESSAGE = "message"
-# Rounds of read-record, write-if-unchanged before the invocation fails and the
-# event is retried: each lost round means another event of the same message
-# was settled in between.
-_RECORD_MAX_ROUNDS = 5
-_RECORD_COUNTS = ("tokens_in", "tokens_out", "tokens_cached", "tokens_cache_write")
-
-
 def _event_count(detail: dict, name: str) -> int:
     return max(0, int(detail.get(name) or 0))
 
 
-def _input_classes(detail: dict) -> tuple[int, int, int]:
-    """(whole input, read from a cache, written to a cache) of an event. The
-    two cache counts are parts of the whole. An event whose cache counts
+def _input_classes(detail: dict, model: str) -> tuple[int, int, int]:
+    """(whole input, read from a cache, written to a cache) of a reply. The
+    two cache counts are parts of the whole. A reply whose cache counts
     exceed its input cannot be split: its whole input is charged at the input
     rate, and one line says so."""
     whole = _event_count(detail, "input_tokens")
@@ -283,95 +163,49 @@ def _input_classes(detail: dict) -> tuple[int, int, int]:
     if read + written > whole:
         log.warning(
             f"cache counts exceed the input ({read} read + {written} written > {whole}) for model "
-            f"{str(detail.get('model', 'unknown'))[:128]}; the whole input is charged at the input rate"
+            f"{model[:128]}; the whole input is charged at the input rate"
         )
         return whole, 0, 0
     return whole, read, written
 
 
-def _settle(detail: dict):
-    """One usage event. The filter's event of Open WebUI 0.12.5 and later
-    (`usage_scope` "message", with chat and message ids) is a running sum; any
-    other event (an older filter, an older Open WebUI, the canary, a logged
-    drop sent again) holds counts of its own and is settled whole, once."""
-    if detail.get("usage_scope") == SCOPE_MESSAGE and detail.get("chat_id") and detail.get("message_id"):
-        _settle_message_sum(detail)
+def _estimate_key(request_id: str) -> dict:
+    return {"pk": {"S": f"EST#est#{request_id}"}, "sk": {"S": "EST"}}
+
+
+def _read_estimate(request_id: str) -> dict | None:
+    return ddb.get_item(TableName=TABLE, Key=_estimate_key(request_id), ConsistentRead=True).get("Item")
+
+
+def _settle(usage: dict):
+    """The usage of one reply, charged to the request it answers."""
+    request_id = usage["request_id"]
+    est = _read_estimate(request_id)
+    if not est or est.get("state", {}).get("S") != "OPEN":
+        _not_open(request_id, est, usage)
         return
-    whole, read, written = _input_classes(detail)
-    _charge(detail, whole, _event_count(detail, "output_tokens"), read, written)
+    _charge(usage, est)
 
 
-def _settle_message_sum(detail: dict):
-    """Charge what the event's sums hold beyond what is already charged.
+def _not_open(request_id: str, est: dict | None, usage: dict):
+    """Usage with no open estimate under its id: nothing is written.
 
-    The record is per subject, chat, message, canonical model and its routing
-    (the two things the event's model id says): it stands for tokens this
-    subject was charged for this model, so no event under another identity or
-    model can stand in for them. `POST /api/chat/completed` runs the filter on a
-    body the client wrote, and the client chooses its next message id: a
-    record per chat and message alone would let an event sent first, with
-    large counts on a cheap or unpriced model, make the real reply free.
-    The key is a digest: the ids are the client's, of any length and content.
-
-    Per count the charge is max(0, sum - record) and the record becomes the
-    larger of the two. The cache reads and the cache writes are parts of the
-    input, so of the input now due the reads take their own difference, the
-    writes theirs from what is left, and the rest is charged at the input
-    rate: no event is charged more input than its sum adds, whatever it says
-    of the parts. A record written before the parts were priced is read as it
-    is, so a reply continued since is charged only its further tokens, each
-    at its rate. Nothing to charge writes nothing and consumes no
-    estimate: a redelivery, a redrive, or an event that arrives after a later
-    one of the same message. The record is written in the debit's transaction
-    on the condition that it is still what was read, so of two events settled
-    at once one is refused, reads again and charges only what is left.
-    """
-    ref = parse_model_ref(detail.get("model", "unknown"))
-    identity = [
-        str(detail.get("sub", "unknown")), str(detail["chat_id"]), str(detail["message_id"]),
-        ref.key, ref.routing,
-    ]
-    digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-    record_key = {"pk": {"S": f"DEBITED#{digest}"}, "sk": {"S": "DEBITED"}}
-    whole, read, written = _input_classes(detail)
-    sums = {
-        "tokens_in": whole,
-        "tokens_out": _event_count(detail, "output_tokens"),
-        "tokens_cached": read,
-        "tokens_cache_write": written,
-    }
-    for _ in range(_RECORD_MAX_ROUNDS):
-        seen = ddb.get_item(TableName=TABLE, Key=record_key, ConsistentRead=True).get("Item")
-        charged = {a: int((seen or {}).get(a, {}).get("N", "0")) for a in _RECORD_COUNTS}
-        due = {a: max(0, sums[a] - charged[a]) for a in _RECORD_COUNTS}
-        due["tokens_cached"] = min(due["tokens_cached"], due["tokens_in"])
-        due["tokens_cache_write"] = min(due["tokens_cache_write"], due["tokens_in"] - due["tokens_cached"])
-        if due["tokens_in"] == 0 and due["tokens_out"] == 0:
-            log.info(f"nothing left to charge for message sum {digest[:16]}")
-            _metric("DuplicateSettles")
-            return
-        record = {
-            "key": record_key,
-            "digest": digest,
-            "seen": _record_counts(seen),
-            "now": {a: max(sums[a], charged[a]) for a in _RECORD_COUNTS},
-            "chat_id": str(detail["chat_id"]),
-            "message_id": str(detail["message_id"]),
-            "ttl": int((seen or {}).get("ttl", {}).get("N", "0")),
-        }
-        if _charge(
-            detail, due["tokens_in"], due["tokens_out"], due["tokens_cached"], due["tokens_cache_write"], record
-        ):
-            return
-        _metric("MessageSumRaces")
-    raise RuntimeError(f"message sum {digest[:16]} changed under {_RECORD_MAX_ROUNDS} settles; the event is retried")
-
-
-def _record_counts(item: dict | None) -> dict | None:
-    """The counts a record holds; None for a count it was written without."""
-    if not item:
-        return None
-    return {a: int(item[a]["N"]) if a in item else None for a in _RECORD_COUNTS}
+    Where this same usage closed the estimate it is a redelivery, already
+    charged. Otherwise a reply was served that is not charged by its usage: no
+    estimate was ever written under the id, or the sweeper or a reset closed it
+    first, or it was settled on other counts. The interceptor counts the
+    replies it cannot hand over under the same name, and one alarm watches
+    both."""
+    state = (est or {}).get("state", {}).get("S") or "none"
+    if state == "SETTLED" and all(
+        est.get(name, {}).get("N") == str(_event_count(usage, count))
+        for name, count in (("tokens_in", "input_tokens"), ("tokens_out", "output_tokens"))
+    ):
+        log.info(f"duplicate settle skipped for request {request_id}")
+        _metric("DuplicateSettles")
+        return
+    log.warning(f"usage of request {request_id} settles nothing: its estimate is {state}")
+    _metric("UnmatchedReplies")
 
 
 def _cache_rate(entry: dict, direction: str, res_in, **where):
@@ -399,21 +233,20 @@ def _cache_rate(entry: dict, direction: str, res_in, **where):
 
 
 def _counter_and_estimate_updates(
-    sub: str, window: str, ts: int, usd: float, tin: int, tout: int, est: dict | None
+    sub: str, window: str, ts: int, usd: float, tin: int, tout: int, est: dict
 ) -> list:
-    """The transaction's updates of the user's counters and, where the settle
-    takes an estimate, of that estimate: always the last item.
+    """The transaction's updates of the user's counters and of the estimate:
+    always the last item.
 
     Counter model: total-in-force = used_usd + est_usd. Settlement moves the
-    matched estimate out of est_usd and the actual into used_usd. The w stamp
-    projects the counter into the by-window GSI (admin console reads, D4).
-    The actual goes to the month of the event; the estimate comes off the
-    counter the interceptor added it to, the month of its admission. They
-    are one counter except for a reply that ends in the month after its
-    request, or an event of a month's first minutes matched to an estimate
-    of the month before: then the estimate's counter has an update of its
-    own in the transaction, and the event's counter's est_usd, which never
-    held this estimate, is not written."""
+    estimate out of est_usd and the actual into used_usd. The w stamp projects
+    the counter into the by-window GSI (admin console reads, D4). The actual
+    goes to the month of the reply; the estimate comes off the counter the
+    interceptor added it to, the month of its admission. They are one counter
+    except for a reply that ends in the month after its request: then the
+    estimate's counter has an update of its own in the transaction, and the
+    reply's counter's est_usd, which never held this estimate, is not
+    written."""
     expr = "ADD used_usd :d, used_in :i, used_out :o, req_count :one SET updated_at = :now, w = :w"
     values = {
         ":d": {"N": str(round(usd, 8))},
@@ -434,8 +267,6 @@ def _counter_and_estimate_updates(
             }
         }
 
-    if not est:
-        return [counter(window, expr, values)]
     est_window = _estimate_window(est, window)
     less = "est_usd = if_not_exists(est_usd, :zero) - :e"
     less_values = {":e": {"N": str(float(est.get("usd", {}).get("N", "0")))}, ":zero": {"N": "0"}}
@@ -452,12 +283,14 @@ def _counter_and_estimate_updates(
             "Update": {
                 "TableName": TABLE,
                 "Key": {"pk": est["pk"], "sk": {"S": "EST"}},
-                "UpdateExpression": "SET #s = :settled",
+                "UpdateExpression": "SET #s = :settled, tokens_in = :i, tokens_out = :o",
                 "ConditionExpression": "#s = :open",
                 "ExpressionAttributeNames": {"#s": "state"},
                 "ExpressionAttributeValues": {
                     ":settled": {"S": "SETTLED"},
                     ":open": {"S": "OPEN"},
+                    ":i": {"N": str(tin)},
+                    ":o": {"N": str(tout)},
                 },
             }
         }
@@ -465,25 +298,21 @@ def _counter_and_estimate_updates(
     return updates
 
 
-def _charge(
-    detail: dict, tin: int, tout: int, tcached: int, twritten: int, record: dict | None = None
-) -> bool:
-    """Price the counts and write the debit in one transaction. `tin` is the
-    whole input; `tcached` of it was read from a cache and `twritten` written
-    to one, and each of the three parts has its rate. With `record` (a message
-    sum) returns False, having written nothing, when the record is no longer
-    what the caller read; otherwise True."""
-    sub = detail.get("sub", "unknown")
-    ts = int(detail.get("ts", time.time()))
+def _charge(usage: dict, est: dict):
+    """Price a reply's counts as its estimate says the request was admitted
+    and write the debit in one transaction. Each of the three parts of the
+    input (read from a cache, written to one, the rest) has its rate."""
+    request_id = usage["request_id"]
+    sub = est["sub"]["S"]
+    ts = int(usage.get("ts") or time.time())
     window = _month_window(ts)
-    # model ids arrive gateway-qualified ("bedrock/…"), pipe-prefixed
-    # ("metering.…"), and possibly inference-profile-prefixed ("global.…") —
-    # parse to the catalog key + the routing mode the request actually used
-    # (Requirements 2.8, 7.1). Scope variants share one key (Requirement 2.9).
-    ref = parse_model_ref(detail.get("model", "unknown"))
-    model, routing = ref.key, ref.routing
-    tier = detail.get("tier", "standard")
-    context = detail.get("context", "default")
+    model = est.get("model", {}).get("S") or "unknown"
+    # a row written before the interceptor stored the routing has none
+    routing = est.get("routing", {}).get("S") or "in_region"
+    # the interceptor holds every request to the standard tier
+    tier, context = "standard", "default"
+    tin, tcached, twritten = _input_classes(usage, model)
+    tout = _event_count(usage, "output_tokens")
 
     entry = _catalog_entry(model)
     res_in = resolve_rate(entry, "input", tier=tier, routing=routing, context=context)
@@ -509,7 +338,7 @@ def _charge(
         used.append(res_write)
     unpriced = any(res.per_token() is None for res in used)
     tplain = tin - tcached - twritten
-    usd_list = 0.0 if unpriced else round(
+    usd = 0.0 if unpriced else round(
         tplain * rin + tcached * (rread or 0) + twritten * (rwrite or 0) + tout * rout, 8)
     # pricing source drives the ledger's price_source (override|aws-published|unpriced)
     price_source = "unpriced" if unpriced else (
@@ -526,20 +355,16 @@ def _charge(
         if any(res.tier_fallback for res in used):
             _metric("PricingTierFallback", dims={"Model": model[:64]})
 
-    # A message sum's ledger row is named by its record and the sums after
-    # this debit: each debit of a record raises one of them.
-    key = (
-        f"sum#{record['digest']}#{record['now']['tokens_in']}#{record['now']['tokens_out']}"
-        if record else _idempotency_key(detail, tin, tout)
-    )
+    key = f"req#{request_id}"
     day = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d")
-    # `billing_group`, `lane` and `usd` depend on the estimate: set in each round below.
     ledger_item = {
         "pk": {"S": f"LEDGER#{day}"},
         "sk": {"S": f"{ts}#{key}"},
         "idem": {"S": key},
         "sub": {"S": sub},
-        "groups": {"SS": list(set((detail.get("groups") or ["unassigned"])))},
+        "billing_group": {"S": est.get("billing_group", {}).get("S") or "unassigned"},
+        "groups": {"SS": est.get("groups", {}).get("SS") or ["unassigned"]},
+        "lane": {"S": est.get("lane", {}).get("S") or "unknown"},
         "model": {"S": model},
         "tier": {"S": tier},
         "tokens_in": {"N": str(tin)},
@@ -551,19 +376,12 @@ def _charge(
         "price_map_version": {"S": price_version},
         "price_source": {"S": price_source},
         "routing": {"S": routing},
+        "usd": {"N": str(usd)},
         "unpriced": {"BOOL": bool(unpriced)},
         "state": {"S": "SETTLED"},
-        "source": {"S": detail.get("source", "FILTER")},
+        "source": {"S": "GATEWAY"},
         "ttl": {"N": str(ts + 15 * 30 * 24 * 3600)},  # ~15 months
     }
-    # The workspace model the reply came through (Open WebUI: a name and
-    # settings on a base model), where the filter (1.6.0 and later) names it.
-    # The row's `model`, its price and its estimate are the base model's, the
-    # one that was called; this says which workspace model the person picked.
-    # A name its maker chose: kept short, never a key and never priced.
-    picked = detail.get("workspace_model")
-    if isinstance(picked, str) and picked:
-        ledger_item["workspace_model"] = {"S": picked[:256]}
     # the rate each cache count of this row was charged at
     if tcached:
         ledger_item["rate_cache_read"] = {"N": str(rread or 0)}
@@ -576,32 +394,14 @@ def _charge(
         matched = res_in.matched_routing or res_out.matched_routing
         if matched and matched != routing:
             ledger_item["matched_routing"] = {"S": matched}
-    if record:
-        # the row's counts are what this debit charged; these are the message's
-        # sums after it. The ids of the message are on the record, not here.
-        ledger_item["usage_scope"] = {"S": SCOPE_MESSAGE}
-        ledger_item["sum_in"] = {"N": str(record["now"]["tokens_in"])}
-        ledger_item["sum_out"] = {"N": str(record["now"]["tokens_out"])}
-    # Idempotency is a row of its own, without the event time: the ledger's
-    # sort key starts with that time, so it cannot tell a redelivery that
-    # carries another time from a new debit. The row has no sub, state or w
-    # attribute, so no index and no ledger read ever sees it.
-    idem_key = {"pk": {"S": f"IDEM#{key}"}, "sk": {"S": "IDEM"}}
-    idem_put = {
-        "Put": {
-            "TableName": TABLE,
-            "Item": {
-                **idem_key,
-                "ledger_pk": ledger_item["pk"],
-                "ledger_sk": ledger_item["sk"],
-                "ttl": ledger_item["ttl"],
-            },
-            "ConditionExpression": "attribute_not_exists(pk)",
-        }
-    }
-    # The ledger put keeps its own condition: a row settled under a response id
-    # before the idempotency row existed still refuses a redelivery with the
-    # same time. (Under any other key such a row was named without the counts.)
+    # An unpriced model settles at $0 (no mantle SKU — design M3), which reads as
+    # "free" in the console. Carry the interceptor's estimate so the UI can show
+    # "unpriced (~$X est.)" instead of a bare $0, and flag it explicitly.
+    # Non-authoritative, for display only (never summed into used_usd).
+    est_usd = float(est.get("usd", {}).get("N", "0"))
+    if unpriced and est_usd > 0:
+        ledger_item["usd_estimate"] = {"N": str(round(est_usd, 8))}
+
     ledger_put = {
         "Put": {
             "TableName": TABLE,
@@ -609,150 +409,26 @@ def _charge(
             "ConditionExpression": "attribute_not_exists(pk)",
         }
     }
+    try:
+        ddb.transact_write_items(
+            TransactItems=[ledger_put, *_counter_and_estimate_updates(sub, window, ts, usd, tin, tout, est)])
+    except ClientError as e:
+        codes = [c.get("Code") for c in e.response.get("CancellationReasons") or []]
+        if "ConditionalCheckFailed" not in codes:
+            # a concurrent write or throttling, not one of our conditions:
+            # nothing was read wrong, so the retry settles it whole
+            raise
+        # another writer closed the estimate since it was read: this usage
+        # delivered twice at once, the sweeper, or a reset
+        now = _read_estimate(request_id)
+        if (now or {}).get("state", {}).get("S") == "OPEN":
+            raise
+        _not_open(request_id, now, usage)
+        return
 
-    if record:
-        # In place of the idempotency row: the record moves to the sums after
-        # this debit, if it is still what the charge was computed from. Like
-        # that row it has no sub, state or w attribute, and it expires with
-        # the last ledger row written under it (an older event sent again
-        # does not bring that forward).
-        seen = record["seen"]
-        record_values = {f":n{i}": {"N": str(record["now"][a])} for i, a in enumerate(_RECORD_COUNTS)}
-        # still what was read: each count the record held, and no count it did
-        # not hold (a record of before the cache writes were counted)
-        unchanged = []
-        for i, a in enumerate(_RECORD_COUNTS):
-            if seen and seen[a] is not None:
-                record_values[f":s{i}"] = {"N": str(seen[a])}
-                unchanged.append(f"{a} = :s{i}")
-            elif seen:
-                unchanged.append(f"attribute_not_exists({a})")
-        idem_put = {
-            "Update": {
-                "TableName": TABLE,
-                "Key": record["key"],
-                "UpdateExpression": "SET " + ", ".join(f"{a} = :n{i}" for i, a in enumerate(_RECORD_COUNTS))
-                                    + ", chat_id = :chat, message_id = :message, updated_at = :now, #ttl = :ttl",
-                "ConditionExpression": " AND ".join(unchanged) if seen else "attribute_not_exists(pk)",
-                "ExpressionAttributeNames": {"#ttl": "ttl"},
-                "ExpressionAttributeValues": {
-                    **record_values,
-                    ":chat": {"S": record["chat_id"]},
-                    ":message": {"S": record["message_id"]},
-                    ":now": {"N": str(ts)},
-                    ":ttl": {"N": str(max(record["ttl"], int(ledger_item["ttl"]["N"])))},
-                },
-            }
-        }
-
-    # Settle consumes the caller's OPEN admission estimate. The interceptor's
-    # estimate key is made at random for each admission, and the app-tier
-    # capture never sees it, so matching is by CONTENT, not key: the
-    # oldest OPEN estimate for the same (sub, model), found by a filtered GSI
-    # query paged to its first match (_find_open_estimate). Two settles at once
-    # can read the same one: the transaction of the second is refused, and it
-    # looks for another before it settles without one, so that each of two
-    # answers takes one estimate off the counter.
-    refused = set()  # pks of the estimates another writer closed first
-    known = None  # the estimate last read, taken or not
-    for attempt in range(_ESTIMATE_MAX_ROUNDS + 1):
-        est = None
-        if attempt < _ESTIMATE_MAX_ROUNDS:
-            try:
-                est = _find_open_estimate(sub, model, refused)
-            except ClientError as e:
-                log.warning(f"estimate lookup failed for {key}: {e}")
-        else:
-            log.warning(f"{attempt} estimates raced for {key}; settling without estimate consumption")
-        known = est or known
-
-        # The estimate is ALSO the authoritative source for the gateway-observed
-        # lane and the billing group (the interceptor resolved it from the JWT at
-        # request time), and the fallback price of unpriced models: the app-tier
-        # filter can't see them. Where every estimate read was closed first, the
-        # last of them still says so: it is of the same user and model.
-        lane = (known or {}).get("lane", {}).get("S") or detail.get("lane") or "unknown"
-        billing_group = (
-            (known or {}).get("billing_group", {}).get("S") or _billing_group(detail.get("groups") or []))
-        # An event of the capture canary settles like any other (the idempotency
-        # row, the ledger row, the counter's requests and tokens) and is not
-        # spend: no dollars on the counter or as the row's `usd`, which every sum
-        # of dollars reads; the row is marked `synthetic` and keeps what the
-        # tokens would cost as `usd_list`. An event that finds an admission's
-        # estimate is never one: a request the gateway admitted stands behind it.
-        synthetic = known is None and _is_synthetic(detail)
-        usd = 0.0 if synthetic else usd_list
-        ledger_item.update(lane={"S": lane}, billing_group={"S": billing_group}, usd={"N": str(usd)})
-        if synthetic:
-            # for the reconciler, the rollup and the console: not spend, and not
-            # on the bill (never summed; `usd` above is 0)
-            ledger_item["synthetic"] = {"BOOL": True}
-            ledger_item["usd_list"] = {"N": str(usd_list)}
-        # An unpriced model settles at $0 (no mantle SKU — design M3), which reads as
-        # "free" in the console. Carry the interceptor's fallback estimate so the UI
-        # can show "unpriced (~$X est.)" instead of a bare $0, and flag it explicitly.
-        # Non-authoritative, for display only (never summed into used_usd).
-        ledger_item.pop("usd_estimate", None)  # of the round before
-        known_usd = float((known or {}).get("usd", {}).get("N", "0"))
-        if unpriced and known_usd > 0:
-            ledger_item["usd_estimate"] = {"N": str(round(known_usd, 8))}
-
-        tx = [idem_put, ledger_put, *_counter_and_estimate_updates(sub, window, ts, usd, tin, tout, est)]
-        try:
-            ddb.transact_write_items(TransactItems=tx)
-            break
-        except ClientError as e:
-            if "TransactionCanceled" not in str(e) and "ConditionalCheckFailed" not in str(e):
-                raise
-            codes = [r.get("Code") for r in e.response.get("CancellationReasons") or []]
-            if codes and "ConditionalCheckFailed" not in codes:
-                # cancelled by a concurrent write or throttling, not by one of our
-                # conditions: nothing was read wrong, so let the retry settle it whole
-                raise
-            # First whether this usage is still to be charged as computed; only
-            # then the estimate: an event delivered twice at once takes one.
-            if record:
-                # another event of the message was settled since the read: the
-                # caller reads again
-                item = ddb.get_item(TableName=TABLE, Key=record["key"], ConsistentRead=True).get("Item")
-                if _record_counts(item) != record["seen"]:
-                    return False
-            else:
-                # the idempotency row (or, for a debit of a response id older
-                # than that row, the ledger row) exists → duplicate event
-                # (EventBridge at-least-once, or a redrive of the queue): done,
-                # nothing is written
-                idem = ddb.get_item(TableName=TABLE, Key=idem_key, ConsistentRead=True).get("Item")
-                settled_key = (
-                    {"pk": idem["ledger_pk"], "sk": idem["ledger_sk"]} if idem
-                    else {"pk": ledger_item["pk"], "sk": ledger_item["sk"]}
-                )
-                settled = ddb.get_item(TableName=TABLE, Key=settled_key, ConsistentRead=True).get("Item")
-                if idem or settled:
-                    log.info(f"duplicate settle skipped for {key}")
-                    _metric("DuplicateSettles")
-                    if settled and any(settled.get(a) != ledger_item[a] for a in ("tokens_in", "tokens_out")):
-                        # same response id, other usage: not a redelivery of what
-                        # was settled. Still one debit (the first), but visible to
-                        # the operator. Any other key holds the counts.
-                        log.warning(f"duplicate settle for {key} carries different token counts; first debit kept")
-                        _metric("DuplicateSettleMismatch")
-                    return True
-            if not est or (codes and codes[-1] != "ConditionalCheckFailed"):
-                raise  # not the estimate (the last item): not a condition this code set
-            log.info(f"estimate raced for {key}; looking for another")
-            refused.add(est["pk"]["S"])
-
-    if synthetic:
-        log.info(
-            f"synthetic usage settled for {key}: {tin} in, {tout} out of {model[:128]}, "
-            f"not counted as spend (list price {usd_list} USD)"
-        )
-    else:
-        _metric("SettledUSD", usd, "None")
-        _metric("SettledCalls")
+    _metric("SettledUSD", usd, "None")
+    _metric("SettledCalls")
     _threshold_check(sub, window)
-    return True
 
 
 def _resolve_limits(sub: str) -> tuple[float, float]:
@@ -831,8 +507,10 @@ def _threshold_check(sub: str, window: str):
 
 
 def handler(event, context):
-    detail = event.get("detail") or {}
-    if not detail:
-        log.warning("no detail on event; skipping")
+    usage = event.get("gateway_usage")
+    if isinstance(usage, dict) and usage.get("request_id"):
+        _settle(usage)
         return
-    _settle(detail)
+    # An event of the metering bus, sent again by hand or out of the queue of
+    # an earlier version. The application wrote it: it charges nothing.
+    log.warning("no usage from the gateway in this event; nothing is settled")

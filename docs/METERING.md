@@ -7,8 +7,8 @@ The opt-in metering module adds a user-aware consumption control plane around
 the unmodified Open WebUI application. It can answer three operational
 questions the base sample cannot answer by itself:
 
-1. What token usage and estimated model cost did Open WebUI persist for each
-   Cognito user?
+1. What token usage did the provider report for each Cognito user's replies,
+   and what does it cost at the catalog's prices?
 2. Should the next request be admitted under that user's monthly USD and RPM
    policy?
 3. Which gateway-available models are missing a defensible price, and what
@@ -50,7 +50,8 @@ Do **not** treat it as:
   differ or one body is sent again and again);
 - mid-stream cutoff;
 - guaranteed capture for every model/API/upstream release;
-- durable billing for direct-to-gateway callers under the default refund mode;
+- a charge for a reply that was cut before its end
+  ([Known limits](#known-limits));
 - exact deployment-scoped invoice reconciliation; or
 - a reason to call the sample production-ready.
 
@@ -134,12 +135,14 @@ it, and none of them reads that as a failure of the store on the first
 refusal: the reset, the block canary's pin of its own counter and the debit
 function's threshold stamp try again up to five times in all after a short
 random wait (a stamp still refused is left to that user's next settlement), a
-settlement fails its invocation so that Lambda sends the event again, and the
+settlement fails its invocation so that Lambda runs it again, and the
 sweeper leaves the estimate OPEN for its next run.
 
-Each admission reserves for itself. The estimate row's key is made at random
-for the request (128 bits, once per invocation of the function) and is not
-derived from the request, so no request is forwarded on another's estimate. A
+Each admission reserves for itself. The estimate is stored under the id the
+gateway gives the request (`REQUEST_ID`, which the gateway hands the
+interceptor in the invocation's client context), and the reply is settled
+against that one row ([Settlement](#settlement)). The id is not derived from
+the request's content, and no header or field a client sends sets it. A
 user who sends the same body again, in the same minute or after the first
 call has settled, is admitted like any other request: a row of their own, one
 more estimate on the counter and one more in the bucket, or the 429 when the
@@ -150,29 +153,25 @@ at 0.
 
 The gateway may run the interceptor a second time for one request (AWS asks
 that an interceptor be idempotent because the gateway "may retry on
-failures"), and the event it sends carries no identifier of the request, so a
-retry cannot be told from the caller sending the same body again. A retry
-therefore reserves again, under the same conditions: it is refused if the
-first run's estimate brought the counter to the limit or filled the bucket,
-and otherwise leaves a second OPEN estimate for one model call. That call's
-usage event closes the oldest OPEN estimate of the user and model; the other
-is closed by the first sweeper run after it is 15 minutes old, unless a later
-usage event of that user and model has closed it first. While that user's calls on the model
-keep settling inside that time, each closes the oldest estimate, and one
-estimate more than the calls in flight stays on the counter, as for
-[a turn with tool calls](#settlement). With `refund` (what the stack
-deploys) the sweeper takes it off the counter and nothing is charged for it.
-In `settle` mode it is debited at the estimate, like
-[any estimate with no usage event](#orphaned-estimates-and-direct-callers):
-a gateway retry then costs the user one estimate in addition to the call's
-usage.
+failures"). A row then already stands under the request's id. The second run
+reserves again, under a random key and under the same conditions: it is
+refused if the first run's estimate brought the counter to the limit or filled
+the bucket, and otherwise leaves a second OPEN estimate for one model call. The
+reply settles the row under the request's id. The other is closed by the
+first sweeper run after it is 15 minutes old: with `refund` (what the stack
+deploys) nothing is charged for it, and in `settle` mode it is debited at the
+estimate, in addition to the call's usage. The same random key is used for a
+request that reaches the interceptor without an id; no reply can be matched to
+such a row ([Replies that are not matched](#replies-that-are-not-matched)).
 
 The admission path makes two DynamoDB calls for an admitted request (the read
 and the transaction), a repeat and a gateway retry included, and one more for
 each further try. In OBSERVE mode a request that ENFORCE would refuse at the write is
 written with a second transaction. The price rows are a third read once per model and container every five
 minutes. A transactional write costs twice the write units of a plain one, and
-a strongly consistent read twice the read units.
+a strongly consistent read twice the read units. The reply adds one
+asynchronous invocation of the debit function and no DynamoDB call of the
+interceptor's.
 
 In ENFORCE mode, a quota or rate deny returns HTTP 429 with an OpenAI-shaped
 JSON error. The live block canary verifies the transport-level Chat Completions response. This
@@ -196,7 +195,7 @@ field of the interceptor's decision log line.
 |---|---|---|
 | `quota` | Recorded spend is at or above the hard limit | 429 `quota_exceeded` |
 | `rate` | The minute's requests are at or above the RPM limit | 429 `rate_limit_exceeded`, `Retry-After: 60` |
-| `contention` | Other writes to the user's counter got ahead of every try of the admission (many requests of one user at once), or a row already stood under the request's estimate key at every try | 429 `too_many_concurrent_requests`, `Retry-After: 1` |
+| `contention` | Other writes to the user's counter got ahead of every try of the admission (many requests of one user at once) | 429 `too_many_concurrent_requests`, `Retry-After: 1` |
 | `no_token` | The request reaches the interceptor without a bearer token | 401 `subject_not_verified` |
 | `token_unverified` | The token's signature, key ID, algorithm, or expiry does not verify against the pool's keys | 401 `subject_not_verified` |
 | `no_subject` | The token verifies and has no `sub` claim | 401 `subject_not_verified` |
@@ -249,9 +248,9 @@ ENFORCE is on puts them on a gateway of their own, without this interceptor.
 
 What the sample itself sends is inside that: Open WebUI's two connections
 (`/v1/models`, `/v1/chat/completions`, `/v1/responses`), the Anthropic pipe
-(`/v1/messages`), the block canary (`/v1/chat/completions`) and the served
-canary (the lanes it is given, `/v1/chat/completions` and `/v1/responses`
-unless set otherwise). The model refresher and the capture canary do not call
+(`/v1/messages`), the block canary (`/v1/chat/completions`) and the capture
+and served canaries (the lanes they are given, `/v1/chat/completions` and
+`/v1/responses` unless set otherwise). The model refresher does not call
 the gateway's inference endpoint.
 
 **What changes for a deployment already in use.** A client of
@@ -397,165 +396,112 @@ the phase-1 flag in routine deploy configuration.
 
 ## Usage capture and settlement
 
-When metering is enabled, the Compute stack delivers and seeds
-[`pipe/metering_filter.py`](../pipe/metering_filter.py). It is a global Open
-WebUI filter with two fail-soft hooks:
+### Where a charge comes from
 
-- **inlet:** reads the user's counter for a rate-limited soft-limit warning
-  and, from filter 1.5.0, keeps a router model's choice for the outlet
-  (below; from 1.6.0 also the chosen model's base model, by its id);
-- **outlet:** reads normalized usage persisted on the latest assistant message
-  and emits one EventBridge usage event. From filter 1.4.0 it emits none for
-  a reply through the opt-in
-  [connections for an Amazon Bedrock Gateway](AWS_DEPLOYMENT_GUIDE.md#connections-for-an-amazon-bedrock-gateway)
-  (a model id that begins `bgw.` or `bedrock_gateway_anthropic.`, or a
-  workspace model on one): those calls do not pass the interceptor, and the
-  module holds nothing of them.
-  From filter 1.6.0 a reply through a workspace model (**Workspace →
-  Models**: a name, a prompt and settings on top of a base model, made by
-  an administrator or by a person the administrator lets make them) is
-  sent under its base model. Open WebUI calls the connection with the base
-  model's id, so that is the model the interceptor admitted: the reply is
-  charged at the base model's price, settles the estimate held for it and
-  counts toward the person's limit as a chat with the base model does. The
-  event carries the workspace model's own id beside it as
-  `workspace_model`, and the debit function writes it on the ledger row
-  under the same name (at most 256 characters), so the ledger says which
-  workspace model was picked; it is a name its maker chose, and nothing
-  is priced, grouped or limited by it. The outlet reads the base from the
-  record Open WebUI hands it (`info.base_model_id`; run on v0.14.0 in a
-  saved chat, a temporary chat and a call not made from a chat, streamed
-  and not). A filter before 1.6.0 sent such a reply under the workspace
-  model's id: an unpriced record at USD 0, the estimate left to the
-  sweeper, and the alarm `open-webui-metering-unpriced-model`. A workspace
-  model on a model that has no price (a connection of your own that is
-  not the sample's gateway) is an unpriced record under that base model,
-  as a chat with the base model is.
-  From filter 1.5.0 a reply through a router model (**Admin Panel → Settings
-  → Models**: a model that passes each chat to one of several) is sent under
-  the model the router chose, the one that was called: that model's price,
-  its admission estimate settled, and no event where it is on a Bedrock
-  Gateway connection. Open WebUI (v0.14.0) hands the outlet the router's
-  id and record, not the chosen model's. The outlet reads the id of the
-  model that was called from its own metadata (`model_id`). The chosen
-  model's record, which says what a workspace model is built on, is given
-  only to the inlet of the same turn (with the choice as
-  `selected_model_id`), which keeps the two in the task's memory for the
-  outlet: up to 4,096 turns at once, the oldest dropped first. From filter
-  1.6.0 the inlet also keeps each chosen model's base model under the
-  chosen model's id (up to 4,096 ids, the oldest dropped first, each
-  used for an hour after it was read, since a workspace model can be given
-  another base model), which
-  serves a call with no message id (one not made from a chat), a turn
-  whose choice was dropped and a reply for which another model was kept
-  than the one its metadata names. A workspace model a router chose is so
-  sent under its base model, with `workspace_model`, and not at all where
-  the base is on a Bedrock Gateway connection. Where no inlet of the task
-  read the chosen model's record within the hour (a reply whose usage
-  reaches a task other than the one that took the request, an id dropped
-  from the 4,096, or an Open WebUI whose inlet is not handed that record),
-  the reply is judged by the id alone and sent under it, with one
-  warning line (`a reply through a router model whose chosen model's
-  record no inlet of this task kept`): a workspace model is then an
-  unpriced record under its own id, on a Bedrock Gateway connection too.
-  A reply that reaches another task than the one that took its request
-  within the hour after that task read the model, and after the model was
-  given another base model, is sent under the base that task read.
-  A workspace model whose base model is itself a workspace model or a
-  router is sent under that base's id, one step and no further; whether
-  Open WebUI serves such a model was not run.
-  Where neither the metadata nor
-  the inlet names the model, an Open WebUI that no longer gives it under
-  these names, the event is sent under the router's id with one warning
-  line (`a reply through a router model whose choice the outlet was not
-  given`). A router's id has no price, so such a reply is an unpriced
-  record at USD 0 and raises `<prefix>open-webui-metering-unpriced-model`. A filter before 1.5.0 sent every
-  reply through a router so.
+With the module on, the gateway calls the interceptor twice: before a request
+goes to the model, and again while the reply passes back. A charge is made
+from those two moments and from nothing else:
 
-Neither hook holds Open WebUI's event loop: each AWS call runs in a worker
-thread of the filter's own (four for events, two for the counter read, apart
-from the pool the application uses), on a client that makes one attempt with
-a 2-second connect and a 5-second read timeout. The inlet waits at most `WARN_READ_TIMEOUT_SECONDS`
-(2) for the counter and then lets the turn go on without a warning; after a
-read that failed it does not read again for a minute. The outlet builds the
-event and returns: the chat turn never waits for EventBridge.
+| Part of the charge | Where it comes from |
+|---|---|
+| The token counts | The `usage` the provider wrote at the end of the reply, read by the interceptor as the reply passes |
+| The model, its routing, the lane | The admitted request, stored on its estimate |
+| The person, their groups, the billing group | The verified access token of the admitted request, stored on the same estimate |
+| The rates | The pricing catalog, or the operator's override, when the reply is settled |
+| The service tier | `standard`, the tier every request is [forwarded at](#the-service-tier-a-request-is-forwarded-at) |
 
-The event is sent by a task of its own. A failed send (the call, or the entry
-in an accepted call) is repeated with a doubling, jittered wait, at most
-`USAGE_EVENT_ATTEMPTS` (4) times and with no attempt starting later than
-`USAGE_EVENT_DEADLINE_SECONDS` (20) after the first. A refusal EventBridge
-would repeat (no grant, no such bus, a malformed entry) is not retried. An
-event that is still undelivered is written to the application log on one
-line, at ERROR:
+The estimate and the reply are joined by the gateway's id of the request. No
+reply is charged more than the usage the provider reported for it, at the
+catalog price of the model and routing the gateway admitted.
 
-```text
-METERING_USAGE_DROP {"attempts":4,"detail":{...},"reason":"InternalFailure"}
-```
+Every model call is a charge of its own: each round of a turn with tool calls,
+each time a reply is continued, each background task of Open WebUI (a chat's
+title, for example), and each call a client makes to the gateway without the
+application.
 
-`detail` is the event's detail as it was sent: the user's subject and Open
-WebUI ids, group names, the model, for a workspace model its id
-(`workspace_model`, a name its maker chose), the chat, message and response ids, the
-token counts, their `usage_scope`, the event time and, from filter 1.7.0, the
-event's own id (`event_id`, a random value the filter makes once per event).
-It holds no prompt, no reply and no email address.
-`reason` is an error code or class name, never a message; `Backlog` means 200 sends were already waiting, `Deadline` that a send waited for
-a worker thread until after its deadline, and `Cancelled` that the server
-stopped during the retry (the last call may have been accepted). There is no queue
-between the filter and the bus: a task killed without a clean stop inside
-those 20 seconds loses its event with no line, and the reservation is then
-closed by the sweeper like any other request with no usage event.
-[Send a dropped usage event again](#send-a-dropped-usage-event-again) is the
-replay.
+**What a signed-in user can and cannot change.** A person chooses what to ask,
+of which model, how often, and with what output limit up to the clamp, and is
+charged for the calls that follow. A person cannot set or change the token
+counts, the model, the routing, the rates, the tier or the user of a charge.
+Nothing the browser or the application sends after the reply reaches the
+settlement: not the stored message, not a call to Open WebUI's API, not the
+filter's event (below). A person can stop a reply before its end; what that
+costs is the operator's setting ([Known limits](#known-limits)).
+
+### How the reply is read
+
+The interceptor takes the usage only from what ends a reply:
+
+| Lane | Streamed | Not streamed (status 200) |
+|---|---|---|
+| `/chat/completions` | The chunk with an empty `choices` list and a `usage` | The body's `usage` |
+| `/responses` | `response.completed` or `response.incomplete`; `response.failed` where it holds a usage | The body's `usage`; a body with `status` `failed` only where it holds one |
+| `/messages` | `message_delta` with a `stop_reason` | The body's `usage` |
+
+A streamed Chat Completions reply reports usage only when asked, so the
+interceptor sends each such request on with `stream_options` set to
+`{"include_usage": true}`. A reply with an error status carries no usage and
+is passed by; the sweeper closes its estimate.
+
+The interceptor hands the counts and the request's id to the debit function
+with an asynchronous invocation and passes the reply on unchanged. It never
+ends a reply because of an error of its own: whatever fails, the events go on
+as they came, and the estimate is left to the sweeper. The hand-over waits at
+most 1 second.
+
+A Responses reply has to be the answer to its own request for this to work. The
+interceptor therefore takes the field `background` out of each request on that
+lane, in both modes: the client gets the finished reply, or its stream, and not
+an id to ask for it later.
+
+**What it does to a stream.** The gateway hands the interceptor a streamed
+reply in batches of up to three events (`MaxEventsPerInvocation` in
+`infra/lib/gateway-stack.ts`) and sends each batch on when the function
+returns. Measured in one Region in December 2026, a few requests for each
+figure, at the client:
+
+| Interceptor | Chat Completions, first event | Messages, first event | Messages, end of the reply |
+|---|---:|---:|---:|
+| Requests only | 486 ms | 416 ms | 1,118 ms |
+| Batches of 3 (what the stack deploys) | 526 ms | 604 ms | 1,164 ms |
+| Batches of 10 | 1,120 ms | 601 ms | 1,117 ms |
+| Batches of 1 | 564 ms | 468 ms | 1,532 ms |
+
+So with batches of 3 the first event came less than 0.1 second later on Chat
+Completions and about 0.2 seconds later on Messages, where the first event is
+`message_start` and not yet text.
+
+### What the filter in Open WebUI does
+
+The Compute stack also delivers and seeds
+[`pipe/metering_filter.py`](../pipe/metering_filter.py), a global Open WebUI
+filter with two hooks. Neither can fail a chat, and neither sets a charge:
+
+- **inlet:** reads the user's counter and shows a rate-limited warning when
+  the soft limit is passed. It waits at most `WARN_READ_TIMEOUT_SECONDS` (2)
+  for the counter, then lets the turn go on without a warning; after a read
+  that failed it does not read again for a minute. For a router model it also
+  keeps the router's choice for the outlet, up to 4,096 turns at once.
+- **outlet:** sends one event with the usage Open WebUI stored on the message
+  to the metering event bus. **No rule of the module reads that bus**, so the
+  event has no effect. The bus stays for a rule of your own. The event is
+  written by the application: do not charge from it.
+
+An event the filter cannot deliver is one line in the application log that
+starts `METERING_USAGE_DROP`. It needs no action
+([Send a dropped usage event again](#send-a-dropped-usage-event-again)).
 
 The seeder installs the filter's code when a task starts, so a deployment
 runs a changed filter only after the Compute stack has been deployed with it
 and its tasks replaced. The seeder's log line `filter content sha256=` is the
 hash of the file it installed (`sha256sum pipe/metering_filter.py`); the
-valves an administrator set are kept, and the ones this version adds take
+valves an administrator set are kept, and the ones a version adds take
 their defaults.
-
-The interceptor forces `stream_options.include_usage=true` only for streamed
-Chat Completions. Responses and Messages depend on provider/Open WebUI usage
-normalization. If no nonzero usage is persisted, the outlet emits nothing.
-
-### What the usage of a message holds
-
-A turn can make several model calls: one per round of tool calls, and one
-more each time a reply is continued on the same message. Open WebUI stores
-one usage on the message, and what it holds depends on the release:
-
-| Open WebUI | Turn with tool calls | Reply continued on the same message |
-|---|---|---|
-| before 0.10.0 | the last call's counts | the continuation's last call |
-| 0.10.0 to 0.12.4 | the sum of the turn's calls | the sum of the continuation's calls |
-| 0.12.5 and later | the sum of the turn's calls | the sum of every call made under the message |
-
-The sums are in `input_tokens` and `output_tokens`. In 0.10.x
-`prompt_tokens` and `completion_tokens` hold the same sums; from 0.11.0 they
-hold the last call's counts only. So the filter (1.2.0 and later) reads the
-summed names, each count by itself, and uses the other name only where the
-summed one is absent; filter 1.1.0 read the others first and so, from 0.11.0,
-charged a turn with tool calls for its last call. Before 0.10.0 the stored usage is the
-last call's whichever name is read: the earlier calls of such a turn are not
-in any usage event.
-
-The event says which of the two sums it carries in `usage_scope`: `message`
-from Open WebUI 0.12.5, `turn` before it. The filter reads the version from
-Open WebUI once; a version it cannot read is taken as `message`, with one
-warning line in the application log. If that happens on a release before
-0.12.5, a continued reply is charged only for what its counts exceed the
-earlier ones by, which is too little: act on that line.
-
-A reply the user stops sends no usage event: the outlet does not run. From
-0.12.5 the calls that finished before the stop are stored on the message, so
-they are in the message's next event if the reply is continued; a stopped
-reply that is never continued is closed by the sweeper like any other request
-with no usage event.
 
 ### How each token count is priced
 
-A usage event holds four counts. `input_tokens` is the whole input of the
-calls it sums. Two parts of it have rates of their own: `cached_tokens`, the
+A settlement works from four counts. `input_tokens` is the whole input of the
+call. Two parts of it have rates of their own: `cached_tokens`, the
 tokens read from a prompt cache, and `cache_write_tokens`, the tokens written
 to one. `output_tokens` is the output.
 
@@ -566,7 +512,7 @@ to one. `output_tokens` is the output.
 | Cache writes (`cache_write_tokens`) | `cache_write_5m` for a Claude model (a catalog id that starts with `anthropic.`), `cache_write_30m` for any other | `cache_write`, the write rate without a lifetime, then `input` |
 | Output | `output` | The model is unpriced |
 
-A cache rate is looked up only for an event that holds that count. A cache
+A cache rate is looked up only for a reply that holds that count. A cache
 count charged at the `input` rate sets `rate_fallback` on the ledger row, as
 a rate taken from another tier or routing does; a write charged at the rate
 without a lifetime does not, since that is the rate the catalog holds for it.
@@ -582,201 +528,157 @@ The ledger row keeps the whole input in `tokens_in`, the reads in
 `tokens_cached` and the writes in `tokens_cache_write`, with `rate_in`,
 `rate_out` and, for a count the row charged, `rate_cache_read` and
 `rate_cache_write`. The monthly counter's input count stays the whole input.
-A reply through a workspace model has the workspace model's id on its row as
-`workspace_model` (filter 1.6.0 and later); every other row has no such
-attribute.
 
-An event whose reads and writes together exceed its input cannot be split.
+A reply whose reads and writes together exceed its input cannot be split.
 Its whole input is charged at the `input` rate, its row holds no cache count,
 and the debit function logs one line that starts `cache counts exceed the
 input`.
 
-Where the filter takes the counts from:
+Where the interceptor takes the cache counts from:
 
-- Chat Completions and Responses report the cache counts inside the input,
-  in `prompt_tokens_details` or `input_tokens_details` (Open WebUI copies the
-  second to the first, and adds the maps up over the calls of a turn). The
-  filter takes the larger of the two for each count, never their sum.
-- The Messages API reports them beside the input
-  (`cache_read_input_tokens`, `cache_creation_input_tokens`). The Claude pipe
-  (1.1.0 and later) hands Open WebUI the whole input with both counts in
-  `prompt_tokens_details`, taken from the stream's `message_delta` where it
-  holds them and from `message_start` otherwise. For a usage that still
-  carries the Messages names and no cache count in either map, the filter
-  adds them to the input, so the event is whole either way.
+- Chat Completions and Responses report them inside the input, in
+  `prompt_tokens_details` and `input_tokens_details` (`cached_tokens`,
+  `cache_write_tokens`).
+- The Messages API reports them beside the input (`cache_read_input_tokens`,
+  `cache_creation_input_tokens`). The interceptor adds both to the input, so
+  the input is whole on every lane.
 
-From which version:
+The Claude pipe does not ask for caching: it sends no `cache_control`, so a
+Claude request through it reads and writes no cache today.
 
-- Cache reads are priced from the debit function released with filter 1.3.0
-  and pipe 1.1.0, whatever filter sent the event: every filter sends
-  `cached_tokens`. Before it, the whole input was charged at the `input`
-  rate. One exception: a filter before 1.3.0 sent the reads of a usage in
-  the Messages names beside the input, not inside it, so such an event (a
-  dropped one sent again, a ledger row of before) is read as holding less
-  plain input than it had. The Claude pipe before 1.1.0 reported no cache
-  count, so no reply through this sample's lanes is such an event.
-- Cache writes are priced once the filter is 1.3.0 as well, which is the
-  first to send `cache_write_tokens`. An event of an earlier filter holds no
-  write count, and its writes are charged at the `input` rate, inside the
-  input.
-- A Claude reply holds cache counts once the pipe is 1.1.0. Earlier pipes
-  dropped them and reported the input without them. The pipe does not ask
-  for caching: it sends no `cache_control`, so a Claude request through it
-  reads and writes no cache today.
-- Nothing is recomputed. A ledger row of before has no `tokens_cache_write`
-  and no cache rate, and its `tokens_cached` was charged at the `input` rate.
+Nothing is recomputed. Ledger rows written by an earlier version stay as they
+are; the oldest have no `tokens_cache_write` and no cache rate, and their
+`tokens_cached` was charged at the `input` rate.
 
 Not measured on a deployment:
 
 - where `cache_write_tokens` sits in the usage of Chat Completions on the
-  endpoint. The filter reads it from the details maps, which is where the
+  endpoint. The interceptor reads it from the details map, which is where the
   Responses API documents it;
 - whether GPT-5.4 and GPT-5.5 report `cached_tokens` above zero through the
   gateway; and
 - whether the open-weight models of the Chat Completions lane report cached
   tokens at all.
 
-A model that reports no cache count is charged as before: its whole input at
+A model that reports no cache count is charged its whole input at
 the `input` rate.
 
 ### Settlement
 
-The debit Lambda prices the event and attempts one DynamoDB transaction that:
+The debit function reads the estimate stored under the request's id, prices
+the counts and attempts one DynamoDB transaction that:
 
-- inserts the idempotency row `IDEM#<idempotency key>` (for a `message` sum
-  it updates the record of what is charged instead, described below);
 - inserts a unique `LEDGER#<day>` row;
 - adds actual USD/input/output/request counts to the monthly user counter;
-- subtracts the matched reservation from the counter that holds it, the one
-  of the month the estimate was admitted in (the same counter, except for a
-  reply that ends in the month after its request); and
-- changes the matched estimate from OPEN to SETTLED.
+- subtracts the estimate from the counter that holds it, the one of the month
+  the estimate was admitted in (the same counter, except for a reply that ends
+  in the month after its request); and
+- changes the estimate from OPEN to SETTLED and writes the reply's input and
+  output counts on it.
 
-For an event that is not a `message` sum, provider response ID is the
-preferred idempotency input. The idempotency row does not hold the event time, so a second delivery of the same usage is one
-debit even when it carries another time; it expires with its ledger row. A
-response ID is the whole key. Any other key is extended with the event's input
-and output token counts, because two model calls can share it: a reply
-continued on the same message is a second call under the same message ID, and
-it is a debit of its own that consumes its own estimate. Those keys are, in
-order: chat and message ID; estimate key; the event's own id (`event_id`, sent
-by filter 1.7.0 and later); subject and event time. The filter makes the event
-id once, so a send it tries again, a second delivery and a dropped event you
-send again all carry the same one, and two replies with no chat ID that end in
-one second are two debits even with equal counts. The ledger row carries the
-same key. Deploy the debit function before the filter, as a deployment of all
-stacks does: a debit function from before `event_id` settles such an event by
-its time, and a redelivery after the upgrade would be charged again.
+**One reply is one charge.** The estimate leaves OPEN once, in the same
+transaction as the debit. The same usage delivered twice finds it SETTLED with
+the same counts, is counted in `DuplicateSettles` and writes nothing. Usage
+that finds no open estimate for any other reason is counted in
+`UnmatchedReplies` and charges nothing
+([Replies that are not matched](#replies-that-are-not-matched)). No search is
+made for another estimate, so requests of one user that run together cannot
+take each other's.
 
-A reply has no chat ID when it was not asked for in a chat: a call to Open
-WebUI's `/api/chat/completions` with no `chat_id` and, read at v0.14.3, the
-playground's Chat and Completions pages and the title a note is given on
-request.
+The ledger row's `idem` is `req#<request id>`, its `source` `GATEWAY`. It has
+no chat, message or workspace-model id: the gateway does not see them. A chat
+through a workspace model or a router model is on the ledger under the model
+the gateway was asked for. Rows of an earlier version keep the
+attributes they were written with.
 
-Duplicates are counted (`DuplicateSettles`) and write nothing; a duplicate response ID whose token counts differ from the
-settled row is also counted in `DuplicateSettleMismatch`, and the first debit
-stands. A debit settled before the idempotency row existed is recognised only
-when it has a response ID and its redelivery carries the same event time.
-
-That is how an event is settled whose `usage_scope` is `turn` or absent, or
-that has no chat ID or no message ID: an event from Open WebUI before 0.12.5,
-a canary's event, an event of filter 1.1.0 or earlier, a line filter 1.1.0
-dropped and you send again. Its counts are the charge (the capture canary's
-event is settled the same way and charged nothing:
-[what each canary leaves in the books](#what-each-canary-leaves-in-the-books)).
-
-An event with `usage_scope` `message` and a chat and message ID is a running
-sum, and is settled against a record of what has been charged for it,
-`DEBITED#<digest>`, instead of an idempotency row; its response ID is not
-used. The record is one per subject, chat ID, message ID, canonical model and
-routing, and holds the input, output, cache-read and cache-write token counts
-charged so far.
-For each count the charge is the event's sum less the record, never below
-zero, and the record becomes the larger of the two. The reads and the writes
-are parts of the input: of the input now due, the reads take their own
-difference, the writes theirs from what is left, and the rest is charged at
-the `input` rate, so no event is charged more input than its sum adds. So a reply of 1000/400
-continued by a call of 1450/250 is two events, 1000/400 and 2450/650, and two
-ledger rows, 1000/400 and 1450/250. A ledger row of a sum has
-`usage_scope` `message`; its token counts and USD are what that one debit
-charged, and `sum_in` and `sum_out` are the message's sums once it was
-charged. Its sort key is `<time>#sum#<digest>#<sum_in>#<sum_out>`; the chat
-and message ID are on the record. An
-event with nothing left to charge (the same event again, a redrive, or an
-event that arrives after a later one of its message) is counted in
-`DuplicateSettles`, writes nothing and consumes no estimate. The record is
-written in the debit's transaction on the condition that it is still what the
-charge was computed from: of two events of one message settled at the same
-moment one is refused, reads the record again and charges what is left
-(`MessageSumRaces`); after five such rounds the invocation fails and the event
-is retried. The record expires with the ledger rows, about 15 months after
-the message's last debit.
-
-Because the record is per model, a reply continued under another model, or
-under the same model with another routing prefix, is charged for the whole
-sum at that model's rate, the earlier calls included.
-
-A turn with tool calls passes admission once per model call, so it holds one
-estimate per call. Its one usage event closes the oldest of them; the sweeper
-closes the others (refunded, or in `settle` mode debited in addition to the
-usage, as for [any estimate with no usage event](#orphaned-estimates-and-direct-callers)).
-
-A record written before cache counts were priced is read as it is: it holds
-the reads the earlier events named and no writes. A reply continued after the
-upgrade is charged only its further tokens, each at its rate; what the record
-holds was charged at the `input` rate and stays so.
-
-Nothing is recomputed for requests settled earlier. A reply that was settled
-without a record and is continued once events are `message` sums is charged
-whole, so its earlier calls are charged once more. That is a reply settled
-before filter 1.2.0 was installed on Open WebUI 0.12.5 or later, or settled
-on a release before 0.12.5 and continued after the upgrade to it. On a
-release before 0.12.5 installing filter 1.2.0 changes no continued reply's
-charge.
-
-Estimate matching uses the oldest OPEN estimate for the same subject and
-canonical model. All OPEN estimates share one index partition, so the lookup
-reads it page by page until it finds a match or the partition ends, for at most
-`ESTIMATE_LOOKUP_MAX_PAGES` pages a lookup (default 10, about 1 MB each). When that
-bound stops a lookup, `EstimateLookupTruncated` is emitted, the usage still
-lands, and the reservation waits for the sweeper (which refunds it, or in
-`settle` mode debits it in addition to the usage). Concurrent requests can
-associate an event with the wrong same-model estimate even though the actual
-usage still lands once.
-
-Two events of one user and model that settle at the same moment can read the
-same estimate. One closes it; the other is refused and looks for the next
-oldest OPEN estimate, so each event normally takes one. An event tries at most
-five estimates. If other writers closed all five first (the debit function
-logs a warning), or a lookup finds no other, the usage is charged without an
-estimate. One reservation of that user can then be left on the counter until
-the sweeper closes it, 15 to 20 minutes after its admission: refunded by
-default, so the budget is held too high only until then, or in `settle` mode
-debited in addition to the usage. Where the sweeper or a reset closed the
-estimate first, the event can take the one of a request still under way; that
-request's own event is then charged without one.
+A turn with tool calls passes admission once per model call, holds one
+estimate per call, and each call's reply settles its own.
 
 A model with no price row settles at $0 and is flagged unpriced. A price read
-that fails is different: it is not cached, the invocation fails, and after the
-retries the event is kept in the debit DLQ, whose alarm fires. Nothing is
-settled at $0 because the catalog could not be read.
+that fails is different: it is not cached, the invocation fails, and after
+Lambda's two further tries the hand-over is kept in the debit DLQ, whose alarm
+fires. Nothing is settled at $0 because the catalog could not be read. A
+hand-over kept there can be settled only while its estimate is open
+([Redrive debit failures](#redrive-debit-failures)).
 
 Ledger rows expire after roughly 15 months. User counters and policies do not
 use the same TTL. Resetting a counter does not delete ledger history; it is an
 enforcement reset, not an accounting correction. It sets the recorded spend of
 that user and month to 0 and closes the user's OPEN estimates of that month in
 the state `RESET`, taking each one off the counter in the same write. The
-sweeper and the debit function act only on OPEN estimates, so a request that
-was under way at the reset is debited at its actual cost when its usage event
-arrives and its estimate is not subtracted a second time
+sweeper and the debit function act only on OPEN estimates, so a reply that
+was under way at the reset is not charged: its estimate is closed, and its
+usage is counted in `UnmatchedReplies`
 ([Counter reset](#counter-reset)).
 
+### Replies that are not matched
+
+`UnmatchedReplies` (namespace `Metering`, no dimensions) counts replies whose
+usage charged nothing. The alarm `…-unmatched-replies` notifies the alerts
+topic at the first one in 15 minutes, because by default such a reply is free
+to its user. The dashboard shows the count as "Replies not charged by their
+usage". It is normally 0.
+
+The cause is in one of two logs. The interceptor's
+(`…-gw-metering-interceptor`) has one JSON line per reply, with `reason`:
+
+| `reason` | What happened | What to do |
+|---|---|---|
+| `no_usage` | The reply ended without counts the interceptor can read | See which `lane` it is. A provider that changed the shape of its usage shows here for every reply of the lane. The exception is a Chat Completions stream that ends with no usage chunk at all: no line is written, the count that rises is `SweptEstimates`, and the capture canary reports Failure |
+| `no_request_id` | The gateway handed over no request id with the reply | The join is gone for every reply until the interceptor is changed; the line has the counts |
+| `not_queued` | The debit function could not be invoked within a second, or refused the invocation | Read the warning before it. The line holds the hand-over under `gateway_usage`; send it again (below) while the estimate is open |
+| `failed` | An error in the interceptor's own code | The line and the log around it have the error's class |
+
+The debit function's log (`…-metering-debit`) has `usage of request <id>
+settles nothing: its estimate is <state>`:
+
+| State | What happened |
+|---|---|
+| `none` | No estimate was written under that id: the request was forwarded in OBSERVE or within the store-degradation grace without one, or the id of the reply is not the id of the request |
+| `REFUNDED`, `SETTLED_AT_ESTIMATE` | The sweeper closed it first: the reply took longer than 15 minutes, or the hand-over waited that long |
+| `RESET` | The user's counter was reset while the reply was under way |
+| `SETTLED` | It was settled before, on other counts |
+
+**When many replies are `none` or `no_request_id` at once**, the id no longer
+joins the two calls. That the gateway gives one request the same id at both
+calls is measured (35 of 35 requests, 152 batches of streamed events, one
+Region, December 2026) and is not promised by the service's documentation; the
+alarm is there for the day it changes. Until the interceptor is
+changed, replies are charged by the sweeper alone, so decide on
+its mode ([below](#orphaned-estimates-and-direct-callers)).
+
+To send a `not_queued` line's hand-over again, take the object under
+`gateway_usage` and invoke the debit function with it. Sending it twice
+charges once:
+
+```bash
+aws lambda invoke --function-name <prefix>open-webui-metering-debit \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"gateway_usage": {"request_id": "…", "ts": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0}}' \
+  /dev/null
+```
+
+It settles only while the estimate is open, which is until the first sweeper
+run after it is 15 minutes old. Later it charges nothing, and there is no
+command that adds the charge afterwards.
+
 ## Orphaned estimates and direct callers
+
+A client that calls the gateway without the application is charged as the
+application is: the usage is read from the reply, whoever asked for it. An
+estimate is left open when its request got no reply that ends with a usage: the
+provider refused or failed it, the reply was cut before its end, or it
+[was not matched](#replies-that-are-not-matched).
 
 A five-minute sweeper looks for OPEN estimates older than 15 minutes:
 
 - **`refund` (deployed default):** close as REFUNDED and subtract the estimate;
 - **`settle`:** close at the estimate and create an estimate-based ledger row.
+
+The mode is the function's variable `SWEEPER_MODE`, set in
+`infra/lib/metering-stack.ts`; there is no `deploy.sh` flag for it.
+`settle` charges the estimate for every such request, those the
+provider refused included.
 
 An estimate that a settlement or a reset closed first is skipped. One whose
 write DynamoDB cancelled because another write held the estimate or its
@@ -810,12 +712,6 @@ schedule is the retry, and a failed run is one error on the function's
 ([Assurance and failure posture](#assurance-and-failure-posture)) notifies when
 runs fail for 15 minutes on end.
 
-The stack currently hard-codes `refund`; it exposes no `deploy.sh` flag for
-strict settlement. A direct caller can receive inference through the gateway
-without producing an Open WebUI filter event, so its reservation is normally
-refunded after the stale window. Do not describe default direct-gateway traffic
-as durably metered.
-
 ## Pricing and coverage
 
 ### One runtime price store
@@ -841,9 +737,7 @@ match or more than one stays in the unmatched review list.
 
 The published grid has one leaf per service tier the Price List names:
 `standard`, `batch`, `flex`, `priority`, `latency_optimized` and `ultrafast`.
-Settlement reads the tier from the usage event and takes `standard` when the
-event names none, and no emitter (the pipe, the filter, the gateway
-interceptor, the sweeper) sets one; admission asks for `standard`. Every call
+Settlement is at `standard`, and so is admission. Every call
 is therefore metered at the model's standard rate, and the gateway sends each
 request on the three lanes asking for the standard tier
 ([the service tier a request is forwarded at](#the-service-tier-a-request-is-forwarded-at)).
@@ -1155,7 +1049,8 @@ Recorded spend (`used_usd`) is set to 0 and the soft-limit alert marker is
 cleared. `est_usd` is lowered by exactly the estimates that were closed, in
 the same transaction that closes them, so it goes to 0 unless a request was
 admitted while the reset ran: that request's estimate stays OPEN, stays on the
-counter and is settled or swept as usual. The audit row (`COUNTER_RESET`)
+counter and is settled or swept as usual. A reply still under way whose
+estimate the reset closed is not charged. The audit row (`COUNTER_RESET`)
 holds the counter as it was and the number and sum of the estimates closed.
 
 The other case is a counter left by an earlier version of the reset, which set
@@ -1171,15 +1066,14 @@ writer of this version makes `est_usd` negative: a settlement takes the
 estimate it matched off the counter of the month the estimate was admitted in,
 as the sweeper and the reset do, also when the reply ends in the next month
 (the charge and its ledger row are the next month's). Earlier versions took it
-off the counter of the month of the usage event, which never held it, and left
+off the counter of the month of the settlement, which never held it, and left
 it on the old month's. A counter they left below 0 this way stays so until its
 month ends, as in the reset's case above.
 
 The reset reads the OPEN estimates of every user (they share one index
 partition) to the end before it writes anything, with no page bound: a read
 that takes longer than the function's 15 seconds ends as a 5xx with nothing
-written. The debit function's lookup in the same partition stops at 10 pages
-and emits `EstimateLookupTruncated`.
+written.
 
 One transaction holds the counter and up to 99 estimates. A user with more
 open estimates is reset in several transactions; the last one sets the spend
@@ -1235,12 +1129,13 @@ until its manifest is cleaned up.
 | A path that is none of the three inference paths and is not the model list, an MCP request included | ENFORCE refuses with 404 (an MCP request: with a JSON-RPC error, [above](#a-path-outside-the-metered-lanes)) and forwards nothing; OBSERVE forwards the request as it came and logs the decision; both emit `DenyDecisions` with `Reason` = `path` | That OBSERVE refuses anything |
 | A request that asks for a service tier other than standard (`service_tier`) | A body the interceptor can read is forwarded asking for standard in both modes, logged and counted on `TierRewrites`; with the module on the gateway's role also denies inference that names another tier | That a call is priced at another tier's rate, or that an alarm watches the count |
 | Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text (an MCP request: decided as `path`, [above](#a-path-outside-the-metered-lanes)); OBSERVE forwards and logs the decision. An error while making the model list is answered 500 in both modes and never forwarded | That the cause is visible to the caller; it is in the function's log |
-| Pricing read, metric, or filter failure | Logs/signals and preserves chat, in both modes: a failed price read estimates the request at $0 | Complete accounting for the affected request |
+| Pricing read or metric failure on the admission path | Logs/signals and preserves chat, in both modes: a failed price read estimates the request at $0 | Complete accounting for the affected request |
+| The interceptor cannot read a reply's usage or hand it over | The reply reaches its reader unchanged; `UnmatchedReplies` counts it, the alarm `…-unmatched-replies` notifies, and the sweeper closes the estimate ([what to read](#replies-that-are-not-matched)) | That the reply is charged: by default it is not |
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |
 | Block canary | Real Cognito auth (the canary client's `ADMIN_USER_PASSWORD_AUTH`, signed with the function's role) + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |
-| Capture canary | Synthetic EventBridge event reaches debit/counter settlement; the event is settled and is not spend ([the books](#what-each-canary-leaves-in-the-books)) | Open WebUI filter health, real model usage, or estimate matching; that an event is priced or that `SettledUSD` moves |
+| Capture canary | One streamed request on each lane it is given is answered, and the user's counter settles every one of them within 60 seconds: the interceptor reads the usage in the stream, the request id joins it to the estimate, the hand-over reaches the debit function and the debit is written | That the amount is right to the cent; a lane it is not given; the application |
 | Served canary | A request the gateway admits is answered 200 with a model's reply, on each lane it is given: real Cognito auth, the gateway's authorizer, the interceptor's admission, the gateway role's call to Bedrock ([the served canary](#the-served-canary)) | The application, the pipe or the filter (it calls the gateway directly); a lane it is not given; streaming; a model other than the one it asks; that the reply's content is right |
-| Disable seeded filter | Stops new Open WebUI usage events while chat continues | Capture canary failure—the canary bypasses the filter |
+| Disable seeded filter | Stops the soft-limit warning and the filter's events; chat, admission and charges go on | That anything is no longer charged |
 | Nightly reconciliation | Compares D-2 ledger token totals with the Cost Explorer usage types the stack's own account was billed in the stack's Region, above a volume floor ([what it compares](#what-the-reconciliation-compares)) | Deployment/project-isolated invoice accuracy: two deployments in one account and Region share the comparison |
 | Group stream rollup | Provides a low-cost advisory aggregate; a batch whose counter write fails part-way is retried from its first failed record, so the rows before it are added once | Exactly-once team accounting under stream redelivery: a write applied but answered with an error, or an invocation that ends without an answer, is added again; a row the function cannot read is logged and left out of the counter |
 
@@ -1288,9 +1183,7 @@ that user's counter for the month: every run sets the policy's limits again
 and the block canary sets `used_usd` back to its pinned value, so an edit to a
 canary user's policy or counter through the admin API lasts until that
 canary's next run (the capture and served canaries' counters are not written
-by their canaries). The capture canary's row also holds `synthetic`, which
-says that this user's events have no model call behind them
-([what each canary leaves in the books](#what-each-canary-leaves-in-the-books)).
+by their canaries).
 
 Each canary signs in as a user of the pool that it makes itself, with the
 stack's generated password, which it sets at every run
@@ -1313,9 +1206,9 @@ no narrower resource for it than the pool.
 Each canary has two alarms. `…-block-canary`, `…-capture-canary` and
 `…-served-canary` fire on a
 reported failure, which includes a run that ended in an error before its
-verdict (Lambda retries such a run of the block and the capture canary, and
+verdict (Lambda retries such a run of the block canary, and
 each failed attempt reports, so an error that a retry gets past still
-notifies once; a run of the served canary is not retried); they treat missing data as
+notifies once; a run of the capture or the served canary calls models and is not retried); they treat missing data as
 not breaching. `…-block-canary-silent`,
 `…-capture-canary-silent` and `…-served-canary-silent` fire when a canary has reported neither OK nor
 Failure in two consecutive hourly periods: its schedule is gone, or the
@@ -1325,6 +1218,8 @@ A silent alarm goes to
 reported (the canaries run hourly), so expect one notification per canary
 after the deployment that adds it.
 
+The alarm `…-unmatched-replies` notifies at the first reply whose usage
+charged nothing ([Replies that are not matched](#replies-that-are-not-matched)).
 The alarm `…-sweeper-errors` notifies the alerts topic when the sweeper
 function's `Errors` (`AWS/Lambda`) is 1 or more in each of three consecutive
 5-minute periods, the schedule's rate: three failed runs in a row. One failed
@@ -1340,10 +1235,11 @@ says so.
 
 ### The served canary
 
-The block canary passes on a refusal and the capture canary does not call the
-gateway, so neither sees a gateway that admits a request and cannot have it
-answered: a change to the gateway's role, to the interceptor or to the
-account's model access that stops every request leaves both green. The served
+The block canary passes on a refusal, and the capture canary's verdict is about
+the settlement of a streamed reply. Neither says which lane does not serve an
+admitted request after
+a change to the gateway's role, to the interceptor or to the
+account's model access. The served
 canary (`…-metering-served-canary`, hourly) sends that request. It signs in
 as its own user, as the block canary does, and calls the gateway's address
 with that user's token, once on each lane it is given, asking for the fewest
@@ -1442,29 +1338,20 @@ front of a model nobody reaches. First reads:
    did not reach the interceptor.
 
 A run that ends in an error before its verdict (it cannot sign in, or its
-lanes are not lanes) also reports Failure. Unlike the other canaries' it is
+lanes are not lanes) also reports Failure. Like the capture canary's it is
 not tried again by Lambda: a second try would be a second call on every
 lane, and the next hour's run is the next reading.
 
-**The books.** Each call the gateway admits writes an estimate on the canary
-user's counter, like any request, and no usage event follows by itself: the
-filter that sends one is in the application, which the canary does not use.
-So after each reply the canary sends the usage event itself, with the reply's
-id and its own token counts, `source` `CANARY`. The debit function settles
-the estimate at that amount within seconds and writes the ledger row
-(`source` `CANARY`, the lane, the model, billing group `unassigned`): the
-ledger holds what the canary's calls cost, as the bill does, so they are no
+**The books.** Each call the gateway admits is estimated and settled like any
+other request, from the usage in its reply. The ledger holds what the canary's
+calls cost, as the bill does, so they are no
 reconciliation drift. They count in `SettledUSD` and `SettledCalls`, and on
 the month's counter of the group `unassigned`: with three lanes, 72 calls and
-well under a cent a day. An estimate the canary does not close is refunded by
-the sweeper 15 to 20 minutes later, and adds 1 to `SweptEstimates` and its
-amount to `SweptEstimateUSD`. That is every admitted call that was not
-answered with a reply (refused or failed behind the interceptor: the
-gateway's role, Bedrock, a model the account cannot call; not answered in 30
-seconds; answered 200 with something that is not a reply), and a reply whose
-usage event could not be sent or was not settled (the debit function is
-down). It is the same refund an aborted request gets, and the sweeper's
-alarm, which is on the function's errors, does not move. A lane refused
+well under a cent a day. An admitted call that was not answered with a reply
+(refused or failed behind the interceptor: the gateway's role, Bedrock, a
+model the account cannot call) leaves its estimate to
+the sweeper, which refunds it 15 to 20 minutes later and adds 1 to
+`SweptEstimates` and its amount to `SweptEstimateUSD`. A lane refused
 before admission (the authorizer's 401 or 403, the interceptor's own
 refusals) writes no estimate.
 
@@ -1474,78 +1361,32 @@ are 2,232 calls in a 31-day month; at $100 each would have to cost over $0.04,
 which with one-word prompts and at most 16 output tokens is an output rate
 above $2,500 per million tokens, and the counter starts again each month. At
 list price in `us-east-1` (2026-12) the three calls with the models above
-cost about $0.00003 an hour, $0.02 a month ([costs](COSTS.md#optional-metering-module-cost)).
+cost about $0.00003 an hour, $0.02 a month. The capture canary asks the same
+models once an hour too, streamed, which about doubles that
+([costs](COSTS.md#optional-metering-module-cost)).
 
 ### What each canary leaves in the books
 
 | Canary | What it writes each run | Counted as spend | What the bill holds |
 |---|---|---|---|
-| Block | Its user's policy row and counter (`used_usd` set over the limit). In ENFORCE the gateway refuses its one request before admission: no estimate, no event, no ledger row. In OBSERVE the request is admitted and forwarded (the canary reports Failure): an estimate that no event closes, which the sweeper refunds | Nothing in ENFORCE. In OBSERVE what the sweeper does with any unclosed estimate | Nothing in ENFORCE; in OBSERVE one call an hour |
-| Capture | Its user's policy row, with `synthetic` true; one usage event of 1,000 input and 100 output tokens that no model call stands behind. The debit function settles it: the idempotency row, a ledger row (`source` `CANARY`, `synthetic` true, `usd` 0, `usd_list` what the tokens would cost), and the user's counter (`req_count` and the token counts move, `used_usd` does not) | Nothing: not in `SettledUSD` or `SettledCalls`, on no group's counter, not on the ledger side of the reconciliation (reported apart, under `synthetic`); the console shows the row as "canary, not spend" | Nothing: no model is called |
-| Served | Its user's policy row; for each lane an admission estimate, a real call, and the usage event of the reply. The debit function settles the estimate and writes a ledger row (`source` `CANARY`, no `synthetic`) | All of it: `SettledUSD`, `SettledCalls`, the user's counter, the group `unassigned`, the ledger side of the reconciliation | The same calls, at the same token counts ([the served canary](#the-served-canary)) |
+| Block | Its user's policy row and counter (`used_usd` set over the limit). In ENFORCE the gateway refuses its one request before admission: no estimate, no event, no ledger row. In OBSERVE the request is forwarded with an estimate (the canary reports Failure), and its reply settles it: one ledger row | Nothing in ENFORCE. In OBSERVE all of it, as for the next two | Nothing in ENFORCE; in OBSERVE one call an hour |
+| Capture | Its user's policy row; for each lane an admission estimate and a real, streamed call. The reply settles the estimate and writes a ledger row (`source` `GATEWAY`) | All of it: `SettledUSD`, `SettledCalls`, the user's counter, the group `unassigned`, the ledger side of the reconciliation | The same calls, at the same token counts |
+| Served | The same, with calls that are not streamed | All of it, as above | The same calls, at the same token counts ([the served canary](#the-served-canary)) |
 
 The opt-in served check of the Gateway stack
 ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#the-served-check)) is no canary
-of the module and settles nothing. Where it is on beside the module, each of
-its requests leaves an admission estimate that no event closes, which the
-sweeper refunds: no ledger row, nothing counted as spend, and the bill holds
-its calls (one an hour on each lane, 1 to 16 output tokens), on the billed
-side of the reconciliation only.
+of the module. Where it is on beside the module, its requests are admitted and
+settled like any other: one ledger row an hour on each lane, counted as spend
+of the check's own user in the group `unassigned`, on both sides of the
+reconciliation.
 
-**What marks the capture canary's event.** Not a field of the event. At
-every run, before it sends the event, the capture canary writes `synthetic`
-(a Boolean, true) on the policy row of its own user
-(`POLICY#USER#<sub>`); the block and served canaries remove it from theirs,
-so a user that changes hands does not keep it. The debit function looks for it only when an event
-says `source` `CANARY` and finds no open admission estimate of its
-subject and model, with one consistent
-read of that row, and then settles the event without dollars and logs
-`synthetic usage settled for …` with the list price in place of the two
-metrics. A read that fails fails the invocation before anything is written,
-and the event is delivered again.
-
-**Who can put events on the bus, and what the mark gives them.** The bus has
-no resource policy, so it is the principals of the account that IAM allows
-`events:PutEvents` on it: the application's task role (the filter runs in
-the application), the three canary functions, and whoever administers the
-account. `source` is theirs to write, which is why it decides nothing by
-itself: an event that says `CANARY` for a subject whose policy row holds no
-mark is counted like any other. The mark is in the metering table. The
-application's role can read items of that table and write none, so it
-cannot mark a user. What is left to it is an event that says `CANARY` for
-the capture canary's own user: that settles without dollars on that user's
-counter, and hides nothing, because the application already decides whether
-a usage event is sent at all and the spend of a request the gateway admitted
-is on the admission's estimate, not on the event. Such events show in the
-reconciler's report as more `synthetic` rows than the canary's runs (one a
-run, a run Lambda retried included); nothing alarms on that count.
-
-An event that finds an open estimate of its subject and model is spend
-whatever the row says. The mark therefore changes the settle of a marked
-subject only where no estimate is found: no request went through the gateway
-(the capture canary), or the estimate was already refunded by the sweeper or
-closed, could not be read, or is of another model. A user who holds the mark
-and also made real calls would lose the dollars of those; no user but the
-capture canary's holds it, and that user calls nothing.
-
-Writing the mark takes write access to the table's policy rows. IAM gives
-that to the debit function, the sweeper, the rollup, the three canaries, the
-pricing refresher, the admin API and the gateway's interceptor (which writes
-estimates and counters and no policy row), and to the account's
-administrators; whoever has it can write a counter or a limit directly. The
-admin API cannot set the mark: a policy saved through it replaces the row
-without it, and the canary's next run writes it again before its event. An
-event already on its way when the row is replaced or deleted is settled as
-spend, once: counted over, never under. To see who holds the mark, scan for
-policy rows with `synthetic`: the capture canary's user, and any earlier user
-of that canary whose row was left behind (delete such a row).
-
-A capture-canary row settled before this (a release older than the mark) has
-no `synthetic` and stays as it was written: counted, 1,100 tokens of
-`CANARY_MODEL` an hour on the ledger side of its day. The reconciliation
-reads a day once, two days later, so those rows end with the second day
-after the release; nothing needs to be deleted. A debit function setting
-that named canary subjects (`CANARY_SUBS`) is gone: nothing could set it.
+**Rows of the capture canary of an earlier version.** Until this release that
+canary sent a made-up usage event of 1,000 input and 100 output tokens and called no
+model. Those rows stay on the ledger with `source` `CANARY`, `synthetic` true
+and `usd` 0; the console shows them as "canary, not spend", and the
+reconciliation reports them apart. A row older than the mark `synthetic` was
+counted as spend and stays so. No new row carries the mark, and the canary's
+next run takes it off its user's policy row.
 
 ### What the reconciliation compares
 
@@ -1586,7 +1427,7 @@ is left out. Of that, the reconciler compares:
 
 A model's drift is that of its four directions together. The report holds
 each direction's two sides under the model's `directions`, so cache tokens
-that were metered as plain input (an event of a filter before 1.3.0, a lane
+that were metered as plain input (a lane
 that reports no cache count) show there as input metered above its bill and
 a cache direction billed with nothing metered, while the model's drift stays
 level. A ledger row of before the cache counts were priced is read the same
@@ -1604,7 +1445,7 @@ gives (thousands of tokens for a token type):
 
 Neither key has a metric or an alarm. To read the report, open the
 reconciler's log group and take the last JSON line. The same report counts
-the day's `synthetic` ledger rows (the capture canary's, one a run) and their
+the day's `synthetic` ledger rows (the capture canary's of an earlier version, one a run) and their
 tokens under `synthetic`; they are on neither side of the comparison.
 
 The two sides are joined on the model's name. The ledger holds the id the
@@ -1685,15 +1526,22 @@ Also inspect:
 
 ### Redrive debit failures
 
-Failed events land in the metering debit DLQ. Settlement is idempotent per
-usage event, but redrive only after fixing the failure and reviewing the
-event shape. Verify `DuplicateSettles` and user counters after replay.
+A hand-over the debit function failed to settle three times lands in the
+metering debit DLQ, and its alarm fires. The message's body is the event
+itself: `{"gateway_usage": {…}}` with the request's id and the counts.
+Nothing consumes the queue.
 
-After a pricing outage (the catalog rows could not be read), the queue holds
-the usage events of that period, none of them settled. Nothing consumes the
-queue, and each message's body is the usage event itself, so a redrive hands
-each body back to the debit function. Once a read of the table succeeds again,
-run this with the deployment's resource prefix; it takes one message at a
+**A redrive charges only while the estimate is open.** The sweeper closes it
+15 to 20 minutes after the request. After that the redriven usage finds it
+closed: nothing is charged, `UnmatchedReplies` counts it, and there is no
+command that adds the charge afterwards. In the default `refund`
+mode those replies stay free; in `settle` mode they were debited at the
+estimate. After an outage that lasted longer (the catalog rows could not be
+read, for example), the queue is therefore a record of what was not charged:
+read the counts before you empty it.
+
+Fix the failure, then run this with the deployment's resource prefix. It takes
+one message at a
 time, invokes the function with it, and deletes the message only after the
 invocation was accepted (202):
 
@@ -1714,92 +1562,27 @@ while :; do
 done
 ```
 
-An event that fails again comes back to the queue after the function's
-retries, so the redrive is finished when the queue stays empty: the DLQ alarm
-returns to OK, the users' counters show the usage of the period, and
-`DuplicateSettles` counts the events that had settled already, and the
-`message` sums that a later event of their message had covered. Such an event (a
-message sent twice, or an invocation that failed after its transaction was
-written) changes nothing when it is redriven: no ledger row, counter or
-estimate is written. The queue keeps a message for 14 days.
-
-By then the sweeper has usually closed the reservations of those requests. In
-the default `refund` mode the redriven usage is the only debit. In `settle`
-mode the sweeper has already debited the estimate, so compare the swept ledger
-rows of the period (`source` `SWEEPER`) with the queue before replaying, or the
-same request is charged twice.
+A hand-over that fails again comes back to the queue after the function's
+retries, so the redrive is finished when the queue stays empty and the DLQ
+alarm returns to OK. `DuplicateSettles` counts those that had settled already
+(an invocation that failed after its transaction was written): they change
+nothing. The queue keeps a message for 14 days. A message from before this
+release holds an application's usage event; it settles nothing and the
+function logs `no usage from the gateway in this event`.
 
 ### Send a dropped usage event again
 
-A usage event the filter could not deliver (filter 1.1.0 and later) is one
-line in the Open WebUI log group, `/ecs/<prefix>open-webui`, that holds the
-word `METERING_USAGE_DROP` and then one JSON object (in Open WebUI's default
-text log format; with `LOG_FORMAT=json` the object is inside the record's
-message, escaped, and the script below skips it). Alarm on it with a metric
-filter on that word if you want to be told. To settle those requests,
-send each line's `detail` to the metering bus with the source and type the
-filter uses. Run this with the deployment's resource prefix and the bus name
-the Compute stack gave the task (`METERING_BUS`), from a principal allowed
-`logs:FilterLogEvents` on the group and `events:PutEvents` on the bus;
-`START` is the first moment to read, in epoch milliseconds:
+There is no need to. The filter writes a line that starts
+`METERING_USAGE_DROP` to the Open WebUI log group, `/ecs/<prefix>open-webui`,
+when it could not deliver its event to the metering bus. Nothing in the module
+reads that event: the reply was charged from the usage the gateway saw
+([Where a charge comes from](#where-a-charge-comes-from)), whether the event
+arrived or not. The debit function settles nothing from such an event, sent
+to it by any way.
 
-```bash
-aws logs filter-log-events --log-group-name /ecs/<prefix>open-webui \
-  --start-time "$START" --filter-pattern '"METERING_USAGE_DROP"' \
-  --query 'events[].message' --output json > dropped.json
-python3 - "$METERING_BUS" <<'REPLAY'
-import json, subprocess, sys
-bus = sys.argv[1]
-details = []
-for line in json.load(open("dropped.json")):
-    try:  # the object after the word, whatever the log format puts after it
-        text = line.split("METERING_USAGE_DROP ", 1)[1]
-        details.append(json.JSONDecoder().raw_decode(text)[0]["detail"])
-    except (IndexError, KeyError, TypeError, ValueError):
-        print("skipped, send it by hand:", line, file=sys.stderr)
-for start in range(0, len(details), 10):
-    entries = [{
-        "EventBusName": bus,
-        "Source": "openwebui.metering",
-        "DetailType": "usage",
-        "Detail": json.dumps(detail),
-    } for detail in details[start:start + 10]]
-    answer = json.loads(subprocess.run(
-        ["aws", "events", "put-events", "--entries", json.dumps(entries), "--output", "json"],
-        check=True, capture_output=True, text=True).stdout)
-    print(f"sent {len(entries)}, refused {answer['FailedEntryCount']}")
-    if answer["FailedEntryCount"]:
-        sys.exit("stopped: read the answer's ErrorCode, then run again")
-REPLAY
-```
-
-Running it twice, or for a line whose event had arrived after all, changes
-nothing: the debit function settles one event once (`DuplicateSettles` counts
-the rest), and the event time in `detail` is the one the first send carried,
-so the ledger row lands on that day. A line of filter 1.7.0 or later also
-carries the `event_id` of the first send; leave it as it is, since it is what
-makes the second send of a reply with no chat ID the same event.
-A line of filter 1.2.0 or later carries its
-`usage_scope` and is settled as the event would have been (a line of 1.3.0
-with its cache writes, [priced as such](#how-each-token-count-is-priced)): a `message` sum
-whose message has since been continued and settled is already inside that
-later charge, and adds nothing. A line of filter 1.1.0 has no `usage_scope`
-and is settled whole. A line whose `model` begins `bgw.` or
-`bedrock_gateway_anthropic.`, or is the id of a workspace model on such a
-model, was written by a filter before 1.4.0 for a reply through a Bedrock
-Gateway connection, which the module does not record: leave it out, or it
-is settled as an unpriced record. A line whose `model` is a workspace
-model's id was written by a filter before 1.6.0 (from 1.6.0 only where the
-filter was not given the model's record) and is settled as an unpriced
-record: to charge it, set the line's `model` to the workspace model's base
-model before you send it, with the workspace model's id as
-`workspace_model`. A line whose `model` is a router's id
-(a filter from 1.5.0 writes one only where it was not told which model was called,
-an earlier filter for every reply through a router) is settled as an
-unpriced record too. As with a redrive, in the default
-`refund` mode the sweeper has refunded the reservation and the replayed usage
-is the only debit; in `settle` mode the sweeper has already debited the
-estimate, so compare the swept rows of the period first.
+If a rule of your own reads the bus, the line's `detail` is the event's detail
+as it was sent. It holds the user's subject and group names, the model, the
+chat and message ids and the token counts, no prompt and no reply.
 
 ### Roll back enforcement
 
@@ -1807,12 +1590,14 @@ Redeploy with `--metering --metering-mode observe`. This preserves resources
 and accounting. Every decision ENFORCE refuses on is then logged, counted with
 `Mode=OBSERVE`, and forwarded.
 
-### Disable capture only
+### Disable the filter only
 
-Deactivating the seeded metering function in Open WebUI stops new filter events
-but leaves admission active. The capture canary remains green because it begins
-at EventBridge; watch for missing real ledger activity and later reconciliation
-signals.
+Deactivating the seeded metering function in Open WebUI stops the soft-limit
+warning and the filter's events. Admission, charges and the capture canary go
+on unchanged.
+
+There is no setting that stops the reading of replies and leaves admission
+on. To take the module out, [de-wire it](#de-wire-the-module).
 
 ### The table outlives the stack
 
@@ -2013,8 +1798,8 @@ stack owns them:
   **Admin Panel → Functions**. Delete it there, not only switch it off: a
   later deploy with `--metering` creates the filter, active, when it is
   missing, and changes only the code of one that exists, so a filter left
-  switched off stays off and the module records no usage of the application
-  until an administrator switches it on.
+  switched off stays off, and nobody sees the soft-limit warning until an
+  administrator switches it on. Charges do not depend on it.
 - **The log groups of the functions the steps delete**
   (`/aws/lambda/<function name>`): those of the Metering stack, and those of
   the three functions step 1 takes out of the Gateway stack (the metering
@@ -2074,38 +1859,30 @@ canaries, the seeder and the filter.
 - Next-request enforcement: the counter can pass the hard limit by one
   request's estimate. Every admitted request reserves its own, a repeated
   body included.
-- A gateway retry of the interceptor cannot be told from a repeated request,
-  so it leaves a second estimate, carried until the sweeper closes one
+- A gateway retry of the interceptor leaves a second estimate, carried until
+  the sweeper closes it
   ([how long](#what-happens-before-a-request)): refunded by default, debited in `settle` mode.
 - Input estimate uses serialized bytes rather than provider tokenization.
-- All-lane persisted usage is not guaranteed by the interceptor.
-- Direct gateway traffic normally refunds after 15 minutes.
-- Estimate matching is oldest same-subject/same-model, within a bounded number
-  of index pages.
-- Two usage events with one response ID are one debit, the first, even when
-  their token counts differ (`DuplicateSettleMismatch`). Without a response ID,
-  two events with the same key and the same token counts are one debit. With a
-  filter before 1.7.0 that includes two replies of one person that have no
-  chat ID, end in the same second and have equal counts. Neither
-  holds for a `message` sum, which is charged for what it adds to its record.
-- What a usage event holds depends on the Open WebUI release
-  ([What the usage of a message holds](#what-the-usage-of-a-message-holds)):
-  before 0.10.0 a turn with tool calls is charged for its last model call
-  only; before 0.12.5 a continued reply is a debit of its own and two
-  continuations with equal counts are one debit.
-- A reply continued under another model than it began with is charged for its
-  earlier calls again, at the new model's rate.
-- A reply the user stops sends no usage event; its estimate is closed by the
-  sweeper. From Open WebUI 0.12.5 its finished calls are charged if the reply
-  is continued.
-- A turn with tool calls leaves all but one of its estimates to the sweeper.
-- A signed-in user can add usage events under their own identity: Open WebUI's
-  `POST /api/chat/completed` runs the outlet on a body the client wrote. Such
-  an event is a charge to that user. It cannot lower a charge: the record of
-  a message sum is per subject and model, and no event reduces what a counter
-  says was used. Like any usage event of that user and model it closes their
-  oldest open estimate. Usage that finds no estimate is charged all the same,
-  and in `settle` mode the sweeper does not debit an estimate closed this way.
+- With the default `refund`, a reply cut before its end costs nothing;
+  `settle` charges the estimate. The provider reports its usage at the end of a
+  reply, and a reader who stops it, or a connection that is lost, ends the
+  stream before that. The calls of the same turn that had finished are charged.
+- Lambda takes at most 6 MB in one invocation, and what the gateway hands the
+  interceptor with a reply holds the request too. A request that nearly fills
+  that (large images in its body) and a long reply can together pass it. The
+  function is then not run for that reply, and what the reader gets is the
+  gateway's to decide. Not tested.
+- A reply that takes longer than 15 minutes can lose its estimate to the
+  sweeper before it ends, and is then not charged by its usage.
+- A reply whose usage cannot be read, joined or handed over is not charged by
+  its usage; an alarm says so
+  ([Replies that are not matched](#replies-that-are-not-matched)). The join by
+  the gateway's request id is measured, not promised by the service.
+- A debit that failed can be sent again only while its estimate is open, 15 to
+  20 minutes ([Redrive debit failures](#redrive-debit-failures)).
+- A counter reset leaves the replies under way at that moment uncharged.
+- The ledger does not name the chat, the message or the workspace model of a
+  reply.
 - Missing rates settle at $0 and do not block.
 - Requests on the three lanes are asked for, and every call is priced, at
   the standard service tier; the module does not price a call at another
@@ -2133,7 +1910,8 @@ canaries, the seeder and the filter.
 | Area | Source |
 |---|---|
 | Admission and request mutation | [`gateway/metering-interceptor/`](../gateway/metering-interceptor/) |
-| Usage capture and seeding | [`pipe/metering_filter.py`](../pipe/metering_filter.py), [`pipe/metering_seed.py`](../pipe/metering_seed.py) |
+| Usage capture | [`gateway/metering-interceptor/`](../gateway/metering-interceptor/) |
+| Soft-limit warning in Open WebUI | [`pipe/metering_filter.py`](../pipe/metering_filter.py), [`pipe/metering_seed.py`](../pipe/metering_seed.py) |
 | Settlement | [`metering/debit/`](../metering/debit/) |
 | Pricing and coverage | [`metering/pricing/`](../metering/pricing/), [`metering/pricing-refresher/`](../metering/pricing-refresher/) |
 | Recovery and derived data | [`metering/sweeper/`](../metering/sweeper/), [`metering/rollup/`](../metering/rollup/), [`metering/reconciler/`](../metering/reconciler/) |

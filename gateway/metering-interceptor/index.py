@@ -1,7 +1,8 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 """
-AgentCore Gateway REQUEST interceptor v2 — capability filter + quota enforcement.
+AgentCore Gateway interceptor v2 — capability filter, quota enforcement and the
+usage each reply is charged from.
 
 Superset of gateway/interceptor/index.py (the base sample's models filter),
 installed on the gateway ONLY when the metering module is enabled. Behavior
@@ -25,6 +26,13 @@ per request (docs/METERING.md, "Enforcement contract"):
                                the per-team attribution header, forward
   anything else           → refused (ENFORCE), forwarded and counted (OBSERVE)
   an MCP request          → the same, answered in the gateway's MCP shape
+
+The gateway calls this function again with the reply, whole or in batches of a
+stream's events (the RESPONSE interception point). That call only reads: it
+finds the usage the provider reported and hands it, with the gateway's id of
+the request, to the debit function, which charges the estimate row written
+under the same id (_response). The reply is always handed back unchanged, also
+when this function fails.
 
 The sample adds no MCP target to the gateway. The gateway hands a request for
 one (POST /mcp) to this function under `mcp` instead of `http`, and takes the
@@ -79,6 +87,7 @@ import os
 import random
 import string
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -184,7 +193,13 @@ ADMIT_ATTEMPTS = 8
 ADMIT_BACKOFF_S = 0.02
 ADMIT_BACKOFF_MAX_S = 0.25
 
-ddb = boto3.client("dynamodb") if TABLE else None
+# The function has 10 seconds (infra/lib/gateway-stack.ts). A call that finds no
+# answer has to end well inside that time, so that the request is decided by the
+# rule for a failing store and not by a timeout. What a reply waits for has its
+# own, shorter limit (HAND_OVER_S).
+ddb = boto3.client("dynamodb", config=Config(
+    connect_timeout=0.3, read_timeout=0.5, retries={"total_max_attempts": 2},
+)) if TABLE else None
 # The row read of the models listing has its own client: one try, a second to
 # connect and a second to answer, so that a slow store cannot use up the
 # function's 10 seconds on a path that has the packaged file to fall back on.
@@ -194,7 +209,16 @@ caps_ddb = boto3.client("dynamodb", config=Config(
 # {"at": time of the last read, "caps": what it settled on, "good": the list
 # of the last read that succeeded}
 _caps_cache: dict = {"at": 0.0, "caps": None, "good": None}
-cw = boto3.client("cloudwatch")
+cw = boto3.client("cloudwatch", config=Config(
+    connect_timeout=0.3, read_timeout=0.5, retries={"total_max_attempts": 1},
+))
+# The debit function, which charges the usage found in a reply (_hand_over).
+DEBIT_FUNCTION = os.environ.get("DEBIT_FUNCTION", "")
+# The most one reply's batch waits for the hand-over.
+HAND_OVER_S = 1.0
+debit = boto3.client("lambda", config=Config(
+    connect_timeout=0.3, read_timeout=0.6, retries={"total_max_attempts": 1},
+)) if DEBIT_FUNCTION else None
 
 # ── JWKS cache (refresh on unknown kid) ─────────────────────────────────────
 _jwks: dict = {"keys": {}, "fetched": 0.0}
@@ -795,14 +819,16 @@ def _reserve(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: in
     the bucket under the rate. A write that another write to the counter got
     ahead of is tried again on the counter as it now is, ADMIT_ATTEMPTS times
     in all. Every request reserves for itself: the estimate row's key is the
-    request's own (_est_key), so a body sent again, by the caller or by the
-    gateway retrying this function, is one more row and one more estimate on
-    the counter, under the same two conditions.
+    request's own (_est_key), so a body sent again is one more row and one
+    more estimate on the counter, under the same two conditions. Where the
+    gateway calls this function again for one request, the row of the first
+    call stands under the request's id: this call then writes its own row
+    under a random key. The reply settles the first, the sweeper closes the
+    other.
 
     StoreError: the write failed for a cause that is not one of its own
     conditions. Contended: other writes to the same counter got ahead of
-    every try, or every try found a row under this request's key; nothing
-    was written."""
+    every try; nothing was written."""
     for attempt in range(ADMIT_ATTEMPTS):
         if limits and _over(counter, hard):
             return _quota_error("resets on the 1st")
@@ -829,10 +855,11 @@ def _reserve(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: in
             return _rate_error(rpm_limit)
         if codes[0] != "ConditionalCheckFailed":
             raise StoreError("TransactionCanceled:" + ",".join(codes))
-        # Only the estimate row's key failed: a row is there under a key made
-        # at random for this request. No request is admitted on a row it did
-        # not write, so this one is tried again like any other try that did
-        # not hold, and is refused after the last.
+        # Only the estimate row's key failed: a row is there already. No
+        # request is admitted on a row it did not write, so this one is tried
+        # again under a key of its own.
+        log.warning("an estimate stands under this request's id; reserving under a random key")
+        est_item["pk"] = {"S": f"EST#est#{_est_key(None)}"}
         _backoff(attempt)
     raise Contended()
 
@@ -846,18 +873,33 @@ def _billing_group(groups: list) -> str:
     return "unassigned"
 
 
-def _est_key() -> str:
-    """The key of one request's estimate row: 128 random bits, made once per
-    invocation. It is not derived from the request. The gateway's event
-    carries no identifier of the request, so a retry by the gateway cannot be
-    told from the caller sending the same body again, and a key both would
-    share let every repeat be forwarded on the first one's estimate."""
-    return os.urandom(16).hex()
+# The gateway's id of a request, in the client context of both calls it makes to
+# this function for it. The gateway makes it; no header of the client sets it.
+REQUEST_ID_NAME = "REQUEST_ID"
+REQUEST_ID_MAX = 128
+
+
+def _request_id(context) -> str | None:
+    """The gateway's id of the request this call is about; None without one."""
+    custom = getattr(getattr(context, "client_context", None), "custom", None)
+    value = custom.get(REQUEST_ID_NAME) if isinstance(custom, dict) else None
+    return value if isinstance(value, str) and 0 < len(value) <= REQUEST_ID_MAX else None
+
+
+def _est_key(request_id: str | None) -> str:
+    """The key of one request's estimate row: the gateway's id of the request,
+    by which the usage of its reply finds the row. Without one, 128 random
+    bits: the request is held to its limits all the same, no reply finds the
+    row, and the sweeper closes it."""
+    return request_id or os.urandom(16).hex()
 
 
 def _est_item(sub: str, groups: list, est_usd: float, model_raw: str, lane: str, est_key: str, now: int) -> dict:
-    """The OPEN estimate row of one request, under that request's own key."""
-    return {
+    """The OPEN estimate row of one request, under that request's own key. It
+    holds all that the debit charges by except the token counts: who, which
+    model at which routing, on which lane."""
+    ref = parse_model_ref(model_raw)
+    item = {
         "pk": {"S": f"EST#est#{est_key}"},
         "sk": {"S": "EST"},
         "state": {"S": "OPEN"},
@@ -865,22 +907,33 @@ def _est_item(sub: str, groups: list, est_usd: float, model_raw: str, lane: str,
         "sub": {"S": sub},
         "window": {"S": time.strftime("%Y-%m", time.gmtime(now))},
         "billing_group": {"S": _billing_group(groups)},
-        # the PARSED catalog key, so the debit Lambda's estimate match (same
-        # sub + model) finds it regardless of gateway/profile prefixes
-        "model": {"S": parse_model_ref(model_raw).key},
+        # the parsed catalog key and the routing the id asked for: the price
+        # of the reply is theirs
+        "model": {"S": ref.key},
+        "routing": {"S": ref.routing},
         "lane": {"S": lane},
         "usd": _n(decimal.Decimal(repr(est_usd))),
         "ttl": {"N": str(now + 7 * 24 * 3600)},
     }
+    names = sorted({str(g) for g in groups if g})
+    if names:
+        item["groups"] = {"SS": names}
+    return item
 
 
 def _mutate_request(parsed: dict, lane: str, out_tokens: int) -> dict:
-    """Set the lane's output-token field to the estimated limit, force include_usage."""
+    """Set the lane's output-token field to the estimated limit, force
+    include_usage, and have a Responses reply come as the answer to its own
+    request: the usage is read there. Without `background`, which asks for it
+    later, that is how the lane answers."""
     parsed[_out_field(lane)] = out_tokens
+    if lane == "responses":
+        parsed.pop("background", None)
     if lane == "chat/completions" and parsed.get("stream"):
-        so = parsed.get("stream_options") or {}
-        so["include_usage"] = True
-        parsed["stream_options"] = so
+        if not isinstance(parsed.get("stream_options") or {}, dict):
+            raise TypeError("stream_options is not an object")
+        # exactly this: the usage comes once, in the stream's last chunk
+        parsed["stream_options"] = {"include_usage": True}
     return parsed
 
 
@@ -934,9 +987,158 @@ def _project_header(lane: str, claims: dict) -> dict:
     return {header: proj}
 
 
+# ── the reply: the usage it is charged from ─────────────────────────────────
+
+# The answer of every response call: the reply, or the batch, as it came.
+_UNCHANGED = {"interceptorOutputVersion": "1.0", "http": {}}
+
+
+def _count_unmatched(reason: str, **fields) -> None:
+    """A reply whose usage charges nothing: one log line, which is the metric
+    too (CloudWatch's embedded metric format, so no call is made while a reply
+    waits). The debit function counts under the same name; one alarm watches
+    it. The estimate stays open for the sweeper."""
+    print(json.dumps({
+        "_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
+            "Namespace": "Metering", "Dimensions": [[]],
+            "Metrics": [{"Name": "UnmatchedReplies", "Unit": "Count"}],
+        }]},
+        "UnmatchedReplies": 1, "reason": reason, **fields,
+    }), flush=True)
+
+
+def _final_usage(data, lane: str, whole: bool):
+    """(is this the end of a reply that reports its usage, that usage) of one
+    event of a stream, or of a whole reply (`whole`). Only the end counts: a
+    stream may report running figures before it."""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:  # the chat lane's closing "[DONE]"
+            return False, None
+    if not isinstance(data, dict):
+        return False, None
+    if whole:
+        if lane == "responses" and data.get("status") in ("queued", "in_progress"):
+            return True, None  # answered before its end: no usage to charge by
+        failed = lane == "responses" and data.get("status") == "failed"  # as response.failed below
+        return not failed or data.get("usage") is not None, data.get("usage")
+    if lane == "chat/completions":
+        # the chunk that include_usage adds after the last choice
+        return data.get("choices") == [] and isinstance(data.get("usage"), dict), data.get("usage")
+    kind = data.get("type")
+    if lane == "responses":
+        reply = data.get("response")
+        usage = reply.get("usage") if isinstance(reply, dict) else None
+        if kind == "response.failed":
+            return usage is not None, usage
+        return kind in ("response.completed", "response.incomplete"), usage
+    delta = data.get("delta")
+    stopped = isinstance(delta, dict) and delta.get("stop_reason") is not None
+    return kind == "message_delta" and stopped, data.get("usage")
+
+
+def _count(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _token_counts(usage, lane: str) -> dict | None:
+    """The counts a debit is made from, or None when the input or the output
+    is not a count. The input is whole: the Messages API reports what was read
+    from a cache and written to one beside its input, the other two as parts
+    of it."""
+    if not isinstance(usage, dict):
+        return None
+    if lane == "messages":
+        tin, tout = _count(usage.get("input_tokens")), _count(usage.get("output_tokens"))
+        read = _count(usage.get("cache_read_input_tokens")) or 0
+        written = _count(usage.get("cache_creation_input_tokens")) or 0
+        tin = None if tin is None else tin + read + written
+    else:
+        names = ("prompt_tokens", "completion_tokens") if lane == "chat/completions" else (
+            "input_tokens", "output_tokens")
+        tin, tout = (_count(usage.get(n)) for n in names)
+        details = usage.get(f"{names[0]}_details")
+        details = details if isinstance(details, dict) else {}
+        read = _count(details.get("cached_tokens")) or 0
+        written = _count(details.get("cache_write_tokens")) or 0
+    if tin is None or tout is None:
+        return None
+    return {"input_tokens": tin, "output_tokens": tout, "cached_tokens": read, "cache_write_tokens": written}
+
+
+def _hand_over(usage: dict) -> bool:
+    """Queue the debit of one reply. The call is asynchronous: Lambda keeps the
+    event, runs the debit, tries it again when it fails and then keeps it in
+    the debit's queue. It runs in a thread of its own because a client's
+    timeouts do not bound a name lookup, and the reply waits. True once Lambda
+    has answered that it holds the event."""
+    held = []
+
+    def send():
+        try:
+            answer = debit.invoke(
+                FunctionName=DEBIT_FUNCTION, InvocationType="Event",
+                Payload=json.dumps({"gateway_usage": usage}).encode(),
+            )
+            if answer.get("StatusCode") == 202:
+                held.append(True)
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"the debit was not queued ({e.__class__.__name__})")
+
+    if debit is None:
+        return False
+    worker = threading.Thread(target=send, daemon=True)
+    worker.start()
+    worker.join(HAND_OVER_S)
+    return bool(held)
+
+
+def _response(http: dict, request_id: str | None) -> None:
+    """Read one reply, or one batch of a stream's events, and hand its final
+    usage over. An error status carries none and is passed by; so is a batch
+    that does not hold the end."""
+    req, reply = http.get("gatewayRequest"), http["gatewayResponse"]
+    lane = _lane(req.get("path")) if isinstance(req, dict) else None
+    if lane is None:
+        return
+    if reply.get("isStreamingResponse"):
+        events = [e.get("data") for e in reply.get("events") or [] if isinstance(e, dict)]
+        whole = False
+    else:
+        if reply.get("statusCode") != 200:
+            return
+        events, whole = [_decode_body(reply.get("body"))[0]], True
+    ended, usage = False, None
+    for data in events:
+        final, found = _final_usage(data, lane, whole)
+        if final:
+            ended, usage = True, found
+    if whole and not isinstance(events[0], dict):
+        ended = True  # a 200 this function cannot read
+    if not ended:
+        return
+    counts = _token_counts(usage, lane)
+    if counts is None:
+        _count_unmatched("no_usage", request_id=request_id, lane=lane)
+    elif request_id is None:
+        _count_unmatched("no_request_id", lane=lane, **counts)
+    else:
+        record = {"request_id": request_id, "ts": int(time.time()), **counts}
+        if not _hand_over(record):
+            # the line holds the debit's whole event, to be sent again by hand
+            # (docs/METERING.md, "Redrive debit failures")
+            _count_unmatched("not_queued", lane=lane, gateway_usage=record)
+
+
+def _is_response(event) -> bool:
+    http = event.get("http") if isinstance(event, dict) else None
+    return isinstance(http, dict) and bool(http.get("gatewayResponse"))
+
+
 # ── main handler ────────────────────────────────────────────────────────────
 
-def _handle(event):
+def _handle(event, request_id: str | None = None):
     # 0. an MCP request is on no lane: `path`, in the MCP shape. Its response
     # phase is passed on.
     mcp = _mcp_part(event)
@@ -946,8 +1148,6 @@ def _handle(event):
         return _refuse_mcp("path", mcp)
 
     http = event.get("http") or {}
-    if http.get("gatewayResponse"):
-        return {"interceptorOutputVersion": "1.0", "http": {}}
     req = http.get("gatewayRequest") or {}
     path = req.get("path", "")
     headers = {k.lower(): v for k, v in (req.get("headers") or {}).items()}
@@ -1024,7 +1224,10 @@ def _handle(event):
         counter = items.get(f"USE#{sub}#{window}", {})
         hard, rpm_limit = _policy(items, sub)
         est_usd = _estimate(parsed, body_bytes, out_tokens)
-        est_item = _est_item(sub, groups, est_usd, str(parsed.get("model", "")), lane, _est_key(), now)
+        if request_id is None:
+            log.warning("the gateway sent no id with this request; its reply will settle nothing")
+        est_item = _est_item(
+            sub, groups, est_usd, str(parsed.get("model", "")), lane, _est_key(request_id), now)
         # Build what is forwarded before anything is written: a request that
         # cannot be rewritten is refused (outermost handler) and leaves no
         # estimate behind.
@@ -1041,8 +1244,8 @@ def _handle(event):
             _reserve(est_item, counter, hard, rpm_limit, now, limits=False)
     except Contended:
         # the caller's own requests (or their settlements) kept the counter
-        # busy, or a row stood under this request's key at every try: not a
-        # store failure, so no grace. Refused, nothing written.
+        # busy at every try: not a store failure, so no grace. Refused,
+        # nothing written.
         return _refuse("contention", req, path, sub)
     except StoreError as e:  # quota-store degradation: forwarded within the grace budget
         win = int(time.time() // 300)
@@ -1088,8 +1291,8 @@ def _unhandled(event):
     path cannot be read: _refuse as `internal`. One on any other path: _refuse
     as `path`, as when nothing fails. The models listing, whose answer could
     not be made: the `internal` answer in both modes, since the listing is
-    never forwarded. Only the response phase is passed on. An MCP event is
-    answered as when nothing fails, in its own shape."""
+    never forwarded. An MCP event is answered as when nothing fails, in its
+    own shape. A reply never comes here (lambda_handler)."""
     mcp = _mcp_part(event)
     if mcp is not None:
         if _mcp_response(mcp) is not None:
@@ -1101,8 +1304,6 @@ def _unhandled(event):
     req = req if isinstance(req, dict) else {}
     path = req.get("path")
     known = isinstance(path, str) and path != ""
-    if http.get("gatewayResponse"):
-        return _passthrough(req)
     if known and _lane(path) is None:
         if not _is_models(path):
             return _refuse("path", req, path)
@@ -1122,8 +1323,17 @@ def lambda_handler(event, context):
     # either the request as it came or one fixed body (in an MCP answer, with
     # the request's id), never the exception.
     _tier_recorded[0] = False
+    if _is_response(event):
+        # A reply is never held back or ended by a failure here: whatever
+        # happens, it goes on as it came.
+        try:
+            _response(event["http"], _request_id(context))
+        except Exception as e:  # noqa: BLE001
+            log.error(f"reply not read: {e.__class__.__name__}")
+            _count_unmatched("failed")
+        return _UNCHANGED
     try:
-        return _handle(event)
+        return _handle(event, _request_id(context))
     except Exception as e:  # noqa: BLE001
         log.error(f"interceptor outer failure: {e.__class__.__name__}: {e}")
         _metric("DegradedChecks", dims={"Reason": "outer"})
