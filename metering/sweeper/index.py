@@ -78,7 +78,7 @@ HAND_OVER_SECONDS = 3600
 ddb = boto3.client("dynamodb")
 cw = boto3.client("cloudwatch")
 # One try and a few seconds: the next run hands the same counts over again, and
-# a call that finds no answer must not use up this run's two minutes.
+# one call that finds no answer must not use up this run's two minutes.
 debit = boto3.client("lambda", config=Config(
     connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 1},
 )) if DEBIT_FUNCTION else None

@@ -110,6 +110,7 @@ class _Request:
         if not isinstance(value, list):
             self.text(value)
             return
+        self.text(None)  # an empty one takes time too
         for v in value:
             self.values(v)
 
@@ -150,7 +151,8 @@ def _dicts(value) -> list:
 
 
 def request_tokens(body: dict, lane: str) -> int:
-    """The least the input of a request can be, by the text in it."""
+    """The least the input of a request can be, by the text in it up to
+    REQUEST_CHARACTERS."""
     request = _Request()
     try:
         request.body(body, lane)

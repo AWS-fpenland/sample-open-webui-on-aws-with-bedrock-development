@@ -465,6 +465,20 @@ def test_the_count_of_a_request_stops_at_its_limit(seen, monkeypatch):
     assert [len(c.args[0]) <= 1050 for c in counted.call_args_list] == [True]
 
 
+def test_texts_that_each_fit_reach_the_limit_together(seen, monkeypatch):
+    monkeypatch.setattr(seen, "REQUEST_CHARACTERS", 5000)
+    with mock.patch.object(seen, "units", wraps=seen.units) as counted:
+        seen.request_tokens(_asked(*[WORDS] * 10), CHAT)
+    assert [len(c.args[0]) for c in counted.call_args_list[:2]] == [2100, 2100]
+    assert sum(len(c.args[0]) for c in counted.call_args_list) <= 5000
+
+
+def test_the_limit_is_what_the_guide_says(seen):
+    guide = " ".join((sw.HERE.parents[1] / "docs/METERING.md").read_text().split())
+    assert "stops at one million characters, of which each part of a message takes 20 beside" in guide
+    assert (seen.REQUEST_CHARACTERS, seen.PART_CHARACTERS) == (1_000_000, 20)
+
+
 @pytest.mark.parametrize("text", [
     WORDS, "telecommunications " * 20, "a" * 300, "ab" + "-" * 300, "漢字" * 100 + "。" * 90, "x \n\t " * 60, " " * 300,
     "one" + " \n" * 100 + "two", "aaab" * 80])
@@ -484,7 +498,9 @@ def test_a_text_that_is_cut_never_counts_above_the_whole(seen, monkeypatch, text
     (CHAT, _asked(*[""] * 1000)), (CHAT, {"messages": [{"role": "user", "content": [7] * 1000}]}),
     (CHAT, {"messages": [{"role": "user"}] * 1000}), (CHAT, {"tools": [{}] * 1000}),
     (MESSAGES, {"messages": [{"role": "assistant", "content": [{"type": "tool_use", "input": {"a": [7] * 1000}}]}]}),
+    (MESSAGES, {"messages": [{"role": "assistant", "content": [{"type": "tool_use", "input": {"a": [[]] * 1000}}]}]}),
     (RESPONSES, {"input": [{"type": "function_call"}] * 1000}),
+    (CHAT, {"messages": [{"role": "assistant", "tool_calls": [{"function": None}] * 1000}]}),
 ])
 def test_very_many_parts_without_text_end_the_count_too(seen, monkeypatch, lane, body):
     monkeypatch.setattr(seen, "REQUEST_CHARACTERS", 100 * seen.PART_CHARACTERS)
