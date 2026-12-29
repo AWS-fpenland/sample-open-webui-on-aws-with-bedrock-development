@@ -238,7 +238,7 @@ export default function UserDetailPage() {
               <Header
                 variant="h2"
                 counter={`(${detail.open_estimates.length})`}
-                description="Admission reservations awaiting settlement — refunded automatically after 15 minutes if the stream never settles."
+                description="Admission reservations awaiting settlement — closed automatically: a stopped reply is charged for what had passed 15 to 20 minutes after it stopped, a request without a reply is refunded (in settle mode, charged at the estimate)."
               >
                 In-flight reservations
               </Header>

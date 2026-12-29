@@ -228,6 +228,7 @@ def test_the_row_holds_counts_and_times_and_no_text(path, lane):
     counts |= {RESPONSES: {"last_event"}, MESSAGES: {"input_tokens", "cached_tokens", "cache_write_tokens"}}.get(lane, set())
     assert set(row) == {"pk", "sk"} | counts  # none of the names an index of the table is on
     assert all(set(row[name]) == {"N"} for name in counts) and row["texts"]["N"] == "4"
+    assert int(row["ttl"]["N"]) - int(row["seen_at"]["N"]) == 7 * 24 * 3600
 
 
 def test_a_responses_batch_delivered_twice_is_counted_once(path):
@@ -245,7 +246,8 @@ def test_a_write_that_fails_does_not_touch_the_reply_or_its_charge(path, capsys,
     _pass_on(path, _batches(lane, _stream(lane), size=1))
     path.queue.run()
     assert _counter(path)["used_usd"] == pytest.approx(_usd()) and _unmatched(capsys) == []
-    assert path.mod.note_ddb.update_item.call_count == path.mod.NOTE_FAILURES  # then none for a while
+    # then none for a while, but the one that holds the reply's usage
+    assert path.mod.note_ddb.update_item.call_count == path.mod.NOTE_FAILURES + 1
 
 
 def test_a_slow_store_costs_a_reply_two_waits_and_then_none_for_a_while(path, monkeypatch):
@@ -260,6 +262,65 @@ def test_a_slow_store_costs_a_reply_two_waits_and_then_none_for_a_while(path, mo
     monkeypatch.setitem(path.mod._note_state, "until", 0.0)
     _pass_on(path, _batches(CHAT, _begun(CHAT, [DELTA])))  # one batch
     assert slow.update_item.call_count == 3
+
+
+def test_the_pause_is_ten_seconds_and_begins_at_two_failures_in_a_row(path, monkeypatch):
+    clock = types.SimpleNamespace(now=100.0)
+    monkeypatch.setattr(path.mod, "time", types.SimpleNamespace(
+        monotonic=lambda: clock.now, time=time.time, sleep=time.sleep, gmtime=time.gmtime, strftime=time.strftime))
+    down, up = RuntimeError("down"), None
+    store = path.mod.note_ddb = mock.Mock(update_item=mock.Mock(side_effect=[down, up, down, down, up]))
+    batch = _batches(CHAT, _begun(CHAT, [DELTA])[1:])
+    for calls in (1, 2, 3, 4, 4):
+        _pass_on(path, batch)
+        assert store.update_item.call_count == calls
+    clock.now += 9.9
+    _pass_on(path, batch)
+    assert store.update_item.call_count == 4
+    clock.now += 0.2
+    _pass_on(path, batch)
+    assert store.update_item.call_count == 5
+
+
+@pytest.mark.parametrize("end", ["usage", "error"])
+def test_the_end_of_a_reply_is_written_during_the_pause(path, sweep, monkeypatch, end):
+    _admit(path, _ask(CHAT))
+    _pass_on(path, _batches(CHAT, _begun(CHAT, [DELTA] * 3)))
+    monkeypatch.setitem(path.mod._note_state, "until", time.monotonic() + 10)
+    if end == "usage":
+        _pass_on(path, _batches(CHAT, _stream(CHAT)))
+        path.queue.held.clear()  # and the debit is lost
+        sweep()
+        assert _counter(path)["used_usd"] == pytest.approx(_usd())
+    else:
+        _pass_on(path, _batches(CHAT, [{"error": {"message": "x"}}]))
+        sweep()
+        assert _ledger(path) == [] and _estimates(path) == {RID: "REFUNDED"}
+
+
+@pytest.mark.parametrize("lane, alive", [(MESSAGES, {"type": "ping"}), (RESPONSES, {"type": "keepalive", "sequence_number": 99})])
+def test_a_reply_that_sends_only_keep_alives_is_still_running(path, sweep, lane, alive):
+    _admit(path, _ask(lane))
+    _pass_on(path, _batches(lane, [alive]))
+    assert _seen(path) is None  # not begun: no row
+    _pass_on(path, _batches(lane, _begun(lane, [DELTA])))
+    counted = _seen(path)["units"]
+    with mock.patch.object(path.mod.time, "time", return_value=time.time() + 1000):
+        _pass_on(path, _batches(lane, [alive]))
+    sweep(after=1200)
+    assert _estimates(path) == {RID: "OPEN"} and _ledger(path) == [] and _seen(path)["units"] == counted
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_a_reply_that_ends_with_a_usage_nobody_can_read(path, sweep, capsys, stream):
+    _admit(path, _ask(MESSAGES))
+    end = {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": "x"}}
+    _pass_on(path, _batches(MESSAGES, _begun(MESSAGES, [DELTA] * 3) + [end]) if stream
+             else [_whole(MESSAGES, {"usage": {"output_tokens": "x"}, "content": [{"type": "text", "text": DELTA}]})])
+    assert [u["reason"] for u in _unmatched(capsys)] == ["no_usage"]
+    sweep()
+    assert _estimates(path) == {RID: "SETTLED" if stream else "REFUNDED"}
+    assert [row["tokens_out"]["N"] for row in _ledger(path)] == (["20"] if stream else [])
 
 
 def test_a_refused_condition_is_an_answer_and_not_a_failure(path):
@@ -345,36 +406,45 @@ SIX = "ab cd " * 6  # six tokens
     (MESSAGES, {"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": SIX}},
      (6, 1, True, False)),
     (MESSAGES, {"type": "content_block_delta", "delta": {"type": "signature_delta", "signature": SIX}}, (0, 0, True, False)),
+    (MESSAGES, {"type": "content_block_delta", "delta": {"type": [], "text": SIX}}, (0, 0, True, False)),
     (MESSAGES, {"type": "ping"}, (0, 0, False, False)), (MESSAGES, {"type": "message_start"}, (0, 0, True, False)),
 ])
 def test_what_one_event_shows(seen, lane, event, found):
     assert _batch(seen, lane, event) == found
 
 
-TOOL = {"type": "function", "function": {"name": "x" * 99, "description": SIX, "parameters": {"description": SIX}}}
+BLOB = "q7Zk+Yw/" * 1000  # an id, a signature, a file: varied, so that counting it would show
+TOOL = {"type": "function", "function": {"name": BLOB, "description": SIX, "parameters": {"description": SIX}}}
 
 
 @pytest.mark.parametrize("lane, body, tokens", [
     (CHAT, {"messages": [{"role": "system", "content": SIX}, {"role": "user", "content": [
-        {"type": "text", "text": SIX}, {"type": "image_url", "image_url": {"url": "data:" + "A" * 9000}}]}]}, 12),
+        {"type": "text", "text": SIX}, {"type": "image_url", "image_url": {"url": "data:" + BLOB}}]}]}, 12),
     (CHAT, {"messages": [{"role": "assistant", "content": f"<think>{SIX}\n{SIX}</think>{SIX}",
                           "tool_calls": [{"function": {"arguments": SIX}}, {"function": None}]},
                          {"role": "tool", "content": SIX}], "tools": [TOOL, 7]}, 24),
     (RESPONSES, {"instructions": SIX, "input": SIX, "tools": [{"type": "function", "description": SIX}]}, 18),
     (RESPONSES, {"input": [{"role": "user", "content": [{"type": "input_text", "text": SIX},
-                                                        {"type": "input_file", "file_data": "A" * 9000}]},
-                           {"type": "reasoning", "content": [{"text": SIX}], "encrypted_content": "A" * 9000},
-                           {"type": "function_call", "call_id": "z" * 99, "arguments": SIX},
-                           {"type": "function_call_output", "call_id": "z" * 99, "output": SIX}]}, 18),
+                                                        {"type": "input_file", "file_data": BLOB}]},
+                           {"type": "reasoning", "content": [{"text": SIX}], "encrypted_content": BLOB},
+                           {"type": "function_call", "call_id": BLOB, "arguments": SIX},
+                           {"type": "function_call_output", "call_id": BLOB, "output": SIX}]}, 18),
     (MESSAGES, {"system": [{"type": "text", "text": SIX}], "messages": [
-        {"role": "assistant", "content": [{"type": "thinking", "thinking": SIX, "signature": "A" * 9000},
-                                          {"type": "tool_use", "id": "z" * 99, "input": {"a": [SIX, 7]}}]},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": SIX, "signature": BLOB},
+                                          {"type": "tool_use", "id": BLOB, "input": {"a": [SIX, 7]}}]},
         {"role": "user", "content": [{"type": "tool_result", "content": [{"type": "text", "text": SIX}]},
-                                     {"type": "image", "source": {"data": "A" * 9000}}]}]}, 18),
+                                     {"type": "image", "source": {"data": BLOB}}]}]}, 18),
+    (CHAT, {"messages": [{"role": "assistant", "content": f"{SIX}<think>{BLOB}</think><think>{SIX}"}]}, 13),
     (CHAT, {"messages": 7}, 0), (CHAT, {}, 0), (RESPONSES, {"input": [None, {"content": 7}]}, 0),
 ])
 def test_the_least_a_request_can_be(seen, lane, body, tokens):
     assert seen.request_tokens(body, lane) == tokens
+
+
+def test_reasoning_tags_that_are_never_closed_take_no_time(seen):
+    started = time.monotonic()
+    seen.request_tokens({"messages": [{"role": "assistant", "content": "<think>" * 200_000}]}, CHAT)
+    assert time.monotonic() - started < 2
 
 
 def test_a_request_whose_text_cannot_be_counted_is_admitted(path):

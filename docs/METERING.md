@@ -458,8 +458,9 @@ writes live one hour. The stream reports it at its start, in `message_start`,
 and the end has only the sum of all writes. When the count is above zero and
 the end is not in the same batch, the interceptor writes it on the request's
 open estimate (`cache_write_1h_tokens`), where the debit function reads it.
-That is one table write, which the first batch waits for, at most 1 second. No
-other reply causes one. If it fails or takes longer, the interceptor logs a line
+That is a second table write beside the one for the text of the batch
+([What a stopped reply costs](#what-a-stopped-reply-costs)), and the first batch
+waits for it, at most 1 second. If it fails or takes longer, the interceptor logs a line
 that ends `were not noted`. The reply's writes are then all priced as
 five-minute ones, unless a slow write still lands before the reply is settled.
 
@@ -474,7 +475,7 @@ so nothing is charged for it with or without the field.
 
 A client may ask for a compressed reply. With `Accept-Encoding` set to `gzip`,
 `br` or both, the gateway handed the interceptor plain text on every lane, for
-streams and whole replies (24 requests, December 2026), and the client got plain
+streams and whole replies (18 requests, December 2026), and the client got plain
 text too. The interceptor leaves the header as it is.
 
 **What it does to a stream.** The gateway hands the interceptor a streamed
@@ -626,7 +627,8 @@ that finds no open estimate for any other reason is counted in
 made for another estimate, so requests of one user that run together cannot
 take each other's.
 
-The ledger row's `idem` is `req#<request id>`, its `source` `GATEWAY`. It has
+The ledger row's `idem` is `req#<request id>`, its `source` `GATEWAY`, or
+`GATEWAY_PARTIAL` for [a stopped reply](#what-a-stopped-reply-costs). It has
 no chat, message or workspace-model id: the gateway does not see them. A chat
 through a workspace model or a router model is on the ledger under the model
 the gateway was asked for. Rows of an earlier version keep the
@@ -658,7 +660,9 @@ A reader who stops a reply, or a connection that is lost, ends the stream before
 the provider reports its usage. The user is then charged for what had passed:
 the text the gateway had received from the model, and the request's input. The
 charge is never more than the request's estimate, and is meant to stay below
-what the provider bills for the same text.
+what the provider bills for the same text. A request whose estimate was 0 USD,
+because its model had no price when it was admitted, stays free when it is
+stopped.
 
 **How it is counted.** The interceptor counts the text of each batch as it
 passes and adds the count to a row beside the estimate (`SEEN`). The row holds
@@ -673,9 +677,9 @@ is `GATEWAY_PARTIAL`.
 | Rate of the input | Each part at its own rate | The model's `cache_read` rate, or its `input` rate where it has none (below) |
 | Output | A count of the text, thinking, and tool arguments that passed | The same |
 
-A token is counted for every six characters, or for every 3.3 of a script written
-without spaces, such as Chinese; the letters 6 to 20 of a long word are left
-out. An event with text in it is one token at least.
+A token is counted for every six characters, or for every 3.3 of Chinese,
+Japanese, or Korean; the letters 6 to 20 of a long word are left out. An event
+with text in it is one token at least.
 
 For example, a reader stopped a GPT-5.4 reply on Responses after 32 events with
 text. The text counted as 71 tokens and the short prompt as 10. At 16.50 USD a
@@ -684,21 +688,32 @@ million output tokens and 0.275 USD a million cached ones, the charge was
 allowed, was 0.04136 USD.
 
 **Measured in December 2026.** On complete replies this count can be compared
-with the provider's. It was never above it, in 130 replies through a gateway
-and 1,257 taken from the endpoint directly:
+with the provider's. It was never above it, in 1,257 replies taken from the endpoint
+directly and, through a gateway, 118 outputs and 160 inputs:
 
-| Counted, as a share of the provider's count | Median, English | Highest of all |
-|---|---:|---:|
-| Output | 0.67 | 0.77 |
-| Input | 0.4 | 0.91 |
+| Counted, as a share of the provider's count | Median of the direct replies |
+|---|---:|
+| Output, English text | 0.68 |
+| Output, tool calls | 0.57 |
+| Output, code | 0.53 |
+| Output, Chinese text | 0.40 |
+| Output, JSON | 0.30 |
+| Highest output of all | 0.77 |
+| Highest input of all | 0.91 |
 
-The replies were text in English, Chinese, and other languages, code, tool calls,
-and visible thinking. So a stopped reply typically costs a third less than its
-output was billed at. That is the price of a rule that never charges too much.
-Two things are not counted at all: reasoning that the model does not show (GPT-5.5
-reported 20 such tokens in a reply of 27), and what the model wrote after the
-gateway stopped reading. In the other direction, the gateway was up to five
-events ahead of the reader at the stop, and those are charged.
+So the output of a stopped reply costs about a third less than at the provider's
+count for English text, and half or less of it for JSON and Chinese. That is the
+price of a rule that is meant never to charge too much.
+
+Some of what the provider counts is not counted here at all: reasoning that the
+model does not show (GPT-5.5 reported 20 such tokens in a reply of 27) or shows
+only as a summary on Responses, the names of the tools it calls, and what it
+wrote after the gateway stopped reading. In the other direction, the gateway was
+up to five events ahead of the reader at the stop, and those are charged.
+
+A Responses request with `truncation` set to `auto` can lose part of a prompt
+that is longer than the model's context. The count is of the whole prompt then;
+the estimate is the bound.
 
 **The rate of the input.** On Chat Completions and Responses the provider says
 only at the end how much of the input came from its cache. The variable
@@ -719,16 +734,19 @@ as its complete replies are. A Messages reply is not affected.
 **When it is charged.** 15 to 20 minutes after the last batch: the row has to be
 15 minutes old, and the sweeper runs every 5. Until then the estimate stays on
 the user's counter. A reply that is still running keeps its estimate open for as
-long as batches come. If the debit function fails each time, the sweeper hands the
-counts over at every run for an hour; `SWEEPER_MODE` then closes the estimate,
-75 to 80 minutes after the last batch.
+long as batches come, those that only keep the connection alive included. If the
+debit function fails each time, the sweeper hands the counts over at every run
+for an hour from the first; `SWEEPER_MODE` then closes the estimate, 75 to 80
+minutes after the last batch. A sweeper that did not run for a while starts its
+hour when it runs again.
 
 **What is not charged this way.**
 
 - *A request the provider refused, or a reply it ended with an error.* It has no
   such row or a row marked `failed`, and `SWEEPER_MODE` decides
   ([Orphaned estimates](#orphaned-estimates-and-direct-callers)).
-- *A stream stopped before its first event.* The same.
+- *A stream stopped before the model's first output.* The same. On Responses the
+  events `response.created` and `response.in_progress` come before that.
 - *A reply that is not streamed.* The gateway fetches it whole, so a client that
   leaves early is charged the full usage the provider reported (three of three
   requests, one on each lane).
@@ -736,12 +754,21 @@ counts over at every run for an hour; `SWEEPER_MODE` then closes the estimate,
 A stream that ends by itself and reports no usage is charged by its text too.
 
 **What the counting costs.** Each batch waits for its write: 6 ms at the median,
-14 ms for nine in ten, 155 ms at most in 2,452 writes. For a Messages reply of
-about 420 tokens that was some 0.2 seconds over the whole reply (medians of 3.3
-and 3.5 seconds, eight requests each). A write is tried once and waited for at most
-250 ms. After two failures in a row the container writes none for 10 seconds, so
-a table that is slow or down costs a long reply two such waits in every 10
-seconds. Text that is not counted then is not charged if the reply is stopped.
+at most 14 ms for nine in ten, 155 ms at most in 2,452 writes. Medians of eight
+streams each, at the client; the replies differ in length, and so more than the
+writes do:
+
+| Lane | First event, without → with | End of the reply, without → with |
+|---|---:|---:|
+| Chat Completions | 637 → 645 ms | 3.9 → 3.8 s |
+| Responses | 357 → 375 ms | 3.9 → 4.3 s |
+| Messages | 506 → 520 ms | 3.3 → 3.5 s |
+
+A write is tried once and waited for at most 250 ms. After two failures in a row
+the container writes none for 10 seconds, so a table that is slow or down costs a
+long reply two such waits in every 10 seconds. The write of the reported usage,
+or of the error that ended the reply, is tried all the same. Text that is not counted then is not charged if the reply is
+stopped.
 
 **A batch handed over twice.** A Responses event has a sequence number, and a
 batch that comes again adds nothing. The events of the other two lanes have
@@ -772,7 +799,7 @@ settles nothing: its estimate is <state>`:
 | State | What happened |
 |---|---|
 | `none` | No estimate was written under that id: the request was forwarded in OBSERVE or within the store-degradation grace without one, or the id of the reply is not the id of the request |
-| `REFUNDED`, `SETTLED_AT_ESTIMATE` | The sweeper closed it first: the reply had no row of what it showed, and took longer than 15 minutes or its hand-over waited that long |
+| `REFUNDED`, `SETTLED_AT_ESTIMATE` | The sweeper closed it first. Either the reply had no row of what it showed, or one marked `failed`, and took longer than 15 minutes (or its hand-over waited that long); or the debit had failed for the whole hour in which the sweeper sent its counts |
 | `RESET` | The user's counter was reset while the reply was under way |
 | `SETTLED` | It was settled before, on other counts. One case is a stream that paused for more than 15 minutes, was charged by its text, and then ended |
 
@@ -1591,8 +1618,8 @@ reconciler's log group and take the last JSON line. The same report counts
 the day's `synthetic` ledger rows (the capture canary's of an earlier version, one a run) and their
 tokens under `synthetic`; they are on neither side of the comparison.
 
-A stopped reply is billed in full by the provider and is in the ledger with the
-count of its text, all of its input under `input` (a Messages reply apart). So
+A stopped reply is in the ledger with the count of its text, which is below the
+provider's, and all of its input is under `input` (a Messages reply apart). So
 many stopped replies show as drift, with the ledger below the bill.
 
 The two sides are joined on the model's name. The ledger holds the id the
@@ -2019,7 +2046,8 @@ canaries, the seeder and the filter.
 - Input estimate uses serialized bytes rather than provider tokenization.
 - A reply stopped before its end is charged from a count of the text that had
   passed, which is below the provider's: about a third less for English output,
-  and more where the model reasons without showing it
+  half or more for JSON and Chinese, and more again where the model reasons
+  without showing it
   ([What a stopped reply costs](#what-a-stopped-reply-costs)).
 - Lambda takes at most 6 MB in one invocation, and what the gateway hands the
   interceptor with a reply holds the request too. A request that nearly fills

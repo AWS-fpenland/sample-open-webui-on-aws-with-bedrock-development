@@ -1185,7 +1185,9 @@ def _note(request_id: str, batch=None, usage: dict | None = None, lane: str = ""
 
     `usage` is the reply's reported usage, set as it is. Otherwise `batch` adds
     its text to the row's counts. The write is tried once: a second try of an
-    addition could count it twice. One that is lost makes the charge smaller."""
+    addition could count it twice. One that is lost makes the charge smaller.
+    After NOTE_FAILURES in a row none is tried for NOTE_PAUSE_S, but for the two
+    that decide how the reply is charged: its reported usage and its error."""
     now = int(time.time())
     names = {"#ttl": "ttl"}
     values: dict = {":at": {"N": str(now)}, ":ttl": {"N": str(now + 7 * 24 * 3600)}}
@@ -1198,15 +1200,18 @@ def _note(request_id: str, batch=None, usage: dict | None = None, lane: str = ""
         values[":yes"] = {"BOOL": True}
         condition = "attribute_exists(pk)"
     elif usage is None:
-        if not batch.begun:
-            return lambda: None
-        add = "ADD units :u, texts :t "
-        values |= {":u": {"N": str(batch.units)}, ":t": {"N": str(batch.texts)}}
+        if batch.begun:
+            add = "ADD units :u, texts :t "
+            values |= {":u": {"N": str(batch.units)}, ":t": {"N": str(batch.texts)}}
         start = batch.start_usage
         start = _token_counts({"output_tokens": 0, **start}, lane) if isinstance(start, dict) else None
         if start and start["input_tokens"]:
             counts = {k: v for k, v in start.items() if k != "output_tokens"}
-        if batch.sequence is not None:
+        if not batch.begun:
+            # nothing of the reply (a keep-alive): one that has begun is still
+            # running, and one that has not gets no row
+            condition = "attribute_exists(pk)"
+        elif batch.sequence is not None:
             # the same batch delivered again changes nothing
             sets.append("last_event = :n")
             values[":n"] = {"N": str(batch.sequence)}
@@ -1215,7 +1220,8 @@ def _note(request_id: str, batch=None, usage: dict | None = None, lane: str = ""
         if counts and name in counts:
             sets.append(f"{name} = :{name}")
             values[f":{name}"] = {"N": str(counts[name])}
-    if note_ddb is None or time.monotonic() < _note_state["until"]:
+    decides = usage is not None or batch.failed
+    if note_ddb is None or (not decides and time.monotonic() < _note_state["until"]):
         return lambda: None
     update = {
         "TableName": TABLE, "Key": {"pk": {"S": f"EST#est#{request_id}"}, "sk": {"S": "SEEN"}},

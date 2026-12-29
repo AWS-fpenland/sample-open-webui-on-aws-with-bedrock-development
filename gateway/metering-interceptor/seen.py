@@ -16,8 +16,8 @@ count, never above it. Nothing here reads the network or keeps any text.
 import json
 import re
 
-# One token, in units. A character of a script written without spaces between
-# words is WIDE units (3.3 characters a token), any other NARROW (6).
+# One token, in units. A Chinese, Japanese or Korean character is WIDE units
+# (3.3 characters a token), any other NARROW (6).
 UNITS_PER_TOKEN = 30
 NARROW, WIDE = 5, 9
 
@@ -31,9 +31,6 @@ _RUN = re.compile(r"(.)\1{3,}", re.DOTALL)
 # and its space are one token at most; what is longer is no ordinary word.
 _WORD = re.compile("[A-Za-z\u00c0-\u10ff]{6,}")
 WORD_LETTERS, WORD_END = 5, 20
-# What a model showed of its reasoning in an earlier turn: a chat template
-# leaves it out of the prompt.
-_THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
 def units(text) -> int:
@@ -49,9 +46,9 @@ def units(text) -> int:
     return size
 
 
-def tokens(total_units: int, text_events: int = 0) -> int:
-    """Tokens of the counted text. An event with text in it is one at least."""
-    return max(text_events, total_units // UNITS_PER_TOKEN)
+def tokens(total_units: int) -> int:
+    """Tokens of the counted text."""
+    return total_units // UNITS_PER_TOKEN
 
 
 # ── the request: the least its input can be ─────────────────────────────────
@@ -84,6 +81,17 @@ def _values(value) -> int:
     return sum(_values(v) for v in value) if isinstance(value, list) else 0
 
 
+def _said(text: str) -> str:
+    """An earlier answer without what the model showed of its reasoning: a chat
+    template leaves that out of the prompt. By find and not by a pattern, whose
+    time grows with the square of a text of tags that are never closed."""
+    kept, at = [], 0
+    while (start := text.find("<think>", at)) >= 0 and (end := text.find("</think>", start)) >= 0:
+        kept.append(text[at:start])
+        at = end + len("</think>")
+    return "".join(kept) + text[at:]
+
+
 def _dicts(value) -> list:
     return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
@@ -97,7 +105,7 @@ def request_tokens(body: dict, lane: str) -> int:
     for item in _dicts(items):
         content = item.get("content")
         if item.get("role") == "assistant" and isinstance(content, str):
-            content = _THINK.sub("", content)
+            content = _said(content)
         if item.get("type") != "reasoning":
             total += _content(content)
         total += _content(item.get("output"))  # Responses: what a tool answered
@@ -186,4 +194,4 @@ class Batch:
             self.begun = True
             delta = data.get("delta")
             if isinstance(delta, dict):
-                self._text(delta.get(_MESSAGES_TEXT.get(delta.get("type"), "")))
+                self._text(*(delta.get(name) for part, name in _MESSAGES_TEXT.items() if part == delta.get("type")))

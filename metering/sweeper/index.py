@@ -17,8 +17,9 @@ estimate is left open. After that its counts are handed to the debit function,
 which charges them and closes the estimate in one transaction, so handing them
 over twice charges once. The counts are the provider's own when the row holds
 them (the reply ended and its debit did not succeed), otherwise those of the
-text that passed. An estimate still OPEN HAND_OVER_SECONDS after that, with a
-debit function that fails every time, is resolved as the ones below.
+text that passed. An estimate still OPEN HAND_OVER_SECONDS after the first
+hand-over (`handed_at` in the row), with a debit function that fails every
+time, is resolved as the ones below.
 
 Any other estimate has no reply to charge. Default resolution: REFUND —
 subtract the estimate from the counter and mark the estimate REFUNDED (design
@@ -130,12 +131,16 @@ def _by_reply(est: dict, now: int) -> str | None:
         return None
     key = est["pk"]["S"]
     row = ddb.get_item(TableName=TABLE, Key={"pk": {"S": key}, "sk": {"S": "SEEN"}}, ConsistentRead=True).get("Item")
-    if not row or row.get("failed", {}).get("BOOL"):
+    if not row or ("failed" in row and "output_tokens" not in row):
         return None
     since = now - _number(row, "seen_at")
     if since < MAX_STREAM_SECONDS:
         return RUNNING
-    if since >= MAX_STREAM_SECONDS + HAND_OVER_SECONDS:
+    if "handed_at" not in row:
+        # before the hand-over: one that fails every time ends all the same
+        ddb.update_item(TableName=TABLE, Key={"pk": {"S": key}, "sk": {"S": "SEEN"}},
+                        UpdateExpression="SET handed_at = :now", ExpressionAttributeValues={":now": {"N": str(now)}})
+    elif now - _number(row, "handed_at") >= HAND_OVER_SECONDS:
         log.error(f"estimate {key} is still OPEN after its reply's counts were handed over for "
                   f"{HAND_OVER_SECONDS} s; resolved by SWEEPER_MODE")
         return None

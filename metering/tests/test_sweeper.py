@@ -36,6 +36,10 @@ class FakeDDB:
         row = self.seen.get(Key["pk"]["S"])
         return {"Item": row} if row else {}
 
+    def update_item(self, TableName, Key, UpdateExpression, ExpressionAttributeValues):
+        assert Key["sk"] == {"S": "SEEN"} and UpdateExpression == "SET handed_at = :now"
+        self.seen[Key["pk"]["S"]]["handed_at"] = ExpressionAttributeValues[":now"]
+
     def transact_write_items(self, TransactItems):
         est = TransactItems[0]["Update"]["Key"]["pk"]["S"]
         self.attempts.append(est)
@@ -554,10 +558,31 @@ def test_a_reply_that_never_began_or_that_the_provider_failed_is_refunded(monkey
 
 @pytest.mark.parametrize("age, handed", [(3599, 1), (3600, 0)])
 def test_after_an_hour_of_handing_over_the_mode_decides(monkeypatch, caplog, age, handed):
-    mod, ddb = _swept(monkeypatch, _seen(at=STALE - age, units=30, texts=1))
+    mod, ddb = _swept(monkeypatch, _seen(at=STALE - age, units=30, texts=1, handed_at=NOW - age))
     mod.handler({}, None)
     assert (len(mod.debit.held), len(ddb.txs)) == (handed, 1 - handed)
-    assert ("still OPEN" in caplog.text) is not bool(handed)
+    said = [r for r in caplog.records if "still OPEN" in r.message]
+    assert len(said) == 1 - handed and all(r.levelname == "ERROR" for r in said)
+
+
+def test_the_hour_begins_at_the_first_hand_over_however_late_it_is(monkeypatch):
+    row = _seen(at=STALE - 90000, units=30, texts=1)  # the sweeper was down for a day
+    mod, ddb = _swept(monkeypatch, row)
+    mod.debit.error = mod.BotoCoreError()
+    with pytest.raises(mod.EstimatesNotClosed):  # also one that fails begins it
+        mod.handler({}, None)
+    assert ddb.txs == [] and row["handed_at"] == {"N": str(NOW)}
+
+
+def test_the_usage_of_a_reply_that_also_had_an_error_is_charged(monkeypatch):
+    row = _seen(input_tokens=900, output_tokens=77, cached_tokens=5, cache_write_tokens=0)
+    mod, ddb = _swept(monkeypatch, {**row, "failed": {"BOOL": True}})
+    mod.handler({}, None)
+    assert mod.debit.held[0]["output_tokens"] == 77 and ddb.txs == []
+
+
+def test_a_reply_may_pause_for_a_quarter_of_an_hour():
+    assert "'900'" in (HERE.parents[1] / "infra/lib/metering-stack.ts").read_text().split("MAX_STREAM_SECONDS:")[1][:8]
 
 
 @pytest.mark.parametrize("fault", ["refused", "no connection", "another status"])
