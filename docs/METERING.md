@@ -195,7 +195,7 @@ field of the interceptor's decision log line.
 |---|---|---|
 | `quota` | Recorded spend is at or above the hard limit | 429 `quota_exceeded` |
 | `rate` | The minute's requests are at or above the RPM limit | 429 `rate_limit_exceeded`, `Retry-After: 60` |
-| `contention` | Other writes to the user's counter got ahead of every try of the admission (many requests of one user at once), or a row already stood under the request's estimate key at every try | 429 `too_many_concurrent_requests`, `Retry-After: 1` |
+| `contention` | Other writes to the user's counter got ahead of every try of the admission (many requests of one user at once) | 429 `too_many_concurrent_requests`, `Retry-After: 1` |
 | `no_token` | The request reaches the interceptor without a bearer token | 401 `subject_not_verified` |
 | `token_unverified` | The token's signature, key ID, algorithm, or expiry does not verify against the pool's keys | 401 `subject_not_verified` |
 | `no_subject` | The token verifies and has no `sub` claim | 401 `subject_not_verified` |
@@ -447,7 +447,12 @@ The interceptor hands the counts and the request's id to the debit function
 with an asynchronous invocation and passes the reply on unchanged. It never
 ends a reply because of an error of its own: whatever fails, the events go on
 as they came, and the estimate is left to the sweeper. The hand-over waits at
-most 1 second, and the function's timeout is 3 seconds.
+most 1 second.
+
+A Responses reply has to be the answer to its own request for this to work. The
+interceptor therefore takes the field `background` out of each request on that
+lane, in both modes: the client gets the finished reply, or its stream, and not
+an id to ask for it later.
 
 **What it does to a stream.** The gateway hands the interceptor a streamed
 reply in batches of up to three events (`MaxEventsPerInvocation` in
@@ -619,7 +624,7 @@ The cause is in one of two logs. The interceptor's
 
 | `reason` | What happened | What to do |
 |---|---|---|
-| `no_usage` | The reply ended without counts the interceptor can read | See which `lane` it is. A provider that changed the shape of its usage shows here for every reply of the lane |
+| `no_usage` | The reply ended without counts the interceptor can read | See which `lane` it is. A provider that changed the shape of its usage shows here for every reply of the lane. The exception is a Chat Completions stream that ends with no usage chunk at all: no line is written, the count that rises is `SweptEstimates`, and the capture canary reports Failure |
 | `no_request_id` | The gateway handed over no request id with the reply | The join is gone for every reply until the interceptor is changed; the line has the counts |
 | `not_queued` | The debit function could not be invoked within a second, or refused the invocation | Read the warning before it. The line holds the hand-over under `gateway_usage`; send it again (below) while the estimate is open |
 | `failed` | An error in the interceptor's own code | The line and the log around it have the error's class |
@@ -1364,7 +1369,7 @@ models once an hour too, streamed, which about doubles that
 
 | Canary | What it writes each run | Counted as spend | What the bill holds |
 |---|---|---|---|
-| Block | Its user's policy row and counter (`used_usd` set over the limit). In ENFORCE the gateway refuses its one request before admission: no estimate, no event, no ledger row. In OBSERVE the request is admitted and forwarded (the canary reports Failure): an estimate that no event closes, which the sweeper refunds | Nothing in ENFORCE. In OBSERVE what the sweeper does with any unclosed estimate | Nothing in ENFORCE; in OBSERVE one call an hour |
+| Block | Its user's policy row and counter (`used_usd` set over the limit). In ENFORCE the gateway refuses its one request before admission: no estimate, no event, no ledger row. In OBSERVE the request is forwarded with an estimate (the canary reports Failure), and its reply settles it: one ledger row | Nothing in ENFORCE. In OBSERVE all of it, as for the next two | Nothing in ENFORCE; in OBSERVE one call an hour |
 | Capture | Its user's policy row; for each lane an admission estimate and a real, streamed call. The reply settles the estimate and writes a ledger row (`source` `GATEWAY`) | All of it: `SettledUSD`, `SettledCalls`, the user's counter, the group `unassigned`, the ledger side of the reconciliation | The same calls, at the same token counts |
 | Served | The same, with calls that are not streamed | All of it, as above | The same calls, at the same token counts ([the served canary](#the-served-canary)) |
 
@@ -1862,6 +1867,11 @@ canaries, the seeder and the filter.
   `settle` charges the estimate. The provider reports its usage at the end of a
   reply, and a reader who stops it, or a connection that is lost, ends the
   stream before that. The calls of the same turn that had finished are charged.
+- Lambda takes at most 6 MB in one invocation, and what the gateway hands the
+  interceptor with a reply holds the request too. A request that nearly fills
+  that (large images in its body) and a long reply can together pass it. The
+  function is then not run for that reply, and what the reader gets is the
+  gateway's to decide. Not tested.
 - A reply that takes longer than 15 minutes can lose its estimate to the
   sweeper before it ends, and is then not charged by its usage.
 - A reply whose usage cannot be read, joined or handed over is not charged by

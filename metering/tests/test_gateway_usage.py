@@ -12,6 +12,8 @@ import base64
 import copy
 import json
 import logging
+import threading
+import time
 import types
 from unittest import mock
 
@@ -19,6 +21,7 @@ import pytest
 
 import test_debit_logic as dl
 from test_interceptor import FakeDdb, gw_event, load_interceptor, mint_jwt
+from test_served_caps import bare_interceptor
 
 debit = dl.debit
 OPUS = "anthropic.claude-opus-5"
@@ -194,10 +197,10 @@ def test_a_reply_is_charged_the_usage_the_provider_reported(path, capsys, lane, 
 
 
 APP_EVENTS = {
-    "small token counts": {"input_tokens": 1, "output_tokens": 1},
-    "all input as cache reads": {"cached_tokens": 1000, "cache_write_tokens": 0},
+    "other counts": {"input_tokens": 1, "output_tokens": 1},
+    "other cache counts": {"cached_tokens": 1000, "cache_write_tokens": 0},
     "another model": {"model": "vendor.cheap"},
-    "a model without a price": {"model": "vendor.never-published"},
+    "a model the catalog does not hold": {"model": "vendor.never-published"},
     "another routing": {"model": f"global.{OPUS}"},
     "larger counts": {"input_tokens": 9_000_000, "output_tokens": 9_000_000},
 }
@@ -282,10 +285,15 @@ def test_a_debit_that_cannot_be_queued_is_logged_whole_and_the_reply_goes_on(pat
         path.queue.status = 500
     elif fault == "is slow":
         monkeypatch.setattr(path.mod, "HAND_OVER_S", 0.01)
-        path.mod.debit = mock.Mock(invoke=lambda **kw: path.mod.time.sleep(0.3))
+        released = threading.Event()
+        path.mod.debit = mock.Mock(invoke=lambda **kw: released.wait(5) and {"StatusCode": 202})
     else:
         path.mod.debit = None
+    started = time.monotonic()
     _pass_on(path, _batches(CHAT, _stream(CHAT)))
+    assert time.monotonic() - started < 2  # the reply did not wait for the slow call
+    if fault == "is slow":
+        released.set()
     (line,) = _unmatched(capsys)
     assert (line["reason"], line["lane"]) == ("not_queued", CHAT) and _estimates(path) == {RID: "OPEN"}
 
@@ -416,3 +424,31 @@ def test_a_refused_request_leaves_no_estimate_under_its_id(path):
     ev["http"]["gatewayRequest"]["headers"].pop("authorization")
     assert "transformedGatewayResponse" in path.mod.lambda_handler(ev, context())["http"]
     assert _estimates(path) == {}
+
+
+@pytest.mark.parametrize("mode", ["ENFORCE", "OBSERVE"])
+@pytest.mark.parametrize("asked", [True, False, "x"])
+def test_a_responses_reply_is_asked_for_as_the_answer_to_its_request(path, monkeypatch, mode, asked):
+    monkeypatch.setattr(path.mod, "ENFORCE_MODE", mode)
+    out = _admit(path, _request(RESPONSES, stream=False, background=asked, store=True))
+    sent = json.loads(base64.b64decode(out["http"]["transformedGatewayRequest"]["body"]))
+    assert "background" not in sent and sent["store"] is True
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress"])
+@pytest.mark.parametrize("usage", [None, {"input_tokens": 0, "output_tokens": 0}])
+def test_a_responses_reply_that_has_not_ended_is_counted_and_settles_nothing(path, capsys, status, usage):
+    _admit(path, _request(RESPONSES, stream=False))
+    _pass_on(path, [_whole(RESPONSES, {"id": "resp_1", "status": status, "usage": usage})])
+    assert path.queue.held == [] and _estimates(path) == {RID: "OPEN"}
+    assert [line["reason"] for line in _unmatched(capsys)] == ["no_usage"]
+
+
+def test_the_call_a_reply_waits_for_gives_up_within_a_second(monkeypatch):
+    """HAND_OVER_S bounds the wait, and the client's own limits end the call."""
+    monkeypatch.setenv("DEBIT_FUNCTION", "")  # so that the value set below is taken back
+    mod, built = bare_interceptor(DEBIT_FUNCTION="the-debit")
+    (config,) = [kw["config"] for service, kw in built if service == "lambda"]
+    assert mod.HAND_OVER_S == 1.0
+    assert config.connect_timeout + config.read_timeout <= mod.HAND_OVER_S
+    assert config.retries == {"total_max_attempts": 1}

@@ -138,7 +138,7 @@ Enable the module explicitly:
 
 It is designed to answer three operator questions:
 
-1. **What did each Cognito user consume?** Persisted provider usage settles into an append-only ledger and monthly counters.
+1. **What did each Cognito user consume?** The provider's usage, read from each reply at the gateway, settles into an append-only ledger and monthly counters.
 2. **Should the next request be admitted?** The gateway interceptor checks per-user recorded USD and RPM policy before inference and can return an OpenAI-shaped 429; in ENFORCE mode a request it cannot meter is refused rather than forwarded.
 3. **How is consumption priced and monitored?** A regional AWS Price List catalog, operator overrides, coverage status, alarms, and reconciliation signals support operational review.
 

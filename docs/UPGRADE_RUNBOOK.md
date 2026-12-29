@@ -1175,6 +1175,9 @@ event of the application's filter charges nothing.
 - Each model call is one ledger row. A turn with tool calls, one row before, is
   now one row for each call. `source` is `GATEWAY`, and new rows have no chat,
   message or workspace-model id.
+- A Responses request with `background` set is answered with the finished
+  reply, not with an id to ask for it later
+  ([how the reply is read](METERING.md#how-the-reply-is-read)).
 - The capture canary now calls a model on each lane of `servedCanaryLanes`
   once an hour, and its calls are spend, as the served canary's are
   ([costs](COSTS.md#optional-metering-module-cost)).

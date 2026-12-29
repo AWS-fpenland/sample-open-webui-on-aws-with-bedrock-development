@@ -490,7 +490,7 @@ def test_redrive_after_settlement_changes_nothing(table):
 
     assert table.rows == before
     assert table.metrics.count("DuplicateSettles") == 1 and table.metrics.count("SettledCalls") == 1
-    assert "DuplicateSettleMismatch" not in table.metrics
+    assert "UnmatchedReplies" not in table.metrics
 
 
 # ── An estimate of one month settled by a reply that ends in the next ───────

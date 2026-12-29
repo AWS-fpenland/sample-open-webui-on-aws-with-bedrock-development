@@ -64,14 +64,14 @@ describe.each([
     })]);
   });
 
-  test('the interceptor names the debit function the metering stack makes, may invoke it and no other, and has 3 s', () => {
+  test('the interceptor names the debit function the metering stack makes, may invoke it and no other, and has 10 s', () => {
     expect(resourcesOfType(metering, 'AWS::Lambda::Function')
       .filter((f) => f.resource.Properties.FunctionName === debit)).toHaveLength(1);
     const own = resourcesOfType(gateway, 'AWS::Lambda::Function')
       .filter((f) => f.resource.Properties.Environment?.Variables?.DEBIT_FUNCTION !== undefined);
     expect(own).toHaveLength(1);
     expect(own[0].resource.Properties.Environment.Variables.DEBIT_FUNCTION).toBe(debit);
-    expect(own[0].resource.Properties.Timeout).toBe(3);
+    expect(own[0].resource.Properties.Timeout).toBe(10);
 
     const role = own[0].resource.Properties.Role['Fn::GetAtt'][0];
     const invokes = resourcesOfType(gateway, 'AWS::IAM::Policy')

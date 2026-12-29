@@ -291,10 +291,10 @@ export class GatewayStack extends cdk.Stack {
         runtime: lambda.Runtime.PYTHON_3_12,
         handler: 'index.lambda_handler',
         code: interceptorCode,
-        // Each batch of a stream's events waits for this function, so it is
-        // held short. Its own calls have shorter limits (the clients in
+        // For a request: each of its calls has a shorter limit of its own. A
+        // reply waits at most HAND_OVER_S for the one call made for it (both in
         // gateway/metering-interceptor/index.py).
-        timeout: cdk.Duration.seconds(3),
+        timeout: cdk.Duration.seconds(10),
         memorySize: 256,
         environment: {
           TARGET_PREFIX: 'bedrock/',

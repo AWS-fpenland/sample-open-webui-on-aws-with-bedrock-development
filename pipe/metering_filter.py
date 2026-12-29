@@ -3,7 +3,7 @@
 """
 title: Usage Metering
 id: metering
-description: Captures per-message token usage to the metering EventBridge bus and shows soft-quota warnings. Part of the opt-in metering module (docs/METERING.md); enforcement lives at the gateway, not here.
+description: Shows soft-quota warnings and sends a usage event per message to the metering EventBridge bus. Part of the opt-in metering module (docs/METERING.md); charging and enforcement live at the gateway, not here.
 version: 1.7.0
 license: MIT-0
 """
@@ -12,18 +12,19 @@ license: MIT-0
 # module is enabled. Two jobs. Neither holds Open WebUI's event loop: every
 # AWS call runs in a worker thread, on a client with short timeouts.
 #
-#   outlet() — the METERING capture point. Open WebUI hands the completed
-#     message list (including the normalized per-message `usage` the app
-#     persisted from the stream) to outlet filters after every chat turn, for
-#     every model — native connections and pipes alike. We forward one compact
-#     usage event per assistant message to the metering EventBridge bus. The
-#     debit Lambda (infra) settles it against the interceptor's admission
-#     estimate, keyed by the same idempotency scheme (design §4.1/§4.2).
+#   outlet() — the usage EVENT. Open WebUI hands the completed message list
+#     (including the normalized per-message `usage` the app persisted from the
+#     stream) to outlet filters after every chat turn, for every model — native
+#     connections and pipes alike. We forward one compact usage event per
+#     assistant message to the metering EventBridge bus. It charges nothing and
+#     no rule of the module reads it: a reply is charged from the usage the
+#     gateway saw (docs/METERING.md, "Where a charge comes from"). The bus is
+#     there for a rule of your own.
 #     The outlet builds the event and returns; a task of its own sends it,
 #     retries a failure with backoff inside USAGE_EVENT_ATTEMPTS and
 #     USAGE_EVENT_DEADLINE_SECONDS, and logs an event that is still refused
-#     on one line (DROP_MARKER, then JSON) that docs/METERING.md shows how to
-#     send again. The line holds ids, group names, the model and token counts:
+#     on one line (DROP_MARKER, then JSON); docs/METERING.md says why it needs
+#     no action. The line holds ids, group names, the model and token counts:
 #     no prompt, no reply, no email address.
 #     Each event has an id of its own (`event_id`), made once, so every send of
 #     it carries the same one. It is what tells two replies apart that have no
@@ -33,36 +34,33 @@ license: MIT-0
 #     `completion_tokens`), and `usage_scope` says what they sum: every call
 #     made under the message id (Open WebUI 0.12.5 and later, where a
 #     continued reply starts from the message's stored usage) or this turn's
-#     calls alone (before). The debit function charges a `message` sum less
-#     what it already charged for the message.
+#     calls alone (before).
 #     `input_tokens` is the whole input. `cached_tokens` (read from a cache)
-#     and `cache_write_tokens` (written to one) are parts of it, each priced
-#     by the debit function at its own rate. A usage that reports them beside
+#     and `cache_write_tokens` (written to one) are parts of it, each with a
+#     rate of its own in the catalog. A usage that reports them beside
 #     the input (the Anthropic names) is sent with them added to it.
 #     One exception to "every model": a reply through the opt-in connections
 #     for an Amazon Bedrock Gateway (BEDROCK_GATEWAY_CONNECTION_PREFIX,
 #     BEDROCK_GATEWAY_FUNCTION_ID below). Those calls do not pass the sample's
 #     own gateway, so the module neither admits nor prices them, and the
-#     outlet sends nothing for them: no event, so no ledger row, no counter
-#     change and no metric.
+#     outlet sends nothing for them.
 #     A reply through a router model (Open WebUI's own: a model that passes
 #     each chat to one of several) is sent under the model the router chose,
-#     the model that was called: its price, its estimate, and for a chosen
-#     model on a Bedrock Gateway connection, nothing. Open WebUI hands the
+#     the model that was called; for a chosen model on a Bedrock Gateway
+#     connection nothing is sent. Open WebUI hands the
 #     outlet the router's id and record, with the id of the model that was
 #     called in its metadata; the inlet keeps the chosen model's base model
 #     for the outlet of the same turn (ROUTER_OWNER and what follows it, below).
-#     A reply whose model neither names is sent under the router's id,
-#     which has no price: a row at USD 0 and the unpriced-model alarm, with
+#     A reply whose model neither names is sent under the router's id, with
 #     one log line, not an event left out.
 #     A reply through a workspace model (Workspace > Models: a name, a prompt
 #     and settings on top of a base model) is sent under its base model, the
-#     model the connection was called with: its price, its estimate. The
-#     workspace model's own id, a name its maker chose, goes beside it as
+#     model the connection was called with. The workspace model's own id, a
+#     name its maker chose, goes beside it as
 #     `workspace_model`. The base is read from the record Open WebUI hands
 #     the outlet (`__model__`, `info.base_model_id`); for a workspace model a
 #     router chose, from what the inlet kept. Where the base is not known the
-#     event goes under the workspace model's id, with no price.
+#     event goes under the workspace model's id.
 #
 #   inlet() — the SOFT-WARN UX. Reads a cached quota snapshot from DynamoDB
 #     (own counter row only) and emits a toast at >= the warn threshold.
@@ -584,7 +582,7 @@ class Filter:
         return body
 
     # ------------------------------------------------------------------ #
-    # outlet — the capture point; forwards usage events, never raises
+    # outlet — forwards usage events, never raises
     # ------------------------------------------------------------------ #
 
     async def outlet(
@@ -634,16 +632,12 @@ class Filter:
                     "user_id": user.get("id") or "unknown",
                     "groups": group_names,
                     "model": model_id,
-                    # Lane the request took at the gateway. Open WebUI's chat
-                    # turn is always the chat-completions lane; the debit Lambda
-                    # will override this with the authoritative lane from the
-                    # matched admission estimate when one is found (design §4.2).
-                    # Emitting it here keeps filter-only / no-estimate rows
-                    # (e.g. the capture canary) from showing "unknown".
+                    # Open WebUI's chat turn is the chat-completions lane; a
+                    # pipe may call another, which the ledger row names.
                     "lane": "chat/completions",
                     "chat_id": body.get("chat_id") or meta.get("chat_id") or "",
                     "message_id": msg.get("id") or "",
-                    # provider response id when the app surfaced one (idempotency key #1)
+                    # provider response id when the app surfaced one
                     "response_id": (usage.get("id") or msg.get("info", {}).get("id") or "") if isinstance(msg.get("info"), dict) else usage.get("id") or "",
                     "input_tokens": whole,
                     "output_tokens": _count(usage, "output_tokens", "completion_tokens"),

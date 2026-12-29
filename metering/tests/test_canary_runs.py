@@ -409,6 +409,18 @@ def test_capture_canary_reports_failure_when_no_reply_settles(monkeypatch):
     assert metrics == ["CaptureCanaryFailure", "CaptureCanaryFailure"]
 
 
+def test_capture_canary_counts_only_what_its_own_run_settled(monkeypatch):
+    """The counter still holds the run before it."""
+    canary, table, metrics, gateway = _capture(monkeypatch)
+    _clock(monkeypatch, canary)
+
+    canary.handler({}, None)
+    gateway.settles = False
+    canary.handler({}, None)
+
+    assert metrics == ["CaptureCanaryOK", "CaptureCanaryFailure"]
+
+
 def test_capture_canary_reports_failure_when_one_lane_of_two_does_not_settle(monkeypatch, caplog):
     canary, table, metrics, gateway = _capture(monkeypatch)
     _clock(monkeypatch, canary)

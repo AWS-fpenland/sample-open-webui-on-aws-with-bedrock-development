@@ -193,15 +193,16 @@ ADMIT_ATTEMPTS = 8
 ADMIT_BACKOFF_S = 0.02
 ADMIT_BACKOFF_MAX_S = 0.25
 
-# The function has 3 seconds (infra/lib/gateway-stack.ts): a reply's events wait
-# for it. A call that finds no answer has to end inside that time, so that the
-# request is decided by the rule for a failing store and not by a timeout.
+# The function has 10 seconds (infra/lib/gateway-stack.ts). A call that finds no
+# answer has to end well inside that time, so that the request is decided by the
+# rule for a failing store and not by a timeout. What a reply waits for has its
+# own, shorter limit (HAND_OVER_S).
 ddb = boto3.client("dynamodb", config=Config(
     connect_timeout=0.3, read_timeout=0.5, retries={"total_max_attempts": 2},
 )) if TABLE else None
 # The row read of the models listing has its own client: one try, a second to
 # connect and a second to answer, so that a slow store cannot use up the
-# function's 3 seconds on a path that has the packaged file to fall back on.
+# function's 10 seconds on a path that has the packaged file to fall back on.
 caps_ddb = boto3.client("dynamodb", config=Config(
     connect_timeout=1, read_timeout=1, retries={"total_max_attempts": 1},
 )) if TABLE and CAPS_ROW == served_caps.SWITCH_ON else None
@@ -269,7 +270,7 @@ def _urlopen_https(target, timeout: float):
 
 
 def _fetch_jwks():
-    with _urlopen_https(JWKS_URL, timeout=1) as r:
+    with _urlopen_https(JWKS_URL, timeout=3) as r:
         data = json.loads(r.read())
     _jwks["keys"] = {k["kid"]: k for k in data.get("keys", [])}
     _jwks["fetched"] = time.time()
@@ -921,8 +922,13 @@ def _est_item(sub: str, groups: list, est_usd: float, model_raw: str, lane: str,
 
 
 def _mutate_request(parsed: dict, lane: str, out_tokens: int) -> dict:
-    """Set the lane's output-token field to the estimated limit, force include_usage."""
+    """Set the lane's output-token field to the estimated limit, force
+    include_usage, and have a Responses reply come as the answer to its own
+    request: the usage is read there. Without `background`, which asks for it
+    later, that is how the lane answers."""
     parsed[_out_field(lane)] = out_tokens
+    if lane == "responses":
+        parsed.pop("background", None)
     if lane == "chat/completions" and parsed.get("stream"):
         if not isinstance(parsed.get("stream_options") or {}, dict):
             raise TypeError("stream_options is not an object")
@@ -1013,6 +1019,8 @@ def _final_usage(data, lane: str, whole: bool):
     if not isinstance(data, dict):
         return False, None
     if whole:
+        if lane == "responses" and data.get("status") in ("queued", "in_progress"):
+            return True, None  # answered before its end: no usage to charge by
         failed = lane == "responses" and data.get("status") == "failed"  # as response.failed below
         return not failed or data.get("usage") is not None, data.get("usage")
     if lane == "chat/completions":
