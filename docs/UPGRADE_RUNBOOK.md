@@ -1170,10 +1170,16 @@ event of the application's filter charges nothing.
   event was lost, and the finished calls of a turn the user stopped. Expect the
   recorded spend of such users to rise, and review
   their limits before you deploy.
-- With the default `refund`, a reply cut before its end costs nothing;
-  `settle` charges the estimate.
+- A reply that a reader stops is charged for the text that had passed, 15 to 20
+  minutes later, on a ledger row with `source` `GATEWAY_PARTIAL`
+  ([what a stopped reply costs](METERING.md#what-a-stopped-reply-costs)). An
+  earlier version charged nothing for it, or the whole estimate in `settle`
+  mode. `STOPPED_INPUT_RATE` sets the rate of its input. A Chat Completions or
+  Responses request that the earlier version admitted, and that is stopped during
+  the upgrade, is charged for its output only.
 - Each model call is one ledger row. A turn with tool calls, one row before, is
-  now one row for each call. `source` is `GATEWAY`, and new rows have no chat,
+  now one row for each call. `source` is `GATEWAY` (`GATEWAY_PARTIAL` for a
+  stopped reply), and new rows have no chat,
   message or workspace-model id.
 - A Responses request with `background` set is answered with the finished
   reply, not with an id to ask for it later

@@ -154,7 +154,7 @@ def _ledger(path):
 
 
 def _estimates(path):
-    return {pk.removeprefix("EST#est#"): r["state"]["S"] for (pk, _), r in path.table.rows.items() if pk.startswith("EST#")}
+    return {pk.removeprefix("EST#est#"): r["state"]["S"] for (pk, sk), r in path.table.rows.items() if sk == "EST"}
 
 
 def _unmatched(capsys):
@@ -270,6 +270,11 @@ def _usd_1h(one_hour, written=300):
             + one_hour * RATE_1H + 100 * RATES["output"]) / 1e6
 
 
+def _calls(path):
+    """The calls to the table but the count of what passes (test_stopped_replies.py)."""
+    return [c for c in path.mod.ddb.calls if c != "seen"]
+
+
 @pytest.fixture
 def path_1h(path):
     path.table.put(dl._grid_row(OPUS, {"in_region": {"standard": {"default": {**RATES, "cache_write_1h": RATE_1H}}}}))
@@ -281,14 +286,14 @@ def path_1h(path):
 def test_a_cache_write_is_charged_at_the_rate_of_its_lifetime(path_1h, capsys, caplog, form, one_hour):
     path = path_1h
     _admit(path, _request(MESSAGES, stream=form != "whole"))
-    calls = len(path.mod.ddb.calls)
+    calls = len(_calls(path))
     if form == "whole":
         _pass_on(path, [_whole(MESSAGES, {"id": "x", "usage": {**USAGE[MESSAGES], **_lifetimes(one_hour)}})])
     else:
         _pass_on(path, _batches(MESSAGES, _written_stream(one_hour), 2 if form == "a stream in batches" else 4))
     # the table is written only for a one-hour count that would be lost by the end
     noted = form == "a stream in batches" and one_hour > 0
-    assert path.mod.ddb.calls[calls:] == (["update_item"] if noted else [])
+    assert _calls(path)[calls:] == (["update_item"] if noted else [])
     assert "not noted" not in caplog.text
     path.queue.run()
 
@@ -344,7 +349,7 @@ def test_a_one_hour_count_without_a_row_to_keep_it_on_writes_none(path_1h):
     path = path_1h
     _pass_on(path, _batches(MESSAGES, _written_stream(300), 2)[:1])
     _pass_on(path, _batches(MESSAGES, _written_stream(300), 2)[:1], request_id=None)
-    assert _estimates(path) == {} and path.mod.ddb.calls == ["update_item"]
+    assert _estimates(path) == {} and _calls(path) == ["update_item"]
 
 
 @pytest.mark.parametrize("start", [
@@ -357,7 +362,7 @@ def test_a_one_hour_count_without_a_row_to_keep_it_on_writes_none(path_1h):
 def test_a_start_without_a_readable_one_hour_count_writes_nothing(path_1h, start):
     path = path_1h
     _pass_on(path, _batches(MESSAGES, [start]))
-    assert path.mod.ddb.calls == [] and path.queue.held == []
+    assert _calls(path) == [] and path.queue.held == []
 
 
 def test_a_one_batch_stream_whose_end_cannot_be_read_is_counted_as_such(path_1h, capsys):
@@ -458,18 +463,6 @@ def test_a_streams_end_without_readable_usage_is_counted(path, capsys, lane, end
 def test_a_200_that_cannot_be_read_is_counted(path, capsys, body):
     _pass_on(path, [_whole(CHAT, body)])
     assert [line["reason"] for line in _unmatched(capsys)] == ["no_usage"]
-
-
-def test_a_reply_cut_before_its_end_is_left_to_the_sweeper(path, capsys):
-    for lane in MODELS:
-        events = _stream(lane)
-        cut = next(i for i, e in enumerate(events) if e in [
-            x for x in events if isinstance(x, dict) and (x.get("choices") == [] or x.get("type") in (
-                "response.completed", "message_delta"))])
-        _admit(path, _request(lane), lane)
-        _pass_on(path, _batches(lane, events[:cut]), lane)
-    assert path.queue.held == [] and _unmatched(capsys) == []
-    assert set(_estimates(path).values()) == {"OPEN"}
 
 
 @pytest.mark.parametrize("event", [

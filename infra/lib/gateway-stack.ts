@@ -277,6 +277,7 @@ export class GatewayStack extends cdk.Stack {
         // resolves rates from the DynamoDB catalog through the same resolver as
         // the settle path; no bundled price snapshot (single-source design D6).
         fs.copyFileSync(path.join(v2Dir, 'index.py'), path.join(stagingDir, 'index.py'));
+        fs.copyFileSync(path.join(v2Dir, 'seen.py'), path.join(stagingDir, 'seen.py'));
         fs.copyFileSync(capsPath, path.join(stagingDir, 'model-capabilities.json'));
         // The one rule that says which capability list is served (the packaged
         // file above, or the model refresher's row of the metering table).
@@ -292,8 +293,10 @@ export class GatewayStack extends cdk.Stack {
         handler: 'index.lambda_handler',
         code: interceptorCode,
         // For a request: each of its calls has a shorter limit of its own. A
-        // reply waits at most HAND_OVER_S for the one call made for it (both in
-        // gateway/metering-interceptor/index.py).
+        // batch of a reply waits at most NOTE_S for the write of what it shows.
+        // The last, and the first of a Messages reply with one-hour cache
+        // writes, make a second call at the same time and wait at most
+        // HAND_OVER_S (both in gateway/metering-interceptor/index.py).
         timeout: cdk.Duration.seconds(10),
         memorySize: 256,
         environment: {

@@ -17,12 +17,14 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from botocore.exceptions import ClientError
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -120,6 +122,39 @@ class FakeDdb:
         else:
             raise AssertionError(f"FakeDdb was not taught the update: {expr}")
 
+    def update_item(self, TableName, Key, UpdateExpression, ExpressionAttributeNames, ExpressionAttributeValues,
+                    ConditionExpression=None):
+        """The plain updates: the row of what a reply has shown, and the
+        one-hour cache writes kept on its estimate."""
+        self.calls.append("seen" if Key["sk"] == {"S": "SEEN"} else "update_item")
+        if self.fail:
+            raise RuntimeError("store down")
+        assert TableName == "metering"
+        if Key["sk"] == {"S": "EST"}:
+            assert ExpressionAttributeNames == {"#s": "state"}
+            if not self._holds(ConditionExpression, self.items.get(self._k(Key)), ExpressionAttributeValues):
+                raise RuntimeError("ConditionalCheckFailed")
+            self._apply(Key, UpdateExpression, ExpressionAttributeValues)
+            return
+        assert Key["sk"] == {"S": "SEEN"}
+        vals, item = ExpressionAttributeValues, self.items.get(self._k(Key))
+        holds = {
+            None: True,
+            "attribute_exists(pk)": item is not None,
+            "attribute_not_exists(last_event) OR last_event < :n":
+                "last_event" not in (item or {}) or int(item["last_event"]["N"]) < int(vals.get(":n", {"N": "0"})["N"]),
+        }[ConditionExpression]
+        if not holds:
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException", "Message": "no"}}, "UpdateItem")
+        item = self.items.setdefault(self._k(Key), dict(Key))
+        add, sets = re.fullmatch(r"(?:ADD (.*) )?SET (.*)", UpdateExpression).groups()
+        for clause in add.split(", ") if add else []:
+            name, ref = clause.split(" ")
+            item[name] = {"N": str(int(item.get(name, {"N": "0"})["N"]) + int(vals[ref]["N"]))}
+        for clause in sets.split(", "):
+            name, ref = clause.split(" = ")
+            item[ExpressionAttributeNames.get(name, name)] = vals[ref]
+
     def transact_write_items(self, TransactItems):
         self.calls.append("transact_write_items")
         if self.fail:
@@ -148,16 +183,6 @@ class FakeDdb:
             else:
                 self._apply(spec["Key"], spec["UpdateExpression"], spec.get("ExpressionAttributeValues", {}))
         return {}
-
-    def update_item(self, TableName, Key, UpdateExpression, ConditionExpression, ExpressionAttributeNames,
-                    ExpressionAttributeValues):
-        self.calls.append("update_item")
-        if self.fail:
-            raise RuntimeError("store down")
-        assert (TableName, ExpressionAttributeNames) == ("metering", {"#s": "state"})
-        if not self._holds(ConditionExpression, self.items.get(self._k(Key)), ExpressionAttributeValues):
-            raise RuntimeError("ConditionalCheckFailed")
-        self._apply(Key, UpdateExpression, ExpressionAttributeValues)
 
 
 # ── module load with env + stubs ────────────────────────────────────────────
@@ -1066,7 +1091,7 @@ class _SweeperTable:
 
 def _sweep(ddb, at):
     """One run of the sweeper function as it is (refund, as the stack deploys it), at time `at`."""
-    env = {"TABLE": "metering", "MAX_STREAM_SECONDS": "900", "SWEEPER_MODE": "refund"}
+    env = {"TABLE": "metering", "MAX_STREAM_SECONDS": "900", "SWEEPER_MODE": "refund", "DEBIT_FUNCTION": ""}
     spec = importlib.util.spec_from_file_location("sweeper_for_interceptor", HERE.parent / "sweeper" / "index.py")
     sweeper = importlib.util.module_from_spec(spec)
     with mock.patch.dict(os.environ, env), mock.patch("boto3.client", return_value=mock.MagicMock()):

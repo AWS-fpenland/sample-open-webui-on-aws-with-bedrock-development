@@ -91,7 +91,8 @@ the secret cost more than the calls.
 - a DynamoDB on-demand table with streams and global secondary indexes;
 - EventBridge, Lambda, SQS DLQ, Scheduler/Rules, SNS, and CloudWatch resources
   (the interceptor runs for each request, and again for every three events of a
-  streamed reply; the debit function runs once for each reply);
+  streamed reply, with one small table write each time; the debit function runs
+  once for each reply);
 - a separate private-S3/CloudFront console and an HTTP API;
 - hourly canaries, daily pricing refresh, and nightly reconciliation (the
   capture and the served canary call models: each sends one request an hour on each of

@@ -4,16 +4,29 @@
 Metering sweeper Lambda — resolves orphaned admission estimates.
 
 Runs on a schedule (every 5 minutes). Any interceptor estimate still OPEN
-after MAX_STREAM_SECONDS (default 900 = 15 min) is closed here: the request
+after MAX_STREAM_SECONDS (default 900 = 15 min) is resolved here: the request
 was refused by the provider, the reply was cut before the end that carries its
 usage (a reader who stopped it, a lost connection), or its usage could not be
 handed over or matched (docs/METERING.md, "Replies that are not matched").
 
-Default resolution: REFUND — subtract the estimate from the counter and mark
-the estimate REFUNDED (design §4.2: a reply whose usage was not seen must not
-permanently consume quota; the refunded volume measures such replies). Strict mode (SWEEPER_MODE=settle) converts the estimate to a
-settled ledger row instead — spend-conservative deployments over-charge
-rather than under-count.
+An estimate with a SEEN row beside it had a reply that began: the interceptor
+writes there, batch by batch, what the reply has shown (docs/METERING.md, "What
+a stopped reply costs"). Such an estimate is not closed here. While the row was
+written less than MAX_STREAM_SECONDS ago the reply may still be running and the
+estimate is left open. After that its counts are handed to the debit function,
+which charges them and closes the estimate in one transaction, so handing them
+over twice charges once. The counts are the provider's own when the row holds
+them (the reply ended and its debit did not succeed), otherwise those of the
+text that passed. An estimate still OPEN HAND_OVER_SECONDS after the first
+hand-over (`handed_at` in the row), with a debit function that fails every
+time, is resolved as the ones below.
+
+Any other estimate has no reply to charge. Default resolution: REFUND —
+subtract the estimate from the counter and mark the estimate REFUNDED (design
+§4.2: a reply whose usage was not seen must not permanently consume quota; the
+refunded volume measures such replies). Strict mode (SWEEPER_MODE=settle)
+converts the estimate to a settled ledger row instead — spend-conservative
+deployments over-charge rather than under-count.
 
 The scan uses the ESTIMATES GSI (state = OPEN) and is fine at sample scale;
 the OPEN set is bounded by max-stream-duration × request rate.
@@ -41,17 +54,29 @@ import os
 import time
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
 
+# As the interceptor counts (gateway/metering-interceptor/seen.py).
+UNITS_PER_TOKEN = 30
+
 TABLE = os.environ["TABLE"]
 MAX_STREAM_SECONDS = int(os.environ.get("MAX_STREAM_SECONDS", "900"))
 MODE = os.environ.get("SWEEPER_MODE", "refund")  # refund | settle
+DEBIT_FUNCTION = os.environ.get("DEBIT_FUNCTION", "")
+# The rate the input of a stopped reply is charged at on the two lanes that do
+# not say, before a reply ends, how much of it was read from a cache:
+# cache_read (never above the provider's price) | input.
+STOPPED_INPUT_RATE = os.environ.get("STOPPED_INPUT_RATE", "cache_read")
+# How long the counts of one reply are handed over, at every run, before
+# SWEEPER_MODE decides.
+HAND_OVER_SECONDS = 3600
 
 ddb = boto3.client("dynamodb")
 cw = boto3.client("cloudwatch")
+debit = boto3.client("lambda") if DEBIT_FUNCTION else None
 
 
 def _metric(name: str, value: float, unit: str = "Count"):
@@ -69,10 +94,66 @@ SWEPT = "swept"  # closed by this function
 SETTLED = "settled"  # no longer OPEN: a settlement or a reset closed it first
 CONFLICT = "conflict"  # another write held one of its rows: still OPEN, for the next run
 FAILED = "failed"  # cancelled for a cause that is neither: still OPEN, and the run fails at its end
+RUNNING = "running"  # its reply was seen a short time ago: left OPEN
+HANDED = "handed_over"  # its reply's counts are with the debit function, which closes it
 
 
 class EstimatesNotClosed(RuntimeError):
     """Raised at the end of a run that met estimates it could not close."""
+
+
+def _number(row: dict, name: str) -> int:
+    return int(float(row.get(name, {}).get("N", "0")))
+
+
+def _seen_usage(est: dict, row: dict) -> dict:
+    """The debit's event for a reply by its SEEN row."""
+    usage = {"request_id": est["pk"]["S"].removeprefix("EST#est#"), "ts": _number(row, "seen_at")}
+    names = ["input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens"]
+    if "cache_write_1h_tokens" in row:
+        names.append("cache_write_1h_tokens")
+    if "output_tokens" in row:  # the provider's report, of the reply's end
+        return {**usage, **{n: _number(row, n) for n in names}}
+    usage["partial"] = True
+    usage["output_tokens"] = max(_number(row, "texts"), _number(row, "units") // UNITS_PER_TOKEN)
+    if "input_tokens" in row:  # the provider's report, of the reply's start
+        return {**usage, **{n: _number(row, n) for n in names if n != "output_tokens"}}
+    least = _number(est, "least_input")
+    if STOPPED_INPUT_RATE != "input":
+        usage["input_at"] = "cache_read"
+    return {**usage, "input_tokens": least, "cached_tokens": 0, "cache_write_tokens": 0}
+
+
+def _by_reply(est: dict, now: int) -> str | None:
+    """RUNNING, HANDED or FAILED for an estimate whose reply began; None for
+    one that SWEEPER_MODE decides."""
+    if debit is None:
+        return None
+    key = est["pk"]["S"]
+    row = ddb.get_item(TableName=TABLE, Key={"pk": {"S": key}, "sk": {"S": "SEEN"}}, ConsistentRead=True).get("Item")
+    if not row or ("failed" in row and "output_tokens" not in row):
+        return None
+    since = now - _number(row, "seen_at")
+    if since < MAX_STREAM_SECONDS:
+        return RUNNING
+    if "handed_at" not in row:
+        # before the hand-over: one that fails every time ends all the same
+        ddb.update_item(TableName=TABLE, Key={"pk": {"S": key}, "sk": {"S": "SEEN"}},
+                        UpdateExpression="SET handed_at = :now", ExpressionAttributeValues={":now": {"N": str(now)}})
+    elif now - _number(row, "handed_at") >= HAND_OVER_SECONDS:
+        log.error(f"estimate {key} is still OPEN after its reply's counts were handed over for "
+                  f"{HAND_OVER_SECONDS} s; resolved by SWEEPER_MODE")
+        return None
+    try:
+        answer = debit.invoke(FunctionName=DEBIT_FUNCTION, InvocationType="Event",
+                              Payload=json.dumps({"gateway_usage": _seen_usage(est, row)}).encode())
+        if answer.get("StatusCode") == 202:
+            return HANDED
+        cause = f"status {answer.get('StatusCode')}"
+    except (BotoCoreError, ClientError) as e:
+        cause = e.__class__.__name__
+    log.error(f"estimate {key}: its reply's counts were not handed to the debit function ({cause}); it stays OPEN")
+    return FAILED
 
 
 def _resolve(est: dict, now: int) -> tuple[str, float, list[str]]:
@@ -191,13 +272,15 @@ def _resolve(est: dict, now: int) -> tuple[str, float, list[str]]:
         return FAILED, 0.0, codes
 
 
-def _report(resolved: int, resolved_usd: float, settled: int, conflicts: int, failed: int, complete: bool):
+def _report(resolved: int, resolved_usd: float, settled: int, conflicts: int, failed: int, running: int,
+            handed: int, complete: bool):
     """The metrics and the summary line of one run, once. complete is false
     for a run that an error ended before its last page."""
     if resolved:
         _metric("SweptEstimates", resolved)
         _metric("SweptEstimateUSD", resolved_usd, "None")
     log.info(json.dumps({"resolved": resolved, "usd": round(resolved_usd, 6), "mode": MODE,
+                         "running": running, "handed_over": handed,
                          "settled_concurrently": settled, "conflicts": conflicts, "failed": failed,
                          "complete": complete}))
 
@@ -205,7 +288,7 @@ def _report(resolved: int, resolved_usd: float, settled: int, conflicts: int, fa
 def handler(event, context):
     now = int(time.time())
     cutoff = now - MAX_STREAM_SECONDS
-    resolved, resolved_usd, settled, conflicts, failed = 0, 0.0, 0, 0, 0
+    resolved, resolved_usd, settled, conflicts, failed, running, handed = 0, 0.0, 0, 0, 0, 0, 0
     first_failed = ""
     complete = False
     kwargs = {
@@ -220,7 +303,9 @@ def handler(event, context):
         while True:
             page = ddb.query(**kwargs)
             for est in page.get("Items", []):
-                outcome, usd, codes = _resolve(est, now)
+                outcome, usd, codes = _by_reply(est, now), 0.0, ["not handed over"]
+                if outcome is None:
+                    outcome, usd, codes = _resolve(est, now)
                 if outcome == SWEPT:
                     resolved += 1
                     resolved_usd += usd
@@ -228,6 +313,10 @@ def handler(event, context):
                     settled += 1
                 elif outcome == CONFLICT:
                     conflicts += 1
+                elif outcome == RUNNING:
+                    running += 1
+                elif outcome == HANDED:
+                    handed += 1
                 else:
                     failed += 1
                     if failed == 1:
@@ -240,7 +329,7 @@ def handler(event, context):
     finally:
         # Also on the way out with an error (a read or a write the store or
         # the role refused): what this run closed is closed, and is reported.
-        _report(resolved, resolved_usd, settled, conflicts, failed, complete)
+        _report(resolved, resolved_usd, settled, conflicts, failed, running, handed, complete)
     if failed:
         # The run did all it could and still fails: an estimate that cannot be
         # closed holds its amount on a user's counter until it expires.

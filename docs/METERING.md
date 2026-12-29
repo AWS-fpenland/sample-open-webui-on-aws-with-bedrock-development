@@ -50,8 +50,9 @@ Do **not** treat it as:
   differ or one body is sent again and again);
 - mid-stream cutoff;
 - guaranteed capture for every model/API/upstream release;
-- a charge for a reply that was cut before its end
-  ([Known limits](#known-limits));
+- the provider's own count for a reply that was stopped before its end: such a
+  reply is charged from the text that had passed
+  ([What a stopped reply costs](#what-a-stopped-reply-costs));
 - exact deployment-scoped invoice reconciliation; or
 - a reason to call the sample production-ready.
 
@@ -170,8 +171,10 @@ each further try. In OBSERVE mode a request that ENFORCE would refuse at the wri
 written with a second transaction. The price rows are a third read once per model and container every five
 minutes. A transactional write costs twice the write units of a plain one, and
 a strongly consistent read twice the read units. The reply adds one
-asynchronous invocation of the debit function and no DynamoDB call of the
-interceptor's.
+asynchronous invocation of the debit function and, for a stream, one plain
+write for each batch of up to three events
+([What a stopped reply costs](#what-a-stopped-reply-costs)). A reply that is
+not streamed adds one such write.
 
 In ENFORCE mode, a quota or rate deny returns HTTP 429 with an OpenAI-shaped
 JSON error. The live block canary verifies the transport-level Chat Completions response. This
@@ -404,7 +407,7 @@ from those two moments and from nothing else:
 
 | Part of the charge | Where it comes from |
 |---|---|
-| The token counts | The `usage` the provider wrote at the end of the reply, read by the interceptor as the reply passes; for a Messages stream, also the one-hour cache writes named at its start |
+| The token counts | The `usage` the provider wrote at the end of the reply, read by the interceptor as the reply passes; for a Messages stream, also the one-hour cache writes named at its start. For a stream that never reached its end, a count of the text that had passed ([below](#what-a-stopped-reply-costs)) |
 | The model, its routing, the lane | The admitted request, stored on its estimate |
 | The person, their groups, the billing group | The verified access token of the admitted request, stored on the same estimate |
 | The rates | The pricing catalog, or the operator's override, when the reply is settled |
@@ -425,8 +428,8 @@ charged for the calls that follow. A person cannot set or change the token
 counts, the model, the routing, the rates, the tier or the user of a charge.
 Nothing the browser or the application sends after the reply reaches the
 settlement: not the stored message, not a call to Open WebUI's API, not the
-filter's event (below). A person can stop a reply before its end; what that
-costs is the operator's setting ([Known limits](#known-limits)).
+filter's event (below). A person can stop a reply before its end, and is then
+charged for what had passed ([What a stopped reply costs](#what-a-stopped-reply-costs)).
 
 ### How the reply is read
 
@@ -455,15 +458,25 @@ writes live one hour. The stream reports it at its start, in `message_start`,
 and the end has only the sum of all writes. When the count is above zero and
 the end is not in the same batch, the interceptor writes it on the request's
 open estimate (`cache_write_1h_tokens`), where the debit function reads it.
-That is one table write, which the first batch waits for, at most 1 second. No
-other reply causes one. If it fails or takes longer, the interceptor logs a line
+That is a second table write beside the one for the text of the batch
+([What a stopped reply costs](#what-a-stopped-reply-costs)), and the first batch
+waits for it, at most 1 second. If it fails or takes longer, the interceptor logs a line
 that ends `were not noted`. The reply's writes are then all priced as
 five-minute ones, unless a slow write still lands before the reply is settled.
 
 A Responses reply has to be the answer to its own request for this to work. The
 interceptor therefore takes the field `background` out of each request on that
-lane, in both modes: the client gets the finished reply, or its stream, and not
-an id to ask for it later.
+lane that it meters, in both modes: the client gets the finished reply, or its
+stream, and not an id to ask for it later. A request that is forwarded as it came
+keeps the field. That is, in OBSERVE mode, one that ENFORCE would refuse for
+another cause than a limit (no verified subject, a body that cannot be read) and,
+in either mode, one let through when the quota read failed. It has no estimate,
+so nothing is charged for it with or without the field.
+
+A client may ask for a compressed reply. With `Accept-Encoding` set to `gzip`,
+`br` or both, the gateway handed the interceptor plain text on every lane, for
+streams and whole replies (18 requests, December 2026), and the client got plain
+text too. The interceptor leaves the header as it is.
 
 **What it does to a stream.** The gateway hands the interceptor a streamed
 reply in batches of up to three events (`MaxEventsPerInvocation` in
@@ -480,7 +493,9 @@ figure, at the client:
 
 So with batches of 3 the first event came less than 0.1 second later on Chat
 Completions and about 0.2 seconds later on Messages, where the first event is
-`message_start` and not yet text.
+`message_start` and not yet text. These figures are from before a batch waited
+for a table write; [What a stopped reply costs](#what-a-stopped-reply-costs) has
+what the write adds.
 
 ### What the filter in Open WebUI does
 
@@ -573,15 +588,19 @@ Nothing is recomputed. Ledger rows written by an earlier version stay as they
 are; the oldest have no `tokens_cache_write` and no cache rate, and their
 `tokens_cached` was charged at the `input` rate.
 
-Not measured on a deployment:
+Measured in December 2026:
 
-- where `cache_write_tokens` sits in the usage of Chat Completions on the
-  endpoint. The interceptor reads it from the details map, which is where the
-  Responses API documents it;
-- whether GPT-5.4 and GPT-5.5 report `cached_tokens` above zero through the
-  gateway; and
-- whether the open-weight models of the Chat Completions lane report cached
-  tokens at all.
+- GPT-5.4 and GPT-5.5 report `cached_tokens` on Responses through the gateway:
+  10,513 of 10,515 input tokens when a prompt was sent a second time.
+- Of the open-weight models on Chat Completions, `openai.gpt-oss-20b` reported
+  cached tokens on some repeated prompts and none on others. Its rows in the
+  price list have no cache-read rate, so they are charged as input.
+- `cache_write_tokens` of a Chat Completions usage sits in
+  `prompt_tokens_details`, where the interceptor reads it. That is from GPT-5.4
+  called at the endpoint's own `/openai/v1` path: through the gateway, GPT-5.4
+  and GPT-5.5 answer Chat Completions with 400, since the endpoint does not serve
+  them on the route the gateway uses. The count was 0, so a write above zero is
+  still not measured on this lane.
 
 A model that reports no cache count is charged its whole input at
 the `input` rate.
@@ -608,7 +627,8 @@ that finds no open estimate for any other reason is counted in
 made for another estimate, so requests of one user that run together cannot
 take each other's.
 
-The ledger row's `idem` is `req#<request id>`, its `source` `GATEWAY`. It has
+The ledger row's `idem` is `req#<request id>`, its `source` `GATEWAY`, or
+`GATEWAY_PARTIAL` for [a stopped reply](#what-a-stopped-reply-costs). It has
 no chat, message or workspace-model id: the gateway does not see them. A chat
 through a workspace model or a router model is on the ledger under the model
 the gateway was asked for. Rows of an earlier version keep the
@@ -634,12 +654,133 @@ was under way at the reset is not charged: its estimate is closed, and its
 usage is counted in `UnmatchedReplies`
 ([Counter reset](#counter-reset)).
 
+### What a stopped reply costs
+
+A reader who stops a reply, or a connection that is lost, ends the stream before
+the provider reports its usage. The user is then charged for what had passed:
+the text the gateway had received from the model, and the request's input. The
+charge is never more than the request's estimate, and is meant to stay below
+what the provider bills for the same text. A request whose estimate was 0 USD,
+because its model had no price when it was admitted, stays free when it is
+stopped.
+
+**How it is counted.** The interceptor counts the text of each batch as it
+passes and adds the count to a row beside the estimate (`SEEN`). The row holds
+counts and times, never text. A sweeper run that finds the estimate open and the
+row at least 15 minutes old hands the counts to the debit function, which writes
+the charge and closes the estimate in one transaction. The ledger row's `source`
+is `GATEWAY_PARTIAL`.
+
+| Part | Messages | Chat Completions, Responses |
+|---|---|---|
+| Input | The provider's own count, which a Messages stream reports at its start, cache reads and writes included | A count of the text in the request. Images, files, and the names and parameters of tools are not in it |
+| Rate of the input | Each part at its own rate | The model's `cache_read` rate, or its `input` rate where it has none (below) |
+| Output | A count of the text, thinking, and tool arguments that passed | The same |
+
+A token is counted for every six characters, or for every 3.3 of Chinese,
+Japanese, or Korean; the letters 6 to 20 of a long word are left out. An event
+with text in it is one token at least.
+
+For example, a reader stopped a GPT-5.4 reply on Responses after 32 events with
+text. The text counted as 71 tokens and the short prompt as 10. At 16.50 USD a
+million output tokens and 0.275 USD a million cached ones, the charge was
+0.00117 USD. The estimate it replaced, for the longest reply the request
+allowed, was 0.04136 USD.
+
+**Measured in December 2026.** On complete replies this count can be compared
+with the provider's. It was never above it, in 1,257 replies taken from the endpoint
+directly and, through a gateway, 118 outputs and 160 inputs:
+
+| Counted, as a share of the provider's count | Median of the direct replies |
+|---|---:|
+| Output, English text | 0.68 |
+| Output, tool calls | 0.57 |
+| Output, code | 0.53 |
+| Output, Chinese text | 0.40 |
+| Output, JSON | 0.30 |
+| Highest output of all | 0.77 |
+| Highest input of all | 0.91 |
+
+So the output of a stopped reply costs about a third less than at the provider's
+count for English text, and half or less of it for JSON and Chinese. That is the
+price of a rule that is meant never to charge too much.
+
+Some of what the provider counts is not counted here at all: reasoning that the
+model does not show (GPT-5.5 reported 20 such tokens in a reply of 27) or shows
+only as a summary on Responses, the names of the tools it calls, and what it
+wrote after the gateway stopped reading. In the other direction, the gateway was
+up to five events ahead of the reader at the stop, and those are charged.
+
+A Responses request with `truncation` set to `auto` can lose part of a prompt
+that is longer than the model's context. The count is of the whole prompt then;
+the estimate is the bound.
+
+**The rate of the input.** On Chat Completions and Responses the provider says
+only at the end how much of the input came from its cache. The variable
+`STOPPED_INPUT_RATE` of the sweeper function, set in `infra/lib/metering-stack.ts`,
+decides; there is no `deploy.sh` flag for it:
+
+| Value | What it does | Where it is wrong |
+|---|---|---|
+| `cache_read` (deployed default) | Charges the counted input at the cache-read rate | Undercharges input that was not cached. For GPT-5.4 and GPT-5.5 the rate is a tenth of the input rate, so up to nine tenths of that input's price is not charged |
+| `input` | Charges it at the input rate | Overcharges input that was cached, for those models up to ten times its price |
+
+The default follows from how a chat works: each turn sends the earlier ones
+again, and a repeated input is nearly all cached. GPT-5.4 and GPT-5.5 reported
+10,513 of 10,515 input tokens as cached when a prompt was sent a second time. A
+model without a cache-read rate is charged at its input rate under either value,
+as its complete replies are. A Messages reply is not affected.
+
+**When it is charged.** 15 to 20 minutes after the last batch: the row has to be
+15 minutes old, and the sweeper runs every 5. Until then the estimate stays on
+the user's counter. A reply that is still running keeps its estimate open for as
+long as batches come, those that only keep the connection alive included. If the
+debit function fails each time, the sweeper hands the counts over at every run
+for an hour from the first; `SWEEPER_MODE` then closes the estimate, 75 to 80
+minutes after the last batch. A sweeper that did not run for a while starts its
+hour when it runs again.
+
+**What is not charged this way.**
+
+- *A request the provider refused, or a reply it ended with an error.* It has no
+  such row or a row marked `failed`, and `SWEEPER_MODE` decides
+  ([Orphaned estimates](#orphaned-estimates-and-direct-callers)).
+- *A stream stopped before the model's first output.* The same. On Responses the
+  events `response.created` and `response.in_progress` come before that.
+- *A reply that is not streamed.* The gateway fetches it whole, so a client that
+  leaves early is charged the full usage the provider reported (three of three
+  requests, one on each lane).
+
+A stream that ends by itself and reports no usage is charged by its text too.
+
+**What the counting costs.** Each batch waits for its write: 6 ms at the median,
+at most 14 ms for nine in ten, 155 ms at most in 2,452 writes. Medians of eight
+streams each, at the client; the replies differ in length, and so more than the
+writes do:
+
+| Lane | First event, without → with | End of the reply, without → with |
+|---|---:|---:|
+| Chat Completions | 637 → 645 ms | 3.9 → 3.8 s |
+| Responses | 357 → 375 ms | 3.9 → 4.3 s |
+| Messages | 506 → 520 ms | 3.3 → 3.5 s |
+
+A write is tried once and waited for at most 250 ms. After two failures in a row
+the container writes none for 10 seconds, so a table that is slow or down costs a
+long reply two such waits in every 10 seconds. The write of the reported usage,
+or of the error that ended the reply, is tried all the same. Text that is not counted then is not charged if the reply is
+stopped.
+
+**A batch handed over twice.** A Responses event has a sequence number, and a
+batch that comes again adds nothing. The events of the other two lanes have
+nothing to tell a second delivery by, and would be counted twice. No batch came
+twice in 3,100, with up to 12 streams at once. The estimate is the bound.
+
 ### Replies that are not matched
 
 `UnmatchedReplies` (namespace `Metering`, no dimensions) counts replies whose
 usage charged nothing. The alarm `…-unmatched-replies` notifies the alerts
-topic at the first one in 15 minutes, because by default such a reply is free
-to its user. The dashboard shows the count as "Replies not charged by their
+topic at the first one in 15 minutes, because such a reply is charged late, by
+its text only, or not at all. The dashboard shows the count as "Replies not charged by their
 usage". It is normally 0.
 
 The cause is in one of two logs. The interceptor's
@@ -647,9 +788,9 @@ The cause is in one of two logs. The interceptor's
 
 | `reason` | What happened | What to do |
 |---|---|---|
-| `no_usage` | The reply ended without counts the interceptor can read | See which `lane` it is. A provider that changed the shape of its usage shows here for every reply of the lane. The exception is a Chat Completions stream that ends with no usage chunk at all: no line is written, the count that rises is `SweptEstimates`, and the capture canary reports Failure |
+| `no_usage` | The reply ended without counts the interceptor can read | See which `lane` it is. A provider that changed the shape of its usage shows here for every reply of the lane. The exception is a Chat Completions stream that ends with no usage chunk at all: no line is written, it is charged by its text ([above](#what-a-stopped-reply-costs)), and the capture canary reports Failure |
 | `no_request_id` | The gateway handed over no request id with the reply | The join is gone for every reply until the interceptor is changed; the line has the counts |
-| `not_queued` | The debit function could not be invoked within a second, or refused the invocation | Read the warning before it. The line holds the hand-over under `gateway_usage`; send it again (below) while the estimate is open |
+| `not_queued` | The debit function could not be invoked within a second, or refused the invocation | Read the warning before it. The sweeper sends the same counts again from the reply's row, 15 to 20 minutes later. If the log also says `what the reply has shown was not written`, the row may lack them: send the line's hand-over, under `gateway_usage`, again (below) while the estimate is open |
 | `failed` | An error in the interceptor's own code | The line and the log around it have the error's class |
 
 The debit function's log (`…-metering-debit`) has `usage of request <id>
@@ -658,16 +799,16 @@ settles nothing: its estimate is <state>`:
 | State | What happened |
 |---|---|
 | `none` | No estimate was written under that id: the request was forwarded in OBSERVE or within the store-degradation grace without one, or the id of the reply is not the id of the request |
-| `REFUNDED`, `SETTLED_AT_ESTIMATE` | The sweeper closed it first: the reply took longer than 15 minutes, or the hand-over waited that long |
+| `REFUNDED`, `SETTLED_AT_ESTIMATE` | The sweeper closed it first. Either the reply had no row of what it showed, or one marked `failed`, and took longer than 15 minutes (or its hand-over waited that long); or the debit had failed for the whole hour in which the sweeper sent its counts |
 | `RESET` | The user's counter was reset while the reply was under way |
-| `SETTLED` | It was settled before, on other counts |
+| `SETTLED` | It was settled before, on other counts. One case is a stream that paused for more than 15 minutes, was charged by its text, and then ended |
 
 **When many replies are `none` or `no_request_id` at once**, the id no longer
 joins the two calls. That the gateway gives one request the same id at both
 calls is measured (35 of 35 requests, 152 batches of streamed events, one
 Region, December 2026) and is not promised by the service's documentation; the
 alarm is there for the day it changes. Until the interceptor is
-changed, replies are charged by the sweeper alone, so decide on
+changed, no reply is charged by its usage and the sweeper closes the estimates, so decide on
 its mode ([below](#orphaned-estimates-and-direct-callers)).
 
 To send a `not_queued` line's hand-over again, take the object under
@@ -681,9 +822,10 @@ aws lambda invoke --function-name <prefix>open-webui-metering-debit \
   /dev/null
 ```
 
-It settles only while the estimate is open, which is until the first sweeper
-run after it is 15 minutes old. Later it charges nothing, and there is no
-command that adds the charge afterwards.
+It settles only while the estimate is open: until the first sweeper run after it
+is 15 minutes old, or 15 minutes after the reply's last batch where the row
+holds counts. Later it charges nothing, and there is no command that adds the
+charge afterwards.
 
 ## Orphaned estimates and direct callers
 
@@ -693,12 +835,16 @@ estimate is left open when its request got no reply that ends with a usage: the
 provider refused or failed it, the reply was cut before its end, or it
 [was not matched](#replies-that-are-not-matched).
 
-A five-minute sweeper looks for OPEN estimates older than 15 minutes:
+A five-minute sweeper looks for OPEN estimates older than 15 minutes. One whose
+reply had begun is charged for what had passed, or, where the reply's row holds
+the usage the provider reported, by that usage
+([What a stopped reply costs](#what-a-stopped-reply-costs)). `SWEEPER_MODE`
+decides for all others:
 
 - **`refund` (deployed default):** close as REFUNDED and subtract the estimate;
 - **`settle`:** close at the estimate and create an estimate-based ledger row.
 
-The mode is the function's variable `SWEEPER_MODE`, set in
+It is a variable of the function, set in
 `infra/lib/metering-stack.ts`; there is no `deploy.sh` flag for it.
 `settle` charges the estimate for every such request, those the
 provider refused included.
@@ -718,7 +864,8 @@ close. It writes an error to its log with the estimate's key and the codes of
 the cancellation's reasons, leaves the estimate OPEN, and goes on: the
 estimates behind it, of every user, are closed in the same run. When the pages
 are finished and `SweptEstimates`, `SweptEstimateUSD` and the summary line
-(with the count as `failed`) are out, the run fails, naming the count, the
+(with the count as `failed`, and those left for a reply that may still be running or
+handed to the debit function as `running` and `handed_over`) are out, the run fails, naming the count, the
 first such estimate and its reasons. Such an estimate stays OPEN, on its
 user's counter, and fails every run for as long as its cause lasts: one run
 where the reason was a throttled write; where the cause is in the rows
@@ -1153,7 +1300,7 @@ until its manifest is cleaned up.
 | A request that asks for a service tier other than standard (`service_tier`) | A body the interceptor can read is forwarded asking for standard in both modes, logged and counted on `TierRewrites`; with the module on the gateway's role also denies inference that names another tier | That a call is priced at another tier's rate, or that an alarm watches the count |
 | Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text (an MCP request: decided as `path`, [above](#a-path-outside-the-metered-lanes)); OBSERVE forwards and logs the decision. An error while making the model list is answered 500 in both modes and never forwarded | That the cause is visible to the caller; it is in the function's log |
 | Pricing read or metric failure on the admission path | Logs/signals and preserves chat, in both modes: a failed price read estimates the request at $0 | Complete accounting for the affected request |
-| The interceptor cannot read a reply's usage or hand it over | The reply reaches its reader unchanged; `UnmatchedReplies` counts it, the alarm `…-unmatched-replies` notifies, and the sweeper closes the estimate ([what to read](#replies-that-are-not-matched)) | That the reply is charged: by default it is not |
+| The interceptor cannot read a reply's usage or hand it over | The reply reaches its reader unchanged; `UnmatchedReplies` counts it, the alarm `…-unmatched-replies` notifies, and the sweeper has it charged from what the interceptor had counted ([what to read](#replies-that-are-not-matched)) | That the reply is charged in full: with no usage read it is charged by its text, and with nothing counted it is by default not charged |
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |
 | Block canary | Real Cognito auth (the canary client's `ADMIN_USER_PASSWORD_AUTH`, signed with the function's role) + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |
 | Capture canary | One streamed request on each lane it is given is answered, and the user's counter settles every one of them within 60 seconds: the interceptor reads the usage in the stream, the request id joins it to the estimate, the hand-over reaches the debit function and the debit is written | That the amount is right to the cent; a lane it is not given; the application |
@@ -1471,6 +1618,10 @@ reconciler's log group and take the last JSON line. The same report counts
 the day's `synthetic` ledger rows (the capture canary's of an earlier version, one a run) and their
 tokens under `synthetic`; they are on neither side of the comparison.
 
+A stopped reply is in the ledger with the count of its text, which is below the
+provider's, and all of its input is under `input` (a Messages reply apart). So
+many stopped replies show as drift, with the ledger below the bill.
+
 The two sides are joined on the model's name. The ledger holds the id the
 request named, without its routing scope (`global.`, `us.`, …); the bill's
 usage type holds the model without a version suffix. A ledger id that is not
@@ -1554,8 +1705,15 @@ metering debit DLQ, and its alarm fires. The message's body is the event
 itself: `{"gateway_usage": {…}}` with the request's id and the counts.
 Nothing consumes the queue.
 
-**A redrive charges only while the estimate is open.** The sweeper closes it
-15 to 20 minutes after the request. After that the redriven usage finds it
+**The sweeper sends them again by itself.** The interceptor keeps the same counts
+in the reply's row, and from 15 minutes after the reply each sweeper run hands
+them to the debit function, for an hour. So a failure that is over within the
+hour needs no redrive: the reply is charged in full, once. Each of those tries
+that fails adds one more message to the queue, so one reply can have several.
+
+**A redrive charges only while the estimate is open.** 75 to 80 minutes after
+the reply, `SWEEPER_MODE` closes it: 15 to 20 minutes after the request where the
+interceptor could not write the row. After that the redriven usage finds it
 closed: nothing is charged, `UnmatchedReplies` counts it, and there is no
 command that adds the charge afterwards. In the default `refund`
 mode those replies stay free; in `settle` mode they were debited at the
@@ -1886,23 +2044,25 @@ canaries, the seeder and the filter.
   the sweeper closes it
   ([how long](#what-happens-before-a-request)): refunded by default, debited in `settle` mode.
 - Input estimate uses serialized bytes rather than provider tokenization.
-- With the default `refund`, a reply cut before its end costs nothing;
-  `settle` charges the estimate. The provider reports its usage at the end of a
-  reply, and a reader who stops it, or a connection that is lost, ends the
-  stream before that. The calls of the same turn that had finished are charged.
+- A reply stopped before its end is charged from a count of the text that had
+  passed, which is below the provider's: about a third less for English output,
+  half or more for JSON and Chinese, and more again where the model reasons
+  without showing it
+  ([What a stopped reply costs](#what-a-stopped-reply-costs)).
 - Lambda takes at most 6 MB in one invocation, and what the gateway hands the
   interceptor with a reply holds the request too. A request that nearly fills
   that (large images in its body) and a long reply can together pass it. The
   function is then not run for that reply, and what the reader gets is the
   gateway's to decide. Not tested.
-- A reply that takes longer than 15 minutes can lose its estimate to the
-  sweeper before it ends, and is then not charged by its usage.
+- A reply that is not streamed and takes longer than 15 minutes, or a stream that
+  sends nothing for that long, can lose its estimate to the sweeper before it
+  ends, and is then not charged by its usage.
 - A reply whose usage cannot be read, joined or handed over is not charged by
   its usage; an alarm says so
   ([Replies that are not matched](#replies-that-are-not-matched)). The join by
   the gateway's request id is measured, not promised by the service.
-- A debit that failed can be sent again only while its estimate is open, 15 to
-  20 minutes ([Redrive debit failures](#redrive-debit-failures)).
+- A debit that failed can be sent again only while its estimate is open, 75 to
+  80 minutes ([Redrive debit failures](#redrive-debit-failures)).
 - A counter reset leaves the replies under way at that moment uncharged.
 - The ledger does not name the chat, the message or the workspace model of a
   reply.

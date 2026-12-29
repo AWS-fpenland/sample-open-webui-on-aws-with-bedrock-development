@@ -86,6 +86,7 @@ type CanaryMode = 'block' | 'capture' | 'served';
  *   GROUP#<g>#<yyyy-mm> / COUNTER  async group rollups (ceilings, not chargeback)
  *   RPM#<sub>#<minute> / RPM       per-minute rate buckets (TTL)
  *   EST#est#<request id> / EST     one admission estimate per request, settled by its reply's usage or closed by the sweeper
+ *   EST#est#<request id> / SEEN    what that request's reply has shown so far: counts and times (TTL 7 days)
  *   LEDGER#<yyyy-mm-dd> / ts#key   append-only usage ledger (TTL ~15 months)
  *   IDEM#…, DEBITED#…              written by earlier versions only; they expire by their TTL
  *   AUDIT#<yyyy-mm-dd> / ts#actor  admin-action audit records
@@ -242,11 +243,22 @@ export class MeteringStack extends cdk.Stack {
         TABLE: this.table.tableName,
         MAX_STREAM_SECONDS: '900',
         SWEEPER_MODE: 'refund', // strict deployments: 'settle' (docs/METERING.md)
+        // The rate the input of a stopped reply is charged at on Chat
+        // Completions and Responses: 'cache_read' or 'input' (docs/METERING.md,
+        // "What a stopped reply costs").
+        STOPPED_INPUT_RATE: 'cache_read',
+        DEBIT_FUNCTION: debitFn.functionName,
       },
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
     this.table.grantReadWriteData(sweeperFn);
     sweeperFn.addToRolePolicy(metricsPolicy);
+    // The counts of a reply that was cut, or whose debit failed, go to the
+    // debit function: this function alone, and no version or alias of it.
+    sweeperFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['lambda:InvokeFunction'],
+      resources: [debitFn.functionArn],
+    }));
     // The schedule invokes asynchronously, and Lambda would run a failed
     // asynchronous invocation twice more (about 1 and 3 minutes later): one
     // failed scheduled run would be three runs and up to three Errors. The

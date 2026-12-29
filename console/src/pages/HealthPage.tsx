@@ -139,7 +139,7 @@ export default function HealthPage() {
               empty={<Box textAlign="center" padding="l" color="inherit">None in 24h: every request was checked in full</Box>}
             />
           </Container>
-          <Container header={<Header variant="h2" description="USD refunded from admission estimates that never settled (replies cut before their end, requests the provider refused)">Sweeper refunds (24h)</Header>}>
+          <Container header={<Header variant="h2" description="USD refunded from admission estimates that never settled (requests the provider refused or failed, replies that never began)">Sweeper refunds (24h)</Header>}>
             <LineChart
               series={swept.length ? [{ title: 'Swept USD', type: 'line', data: swept, valueFormatter: (v) => usd(v, 4) }] : []}
               xScaleType="time"
@@ -159,7 +159,7 @@ export default function HealthPage() {
             <Header
               variant="h2"
               counter={`(${estimates.data?.estimates.length ?? 0})`}
-              description="Admission reservations currently in force. Anything older than 15 minutes is closed by the sweeper's next run; one that stays is held by another write or cannot be closed (the sweeper's log names it)."
+              description="Admission reservations currently in force. The sweeper closes one that is older than 15 minutes. One that stays has a reply that is still running, is with the debit function, is held by another write, or cannot be closed (the sweeper's log names it)."
             >
               Open reservations
             </Header>

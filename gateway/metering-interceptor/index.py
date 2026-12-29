@@ -28,12 +28,15 @@ per request (docs/METERING.md, "Enforcement contract"):
   an MCP request          → the same, answered in the gateway's MCP shape
 
 The gateway calls this function again with the reply, whole or in batches of a
-stream's events (the RESPONSE interception point). That call reads: it
-finds the usage the provider reported and hands it, with the gateway's id of
-the request, to the debit function, which charges the estimate row written
-under the same id (_response). One count comes only at the start of a stream,
-the cache writes that live one hour: it is kept on that row until the end. The
-reply is always handed back unchanged, also when this function fails.
+stream's events (the RESPONSE interception point). That call finds the usage
+the provider reported and hands it, with the gateway's id of the request, to
+the debit function, which charges the estimate row written under the same id
+(_response). One count comes only at the start of a stream, the cache writes
+that live one hour: it is kept on that row until the end. Until the end, too,
+the text that passes is counted in a row beside the estimate (_note), from
+which the sweeper has a reply charged that was cut: nothing tells this function
+that a reader has left. The reply is always handed back unchanged, also when
+this function fails.
 
 The sample adds no MCP target to the gateway. The gateway hands a request for
 one (POST /mcp) to this function under `mcp` instead of `http`, and takes the
@@ -114,6 +117,7 @@ for _p in (_HERE, os.path.join(_HERE, "..", "..", "metering"), os.path.join(_HER
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import seen  # noqa: E402
 import served_caps  # noqa: E402
 from pricing.identity import parse_model_ref  # noqa: E402
 from pricing.resolver import resolve_rate, unwrap_item  # noqa: E402
@@ -221,6 +225,18 @@ HAND_OVER_S = 1.0
 debit = boto3.client("lambda", config=Config(
     connect_timeout=0.3, read_timeout=0.6, retries={"total_max_attempts": 1},
 )) if DEBIT_FUNCTION else None
+# The row of what a reply has shown so far has its own client and one try: a
+# batch of the reply waits at most NOTE_S for it.
+NOTE_S = 0.25
+note_ddb = boto3.client("dynamodb", config=Config(
+    connect_timeout=0.2, read_timeout=0.25, retries={"total_max_attempts": 1},
+)) if TABLE else None
+# After NOTE_FAILURES writes in a row that failed or did not end in time, this
+# container writes none for NOTE_PAUSE_S: a store that is slow or down then
+# costs a long reply a few waits and not one for each batch.
+NOTE_FAILURES = 2
+NOTE_PAUSE_S = 10
+_note_state: dict = {"failed": 0, "until": 0.0}
 
 # ── JWKS cache (refresh on unknown kid) ─────────────────────────────────────
 _jwks: dict = {"keys": {}, "fetched": 0.0}
@@ -896,10 +912,23 @@ def _est_key(request_id: str | None) -> str:
     return request_id or os.urandom(16).hex()
 
 
-def _est_item(sub: str, groups: list, est_usd: float, model_raw: str, lane: str, est_key: str, now: int) -> dict:
+def _least_input(parsed: dict, lane: str) -> int:
+    """The least the request's input can be, in tokens, by the text in it: the
+    input of a reply that is cut before the provider reports one. A body this
+    cannot read is 0, never a refusal."""
+    try:
+        return seen.request_tokens(parsed, lane)
+    except Exception as e:  # noqa: BLE001 - nesting too deep included
+        log.warning(f"the request's text was not counted ({e.__class__.__name__})")
+        return 0
+
+
+def _est_item(sub: str, groups: list, est_usd: float, model_raw: str, lane: str, est_key: str, now: int,
+              least_input: int = 0) -> dict:
     """The OPEN estimate row of one request, under that request's own key. It
     holds all that the debit charges by except the token counts: who, which
-    model at which routing, on which lane."""
+    model at which routing, on which lane. `least_input` is for a reply whose
+    counts are never reported."""
     ref = parse_model_ref(model_raw)
     item = {
         "pk": {"S": f"EST#est#{est_key}"},
@@ -915,6 +944,7 @@ def _est_item(sub: str, groups: list, est_usd: float, model_raw: str, lane: str,
         "routing": {"S": ref.routing},
         "lane": {"S": lane},
         "usd": _n(decimal.Decimal(repr(est_usd))),
+        "least_input": {"N": str(least_input)},
         "ttl": {"N": str(now + 7 * 24 * 3600)},
     }
     names = sorted({str(g) for g in groups if g})
@@ -1148,11 +1178,99 @@ def _note_one_hour_writes(request_id: str, tokens: int) -> None:
         log.warning(f"the one-hour cache writes of request {request_id} ({tokens} tokens) were not noted")
 
 
+def _note(request_id: str, batch=None, usage: dict | None = None, lane: str = ""):
+    """Start the write of what a reply has shown so far to its row, `SEEN`
+    beside the estimate: counts and times, never text. Returns the wait for
+    it, which ends NOTE_S after the start whatever the store does.
+
+    `usage` is the reply's reported usage, set as it is. Otherwise `batch` adds
+    its text to the row's counts. The write is tried once: a second try of an
+    addition could count it twice. One that is lost makes the charge smaller.
+    After NOTE_FAILURES in a row none is tried for NOTE_PAUSE_S, but for the two
+    that decide how the reply is charged: its reported usage and its error."""
+    now = int(time.time())
+    names = {"#ttl": "ttl"}
+    values: dict = {":at": {"N": str(now)}, ":ttl": {"N": str(now + 7 * 24 * 3600)}}
+    sets, add, condition = ["seen_at = :at", "#ttl = :ttl"], "", None
+    counts = usage
+    if usage is None and batch.failed:
+        # the provider ended it with an error: SWEEPER_MODE decides, as for a
+        # reply with no row, and none is made
+        sets.append("failed = :yes")
+        values[":yes"] = {"BOOL": True}
+        condition = "attribute_exists(pk)"
+    elif usage is None:
+        if batch.begun:
+            add = "ADD units :u, texts :t "
+            values |= {":u": {"N": str(batch.units)}, ":t": {"N": str(batch.texts)}}
+        start = batch.start_usage
+        start = _token_counts({"output_tokens": 0, **start}, lane) if isinstance(start, dict) else None
+        if start and start["input_tokens"]:
+            counts = {k: v for k, v in start.items() if k != "output_tokens"}
+        if not batch.begun:
+            # nothing of the reply (a keep-alive): one that has begun is still
+            # running, and one that has not gets no row
+            condition = "attribute_exists(pk)"
+        elif batch.sequence is not None:
+            # the same batch delivered again changes nothing
+            sets.append("last_event = :n")
+            values[":n"] = {"N": str(batch.sequence)}
+            condition = "attribute_not_exists(last_event) OR last_event < :n"
+    for name in ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "cache_write_1h_tokens"):
+        if counts and name in counts:
+            sets.append(f"{name} = :{name}")
+            values[f":{name}"] = {"N": str(counts[name])}
+    decides = usage is not None or batch.failed
+    if note_ddb is None or (not decides and time.monotonic() < _note_state["until"]):
+        return lambda: None
+    update = {
+        "TableName": TABLE, "Key": {"pk": {"S": f"EST#est#{request_id}"}, "sk": {"S": "SEEN"}},
+        "UpdateExpression": f"{add}SET {', '.join(sets)}",
+        "ExpressionAttributeNames": names, "ExpressionAttributeValues": values,
+    }
+    if condition:
+        update["ConditionExpression"] = condition
+    done = []
+
+    def write():
+        try:
+            note_ddb.update_item(**update)
+            done.append(True)
+        except Exception as e:  # noqa: BLE001
+            answer = getattr(e, "response", None)
+            code = answer.get("Error", {}).get("Code") if isinstance(answer, dict) else None
+            if code == "ConditionalCheckFailedException":
+                done.append(True)  # the store answered: there was nothing to write
+            else:
+                log.warning(f"what the reply has shown was not written ({code or e.__class__.__name__})")
+
+    worker = threading.Thread(target=write, daemon=True)
+    ends = time.monotonic() + NOTE_S
+    try:
+        worker.start()
+    except RuntimeError as e:  # no thread to be had: the hand-over goes on
+        log.warning(f"what the reply has shown was not written ({e.__class__.__name__})")
+        return lambda: None
+
+    def wait():
+        worker.join(max(0.0, ends - time.monotonic()))
+        if done:
+            _note_state["failed"] = 0
+            return
+        _note_state["failed"] += 1
+        if _note_state["failed"] >= NOTE_FAILURES:
+            _note_state.update(failed=0, until=time.monotonic() + NOTE_PAUSE_S)
+            log.warning(f"replies are not counted as they pass for {NOTE_PAUSE_S} s")
+
+    return wait
+
+
 def _response(http: dict, request_id: str | None) -> None:
-    """Read one reply, or one batch of a stream's events, and hand its final
-    usage over. An error status carries none and is passed by; so is a batch
-    that does not hold the end, but for the one-hour cache writes that the
-    start of a Messages stream reports (_note_one_hour_writes)."""
+    """Read one reply, or one batch of a stream's events. The final usage is
+    handed over; a batch before it is counted in the reply's row, and the
+    one-hour cache writes that the start of a Messages stream reports are kept
+    on the estimate (_note_one_hour_writes). An error status carries none of
+    these and is passed by."""
     req, reply = http.get("gatewayRequest"), http["gatewayResponse"]
     lane = _lane(req.get("path")) if isinstance(req, dict) else None
     if lane is None:
@@ -1173,20 +1291,30 @@ def _response(http: dict, request_id: str | None) -> None:
             ended, usage = True, found
     if whole and not isinstance(events[0], dict):
         ended = True  # a 200 this function cannot read
-    if not ended:
-        if one_hour and request_id is not None:
-            _note_one_hour_writes(request_id, one_hour)
-        return
-    counts = _token_counts(usage, lane)
+    counts = _token_counts(usage, lane) if ended else None
     if counts is not None and one_hour:  # a reply so short that one batch holds all of it
         counts.setdefault("cache_write_1h_tokens", one_hour)
+    if counts is None and not whole and request_id is not None:
+        # not the end, or an end without usage: the reply's text so far is
+        # what it is charged from if no usage comes
+        written = _note(request_id, seen.Batch(events, lane), lane=lane)
+        if one_hour and not ended:
+            _note_one_hour_writes(request_id, one_hour)
+        written()
+    if not ended:
+        return
     if counts is None:
         _count_unmatched("no_usage", request_id=request_id, lane=lane)
     elif request_id is None:
         _count_unmatched("no_request_id", lane=lane, **counts)
     else:
         record = {"request_id": request_id, "ts": int(time.time()), **counts}
-        if not _hand_over(record):
+        # The same counts in the reply's row: a hand-over or a debit that
+        # fails is then sent again by the sweeper, exact.
+        written = _note(request_id, usage=counts)
+        held = _hand_over(record)
+        written()
+        if not held:
             # the line holds the debit's whole event, to be sent again by hand
             # (docs/METERING.md, "Redrive debit failures")
             _count_unmatched("not_queued", lane=lane, gateway_usage=record)
@@ -1288,7 +1416,8 @@ def _handle(event, request_id: str | None = None):
         if request_id is None:
             log.warning("the gateway sent no id with this request; its reply will settle nothing")
         est_item = _est_item(
-            sub, groups, est_usd, str(parsed.get("model", "")), lane, _est_key(request_id), now)
+            sub, groups, est_usd, str(parsed.get("model", "")), lane, _est_key(request_id), now,
+            _least_input(parsed, lane))
         # Build what is forwarded before anything is written: a request that
         # cannot be rewritten is refused (outermost handler) and leaves no
         # estimate behind.
