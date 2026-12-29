@@ -154,7 +154,7 @@ export interface ComputeStackProps extends cdk.StackProps {
    * ⇒ nothing metering-related is added and the task definition is unchanged.
    */
   metering?: {
-    /** EventBridge bus name the seeded filter publishes usage events to. */
+    /** EventBridge bus name the seeded filter publishes usage events to (nothing is charged from them). */
     busName: string;
     /** Metering table name (the filter's read-only soft-warn snapshot). */
     tableName: string;

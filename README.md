@@ -73,7 +73,7 @@ AgentCore provides a deliberate control point between the third-party UI and mod
 
 1. **One authenticated endpoint.** Open WebUI sends the user's Cognito access token rather than storing a model API key.
 2. **User context at the boundary.** The gateway can identify the caller before forwarding the request, which is where this sample adds compatibility filtering and—when enabled—admission and attribution logic.
-3. **One implemented interception point.** The global REQUEST interceptor can filter discovery and, when metering is enabled, perform admission, request shaping, and attribution before the managed target receives the call.
+3. **One interceptor.** The gateway's interceptor can filter discovery and, when metering is enabled, perform admission, request shaping, and attribution before the managed target receives the call, and read the provider's usage in the reply.
 
 > [!NOTE]
 > The Cognito identity terminates at AgentCore. Amazon Bedrock is invoked by the

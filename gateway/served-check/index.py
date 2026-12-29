@@ -37,9 +37,9 @@ time-out ends writes neither metric: the invocation fails (the function's
 Errors), and the silent alarm sees two such hours.
 
 With the metering module on, the interceptor reserves an estimate for each of
-the check's requests and nothing settles it (the check sends no usage event),
-so the sweeper refunds it: the check's calls are billed by Amazon Bedrock and
-are in no ledger row (docs/AWS_DEPLOYMENT_GUIDE.md, "The served check").
+the check's requests and charges each reply from the usage in it, as for any
+other user: the check's calls are in the ledger under its own user
+(docs/AWS_DEPLOYMENT_GUIDE.md, "The served check").
 
 On the Responses lane the request says `store: false`: Amazon Bedrock keeps a
 response for 30 days otherwise, and nothing reads this one again.

@@ -1,9 +1,17 @@
 # Track B — Prior art: per-user budgets + hard cutoffs in the LLM-gateway ecosystem
 
+> **Correction, 2026-12-29.** This record says that a response interceptor
+> cannot see a streamed reply. AWS has since added response interception for
+> streamed replies of inference targets, and the module uses it: the interceptor
+> reads the provider's usage at the end of each reply, and that is what a charge is
+> made from ([`METERING.md`](../../../METERING.md#where-a-charge-comes-from)). The text below is
+> kept as it was written; the places that say otherwise are marked *(corrected
+> above)*.
+
 Research date: 2026-07-14. All URLs fetched this session unless marked otherwise. GitHub issue evidence gathered via authenticated `gh search issues` / `gh issue view` against `BerriAI/litellm` (commands quoted inline).
 
 Substrate constraints this research is scored against (given, verified elsewhere):
-- Managed AgentCore inference gateway (CUSTOM_JWT/Cognito) → `bedrock-mantle` connector. We control a REQUEST interceptor Lambda invoked on every call; we have **no code in the response stream**.
+- Managed AgentCore inference gateway (CUSTOM_JWT/Cognito) → `bedrock-mantle` connector. We control a REQUEST interceptor Lambda invoked on every call; we have **no code in the response stream** *(corrected above)*.
 - Traffic is streaming SSE. Zero UI modification allowed. AWS-native strongly preferred.
 
 ---
@@ -111,7 +119,7 @@ Kong AI Rate Limiting Advanced: https://developer.konghq.com/plugins/ai-rate-lim
 
 ## SYNTHESIS — patterns that survive our constraints
 
-Constraint recap: managed gateway, we hold only a REQUEST interceptor; cannot see/modify the response stream; zero UI change; AWS-native.
+Constraint recap: managed gateway, we hold only a REQUEST interceptor; cannot see/modify the response stream *(corrected above)*; zero UI change; AWS-native.
 
 **P1. Pre-request admission check + post-hoc async debit ("check-then-debit", next-call enforcement).** The industry-dominant pattern (LiteLLM pre-request auth check; Cloudflare "before sending a request to the provider"; Envoy 429 pre-request; Kong "cost only reflected during the next request"). Fits us exactly: the REQUEST interceptor short-circuits with a 429/402-style error when the user's balance is exhausted; usage is debited after the fact from telemetry. Accepted industry cost: **bounded overshoot of the in-flight request(s)** (≈ concurrent_streams × max_tokens × price).
 

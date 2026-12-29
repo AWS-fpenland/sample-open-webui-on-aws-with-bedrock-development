@@ -49,8 +49,8 @@ export function LedgerTable(props: {
     {
       id: 'usd',
       header: 'Cost',
-      // a synthetic row is the capture canary's event: settled, no model
-      // call behind it, so it is shown apart and is no spend
+      // a synthetic row is an earlier version's capture canary event: settled,
+      // no model call behind it, so it is shown apart and is no spend
       cell: (c: LedgerCall) =>
         c.synthetic ? (
           <Box textAlign="right" color="text-status-inactive">

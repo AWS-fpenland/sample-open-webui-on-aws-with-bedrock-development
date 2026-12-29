@@ -10,8 +10,8 @@ lag, so rollups build asynchronously here instead.
 
 Input: INSERT events for LEDGER# rows (stream filtered by the CDK event source).
 Effect: ADD usd/tokens to GROUP#<billing_group>#<window> counters. A row
-marked `synthetic` (the capture canary's event, which no model call stands
-behind) is left out: its tokens and its request are no group's usage.
+marked `synthetic` (written for the capture canary of an earlier version, whose
+event no model call stood behind) is left out: its tokens and its request are no group's usage.
 Idempotency: stream delivery is at-least-once. Records are applied in stream
 order, one write per run of consecutive records of the same group and month,
 so what has been applied is always a prefix of the batch. When a write fails,

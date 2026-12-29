@@ -41,8 +41,8 @@ dropped without a trace:
                   model was called in that Region (docs/METERING.md, "What the
                   reconciliation compares").
 
-A ledger row marked `synthetic` (the capture canary's hourly event, settled
-with no model call behind it) is on neither side: the report counts such rows
+A ledger row marked `synthetic` (written for the capture canary of an earlier
+version, whose hourly event had no model call behind it) is on neither side: the report counts such rows
 and their tokens apart (`synthetic`).
 
 The ledger's model is the id the request named, without its routing scope; the
