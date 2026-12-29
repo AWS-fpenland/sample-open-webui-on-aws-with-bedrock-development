@@ -17,6 +17,14 @@ the model and its routing, all as they were when the request was admitted. So
 the counts come from the provider's reply, the rest from the admitted request,
 and nothing from the application or the browser.
 
+The metering sweeper invokes it too, for a request whose reply began and was
+never charged. Either with the same event, the provider's counts as the
+interceptor stored them, or, for a reply that was cut before the provider
+reported any, with counts of the text that passed: that event has `partial`
+(and `input_at`: "cache_read" where the input's cached share is not known).
+Such a charge is never more than the request's estimate, and its ledger row
+has the source GATEWAY_PARTIAL.
+
 Settlement contract (design §4.2 E2):
   TransactWriteItems {
     Put ledger row        IF attribute_not_exists(pk)
@@ -207,6 +215,11 @@ def _not_open(request_id: str, est: dict | None, usage: dict):
     replies it cannot hand over under the same name, and one alarm watches
     both."""
     state = (est or {}).get("state", {}).get("S") or "none"
+    if usage.get("partial"):
+        # the sweeper's count of a stopped reply: whatever closed the estimate
+        # since then charged the reply, or was meant to
+        log.info(f"stopped reply of request {request_id} not charged by its text: its estimate is {state}")
+        return
     if state == "SETTLED" and all(
         est.get(name, {}).get("N") == str(_event_count(usage, count))
         for name, count in (("tokens_in", "input_tokens"), ("tokens_out", "output_tokens"))
@@ -312,7 +325,12 @@ def _charge(usage: dict, est: dict):
     """Price a reply's counts as its estimate says the request was admitted
     and write the debit in one transaction. Each part of the input (read from
     a cache, written to one for an hour, written for less, the rest) has its
-    rate."""
+    rate.
+
+    A `partial` usage is the sweeper's, for a reply that was cut before the
+    provider reported one: the counts are of the text that passed. It is never
+    charged more than the request's estimate."""
+    partial = bool(usage.get("partial"))
     request_id = usage["request_id"]
     sub = est["sub"]["S"]
     ts = int(usage.get("ts") or time.time())
@@ -356,11 +374,23 @@ def _charge(usage: dict, est: dict):
         r1h = res_1h.per_token()
         substituted = substituted or res_1h.matched_direction not in ("cache_write_1h", None)
         used.append(res_1h)
+    if partial and usage.get("input_at") == "cache_read":
+        # The share of the input that was read from a cache is not known: all
+        # of it is charged at the rate of a read, where the model has one. The
+        # row's rate_in is then that rate.
+        res_read, at_input = _cache_rate(entry, "cache_read", res_in, **where)
+        if not at_input:
+            rin = res_read.per_token()
+            used.append(res_read)
     unpriced = any(res.per_token() is None for res in used)
     tplain = tin - tcached - twritten
     usd = 0.0 if unpriced else round(
         tplain * rin + tcached * (rread or 0) + tshort * (rwrite or 0) + t1h * (r1h or 0) + tout * rout, 8)
     # pricing source drives the ledger's price_source (override|aws-published|unpriced)
+    est_usd = float(est.get("usd", {}).get("N", "0"))
+    capped = partial and usd > est_usd
+    if capped:
+        usd = round(est_usd, 8)
     price_source = "unpriced" if unpriced else (
         res_in.source if res_in.source == res_out.source else res_in.source or res_out.source)
     # the version stamp is the offer version of the row that supplied the rate
@@ -399,7 +429,7 @@ def _charge(usage: dict, est: dict):
         "usd": {"N": str(usd)},
         "unpriced": {"BOOL": bool(unpriced)},
         "state": {"S": "SETTLED"},
-        "source": {"S": "GATEWAY"},
+        "source": {"S": "GATEWAY_PARTIAL" if partial else "GATEWAY"},
         "ttl": {"N": str(ts + 15 * 30 * 24 * 3600)},  # ~15 months
     }
     # the rate each cache count of this row was charged at
@@ -422,7 +452,8 @@ def _charge(usage: dict, est: dict):
     # "free" in the console. Carry the interceptor's estimate so the UI can show
     # "unpriced (~$X est.)" instead of a bare $0, and flag it explicitly.
     # Non-authoritative, for display only (never summed into used_usd).
-    est_usd = float(est.get("usd", {}).get("N", "0"))
+    if capped:
+        ledger_item["capped"] = {"BOOL": True}
     if unpriced and est_usd > 0:
         ledger_item["usd_estimate"] = {"N": str(round(est_usd, 8))}
 

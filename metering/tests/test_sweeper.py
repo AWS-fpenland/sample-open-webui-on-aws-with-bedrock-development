@@ -7,6 +7,7 @@ on and fails at its end) and a write error that ends the run where it is.
 Offline: the clients are doubles."""
 
 import importlib.util
+import json
 import os
 import pathlib
 
@@ -18,8 +19,9 @@ NOW = 1_768_000_000  # 2026-01-09T23:06:40Z
 
 
 class FakeDDB:
-    def __init__(self, pages, errors=None):
+    def __init__(self, pages, errors=None, seen=None):
         self.pages = list(pages)
+        self.seen = dict(seen or {})  # EST pk -> the SEEN row beside it
         self.errors = dict(errors or {})  # EST pk -> exception
         self.queries = []
         self.attempts = []  # the estimate of every transaction sent, refused or not
@@ -28,6 +30,11 @@ class FakeDDB:
     def query(self, **kwargs):
         self.queries.append(dict(kwargs))
         return self.pages[len(self.queries) - 1]
+
+    def get_item(self, TableName, Key, ConsistentRead):
+        assert Key["sk"] == {"S": "SEEN"} and ConsistentRead is True
+        row = self.seen.get(Key["pk"]["S"])
+        return {"Item": row} if row else {}
 
     def transact_write_items(self, TransactItems):
         est = TransactItems[0]["Update"]["Key"]["pk"]["S"]
@@ -52,8 +59,25 @@ class FakeCW:
             self.metrics[m["MetricName"]] = m["Value"]
 
 
-def _load(monkeypatch, ddb, mode=None, cw=None):
+class FakeDebit:
+    def __init__(self):
+        self.held, self.error, self.status = [], None, 202
+
+    def invoke(self, FunctionName, InvocationType, Payload):
+        assert (FunctionName, InvocationType) == ("the-debit", "Event")
+        if self.error:
+            raise self.error
+        self.held.append(json.loads(Payload)["gateway_usage"])
+        return {"StatusCode": self.status}
+
+
+def _load(monkeypatch, ddb, mode=None, cw=None, rate=None):
     monkeypatch.setenv("TABLE", "t")
+    monkeypatch.setenv("DEBIT_FUNCTION", "the-debit")
+    if rate:
+        monkeypatch.setenv("STOPPED_INPUT_RATE", rate)
+    else:
+        monkeypatch.delenv("STOPPED_INPUT_RATE", raising=False)
     monkeypatch.setenv("MAX_STREAM_SECONDS", "900")
     if mode:
         monkeypatch.setenv("SWEEPER_MODE", mode)
@@ -64,6 +88,7 @@ def _load(monkeypatch, ddb, mode=None, cw=None):
     spec.loader.exec_module(mod)
     mod.ddb = ddb
     mod.cw = cw or FakeCW()
+    mod.debit = FakeDebit()
     monkeypatch.setattr(mod.time, "time", lambda: NOW)
     return mod
 
@@ -461,3 +486,91 @@ def test_a_metric_that_cannot_be_sent_does_not_fail_the_sweep(monkeypatch):
     mod = _load(monkeypatch, ddb, cw=FakeCW(fail=True))
     mod.handler({}, None)
     assert len(ddb.txs) == 1
+
+
+# ── An estimate whose reply began: the row the interceptor kept of it ───────
+
+STALE = NOW - 900  # the last batch, as old as a reply can be before it is taken as ended
+
+
+def _seen(at=STALE, **counts):
+    return {"seen_at": {"N": str(at)}, **{k: {"N": str(v)} for k, v in counts.items()}}
+
+
+def _swept(monkeypatch, row, est=None, **load):
+    est = est or _est("est#r1", lane={"S": "responses"}, least_input={"N": "40"})
+    ddb = FakeDDB([{"Items": [est]}], seen={est["pk"]["S"]: row})
+    mod = _load(monkeypatch, ddb, **load)
+    return mod, ddb
+
+
+@pytest.mark.parametrize("units, texts, output", [(3000, 7, 100), (299, 3, 9), (90, 7, 7), (0, 0, 0)])
+def test_a_stopped_reply_is_handed_to_the_debit_by_what_it_showed(monkeypatch, caplog, units, texts, output):
+    mod, ddb = _swept(monkeypatch, _seen(units=units, texts=texts))
+    caplog.set_level("INFO")
+    mod.handler({}, None)
+    assert mod.debit.held == [{
+        "request_id": "r1", "ts": STALE, "partial": True, "input_at": "cache_read",
+        "input_tokens": 40, "output_tokens": output, "cached_tokens": 0, "cache_write_tokens": 0}]
+    assert ddb.txs == [] and mod.cw.sent == []  # the debit closes it
+    assert '"handed_over": 1' in caplog.text
+
+
+def test_the_operator_can_have_the_counted_input_charged_at_the_input_rate(monkeypatch):
+    mod, _ = _swept(monkeypatch, _seen(units=30, texts=1), rate="input")
+    mod.handler({}, None)
+    assert "input_at" not in mod.debit.held[0]
+
+
+def test_the_input_reported_at_the_start_of_a_reply_is_taken_as_it_is(monkeypatch):
+    mod, _ = _swept(monkeypatch, _seen(units=300, texts=1, input_tokens=900, cached_tokens=500, cache_write_tokens=20))
+    mod.handler({}, None)
+    assert mod.debit.held == [{"request_id": "r1", "ts": STALE, "partial": True, "input_tokens": 900,
+                               "output_tokens": 10, "cached_tokens": 500, "cache_write_tokens": 20}]
+
+
+def test_the_usage_of_a_reply_that_ended_is_sent_again_as_it_was_reported(monkeypatch):
+    mod, _ = _swept(monkeypatch, _seen(units=3000, texts=9, input_tokens=900, output_tokens=77, cached_tokens=5,
+                                       cache_write_tokens=0))
+    mod.handler({}, None)
+    assert mod.debit.held == [{"request_id": "r1", "ts": STALE, "input_tokens": 900, "output_tokens": 77,
+                               "cached_tokens": 5, "cache_write_tokens": 0}]
+
+
+@pytest.mark.parametrize("mode", [None, "settle"])
+def test_a_reply_that_may_still_be_running_is_left_open(monkeypatch, caplog, mode):
+    mod, ddb = _swept(monkeypatch, _seen(at=STALE + 1, units=30, texts=1), mode=mode)
+    caplog.set_level("INFO")
+    mod.handler({}, None)
+    assert ddb.txs == [] and mod.debit.held == [] and '"running": 1' in caplog.text
+
+
+@pytest.mark.parametrize("row", [None, {**_seen(units=30, texts=1), "failed": {"BOOL": True}}])
+def test_a_reply_that_never_began_or_that_the_provider_failed_is_refunded(monkeypatch, row):
+    mod, ddb = _swept(monkeypatch, row)
+    mod.handler({}, None)
+    assert len(ddb.txs) == 1 and mod.debit.held == [] and mod.cw.metrics["SweptEstimates"] == 1
+
+
+@pytest.mark.parametrize("age, handed", [(3599, 1), (3600, 0)])
+def test_after_an_hour_of_handing_over_the_mode_decides(monkeypatch, caplog, age, handed):
+    mod, ddb = _swept(monkeypatch, _seen(at=STALE - age, units=30, texts=1))
+    mod.handler({}, None)
+    assert (len(mod.debit.held), len(ddb.txs)) == (handed, 1 - handed)
+    assert ("still OPEN" in caplog.text) is not bool(handed)
+
+
+@pytest.mark.parametrize("fault", ["refused", "no connection", "another status"])
+def test_counts_that_cannot_be_handed_over_fail_the_run_after_the_rest(monkeypatch, fault):
+    first, second = _est("est#r1", least_input={"N": "1"}), _est("est#r2")
+    ddb = FakeDDB([{"Items": [first, second]}], seen={"EST#est#r1": _seen(units=30, texts=1)})
+    mod = _load(monkeypatch, ddb)
+    if fault == "refused":
+        mod.debit.error = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "Invoke")
+    elif fault == "no connection":
+        mod.debit.error = mod.BotoCoreError()
+    else:
+        mod.debit.status = 500
+    with pytest.raises(mod.EstimatesNotClosed, match=r"EST#est#r1 \[not handed over\]"):
+        mod.handler({}, None)
+    assert ddb.attempts == ["EST#est#r2"]

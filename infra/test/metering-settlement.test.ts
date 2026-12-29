@@ -8,10 +8,12 @@
 //     with the reply, a stream in batches of three events. With metering off
 //     it calls it with the request alone, as before.
 //  2. The interceptor hands the usage to the debit function by name, may
-//     invoke that function and no other, and has three seconds.
+//     invoke that function and no other, and has ten seconds.
 //  3. Nothing on the application's event bus reaches a function: the bus
 //     takes the filter's events and no rule reads them.
 //  4. One reply that is not charged by its usage raises an alarm.
+//  5. The sweeper charges a stopped reply through the debit function: it may
+//     invoke that function and no other.
 
 import { useConsolePlaceholder } from './console-placeholder';
 import { OFFLINE_ARGS, Synthesis, Template, resourcesOfType, synthesize } from './offline';
@@ -82,6 +84,25 @@ describe.each([
     expect(invokes[0]).toMatchObject({ Effect: 'Allow', Action: 'lambda:InvokeFunction' });
     const resource = invokes[0].Resource['Fn::Join'][1];
     expect(resource[resource.length - 1]).toBe(`:function:${debit}`);
+  });
+
+  test('the sweeper may invoke the debit function and no other, and charges a stopped reply\'s input at the cache-read rate', () => {
+    const [sweeper, ...more] = resourcesOfType(metering, 'AWS::Lambda::Function')
+      .filter((f) => f.resource.Properties.Environment?.Variables?.SWEEPER_MODE !== undefined);
+    expect(more).toEqual([]);
+    const debitId = resourcesOfType(metering, 'AWS::Lambda::Function')
+      .filter((f) => f.resource.Properties.FunctionName === debit)[0].id;
+    expect(sweeper.resource.Properties.Environment.Variables).toMatchObject({
+      DEBIT_FUNCTION: { Ref: debitId }, SWEEPER_MODE: 'refund', STOPPED_INPUT_RATE: 'cache_read',
+    });
+    const role = sweeper.resource.Properties.Role['Fn::GetAtt'][0];
+    const invokes = resourcesOfType(metering, 'AWS::IAM::Policy')
+      .filter((p) => p.resource.Properties.Roles.some((r: any) => r.Ref === role))
+      .flatMap((p) => p.resource.Properties.PolicyDocument.Statement as any[])
+      .filter((s) => JSON.stringify(s.Action).includes('lambda:'));
+    expect(invokes).toEqual([
+      { Effect: 'Allow', Action: 'lambda:InvokeFunction', Resource: { 'Fn::GetAtt': [debitId, 'Arn'] } },
+    ]);
   });
 
   test('no rule reads the application\'s bus, and a debit that fails is kept', () => {

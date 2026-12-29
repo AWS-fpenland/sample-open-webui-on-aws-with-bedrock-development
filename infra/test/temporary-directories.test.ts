@@ -98,7 +98,7 @@ describe('the real app, metering and the model refresher on', () => {
     };
     const interceptor = packaged(/^MeteringInterceptor[0-9A-F]{8}$/);
     expect(interceptor).toEqual(expect.arrayContaining([
-      'index.py', 'model-capabilities.json', 'served_caps.py', 'pricing/__init__.py',
+      'index.py', 'seen.py', 'model-capabilities.json', 'served_caps.py', 'pricing/__init__.py',
     ]));
     const refresher = packaged(/^ModelRefresher[0-9A-F]{8}$/);
     expect(refresher).toEqual(expect.arrayContaining([
