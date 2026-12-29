@@ -54,6 +54,7 @@ import os
 import time
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 log = logging.getLogger()
@@ -76,7 +77,11 @@ HAND_OVER_SECONDS = 3600
 
 ddb = boto3.client("dynamodb")
 cw = boto3.client("cloudwatch")
-debit = boto3.client("lambda") if DEBIT_FUNCTION else None
+# One try and a few seconds: the next run hands the same counts over again, and
+# a call that finds no answer must not use up this run's two minutes.
+debit = boto3.client("lambda", config=Config(
+    connect_timeout=2, read_timeout=5, retries={"total_max_attempts": 1},
+)) if DEBIT_FUNCTION else None
 
 
 def _metric(name: str, value: float, unit: str = "Count"):
@@ -138,8 +143,14 @@ def _by_reply(est: dict, now: int) -> str | None:
         return RUNNING
     if "handed_at" not in row:
         # before the hand-over: one that fails every time ends all the same
-        ddb.update_item(TableName=TABLE, Key={"pk": {"S": key}, "sk": {"S": "SEEN"}},
-                        UpdateExpression="SET handed_at = :now", ExpressionAttributeValues={":now": {"N": str(now)}})
+        try:
+            ddb.update_item(TableName=TABLE, Key={"pk": {"S": key}, "sk": {"S": "SEEN"}},
+                            UpdateExpression="SET handed_at = :now", ConditionExpression="attribute_exists(pk)",
+                            ExpressionAttributeValues={":now": {"N": str(now)}})
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            return None  # the row expired after the read: as an estimate without one
     elif now - _number(row, "handed_at") >= HAND_OVER_SECONDS:
         log.error(f"estimate {key} is still OPEN after its reply's counts were handed over for "
                   f"{HAND_OVER_SECONDS} s; resolved by SWEEPER_MODE")

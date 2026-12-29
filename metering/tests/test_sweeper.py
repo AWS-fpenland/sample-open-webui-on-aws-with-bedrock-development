@@ -23,6 +23,7 @@ class FakeDDB:
         self.pages = list(pages)
         self.seen = dict(seen or {})  # EST pk -> the SEEN row beside it
         self.errors = dict(errors or {})  # EST pk -> exception
+        self.update_error = None  # the code UpdateItem on a SEEN row answers with
         self.queries = []
         self.attempts = []  # the estimate of every transaction sent, refused or not
         self.txs = []
@@ -36,8 +37,11 @@ class FakeDDB:
         row = self.seen.get(Key["pk"]["S"])
         return {"Item": row} if row else {}
 
-    def update_item(self, TableName, Key, UpdateExpression, ExpressionAttributeValues):
+    def update_item(self, TableName, Key, UpdateExpression, ConditionExpression, ExpressionAttributeValues):
         assert Key["sk"] == {"S": "SEEN"} and UpdateExpression == "SET handed_at = :now"
+        assert ConditionExpression == "attribute_exists(pk)"
+        if self.update_error:
+            raise ClientError({"Error": {"Code": self.update_error, "Message": "no"}}, "UpdateItem")
         self.seen[Key["pk"]["S"]]["handed_at"] = ExpressionAttributeValues[":now"]
 
     def transact_write_items(self, TransactItems):
@@ -572,6 +576,30 @@ def test_the_hour_begins_at_the_first_hand_over_however_late_it_is(monkeypatch):
     with pytest.raises(mod.EstimatesNotClosed):  # also one that fails begins it
         mod.handler({}, None)
     assert ddb.txs == [] and row["handed_at"] == {"N": str(NOW)}
+
+
+def test_a_row_that_expires_before_the_hand_over_is_not_made_again(monkeypatch):
+    mod, ddb = _swept(monkeypatch, _seen(units=30, texts=1))
+    ddb.update_error = "ConditionalCheckFailedException"
+    mod.handler({}, None)
+    assert mod.debit.held == [] and len(ddb.txs) == 1  # as an estimate without a row
+
+
+def test_a_hand_over_time_that_the_table_refuses_ends_the_run(monkeypatch):
+    mod, ddb = _swept(monkeypatch, _seen(units=30, texts=1))
+    ddb.update_error = "ProvisionedThroughputExceededException"
+    with pytest.raises(ClientError):
+        mod.handler({}, None)
+    assert mod.debit.held == [] and ddb.txs == []
+
+
+def test_a_hand_over_without_an_answer_takes_seconds_of_the_run(monkeypatch):
+    asked = {}
+    monkeypatch.setattr("boto3.client", lambda name, config=None: asked.update({name: config}))
+    _load(monkeypatch, FakeDDB([]))
+    config = asked["lambda"]
+    assert config.connect_timeout + config.read_timeout <= 10
+    assert config.retries == {"total_max_attempts": 1}
 
 
 def test_the_usage_of_a_reply_that_also_had_an_error_is_charged(monkeypatch):
