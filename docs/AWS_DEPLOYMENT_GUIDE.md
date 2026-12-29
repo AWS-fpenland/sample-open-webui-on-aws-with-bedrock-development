@@ -513,7 +513,7 @@ from the distribution.
 
 ### Data layer: backups and failover
 
-Six settings of the data layer. None has a `deploy.sh` flag: give each as
+Seven settings of the data layer. None has a `deploy.sh` flag: give each as
 a key of `infra/deploy.config.json`, which `deploy.sh` and a bare
 `cdk deploy` both read, or, with bare CDK, as context
 (`-c auroraBackupRetentionDays=14`). In the file, a deployment made with `--environment` reads its own key
@@ -528,6 +528,8 @@ A value a setting does not take stops the synthesis.
 | `redisFailover` | `off` | `on`, `off` | `on` adds a second Redis node in another Availability Zone and lets ElastiCache promote it when the first fails. |
 | `redisAccessControl` | `off` | `off`, `attached`, `optional`, `required` | Whether Redis asks its clients for a user name and a password. Four values, taken in order in a deployment that serves: [Redis access control](#redis-access-control). |
 | `redisPasswordSerial` | `1` | `1` to `9999` | Which generated password the application's Redis user has; raising it by one makes a new one ([Redis access control](#redis-access-control)). Refused while `redisAccessControl` is `off`. |
+| `auroraEngineVersion` | `17.7` | a `17.x` version, in quotes in the file | The Aurora PostgreSQL version of the cluster: [Aurora engine version](#aurora-engine-version). |
+| `auroraAutoMinorVersionUpgrade` | `off` | `on`, `off` | Whether Aurora moves the cluster to newer minor versions by itself: [Automatic minor version upgrade](#automatic-minor-version-upgrade). |
 
 What keeps the data needs no setting. The stores a deployment cannot
 rebuild stay in the account when their stack is deleted or an update would
@@ -710,6 +712,112 @@ Know these before you change the settings:
   and a node, set `redisSnapshotRetentionDays` to that number of days to keep
   the snapshot. That deployment needs no `redisSnapshotNode`: its group has
   named its node since it was made.
+
+### Aurora engine version
+
+`auroraEngineVersion` is the Aurora PostgreSQL version of the cluster. In
+`infra/deploy.config.json`:
+
+```json
+{ "auroraEngineVersion": "17.12" }
+```
+
+- **The default, `17.7`, is a long-term support version.** AWS supports it
+  until 2030-02-28, longer than the other 17 versions, and patches it for
+  critical stability and security issues only
+  ([release calendar](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html),
+  [long-term support releases](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Updates.LTS.html)).
+- **It is the version a cluster starts on.** The template turns automatic
+  minor version upgrade off, so the cluster stays there until you change the
+  version, or AWS has to: [Automatic minor version
+  upgrade](#automatic-minor-version-upgrade).
+- **When to set it.** You want a newer minor version, or the cluster already
+  runs one.
+  This prints the version it runs (`OpenWebUI-Dev-Data` or
+  `OpenWebUI-Prod-Data` for a named environment):
+
+  ```bash
+  CLUSTER=$(aws cloudformation describe-stack-resources --stack-name OpenWebUI-Data \
+    --query "StackResources[?ResourceType=='AWS::RDS::DBCluster'].PhysicalResourceId" \
+    --output text)
+  aws rds describe-db-clusters --db-cluster-identifier "$CLUSTER" \
+    --query 'DBClusters[0].EngineVersion' --output text
+  ```
+
+- **What it takes.** A minor version of major 17 that your Region offers, in
+  quotes in the file. The synthesis refuses another major version, a patch version
+  (`17.7.1`) and a number without quotes; it does not check that the version
+  exists.
+- **A cluster cannot go down a version.** Give the version the cluster runs or
+  a later one, and keep the setting: without it the template says `17.7`
+  again, which is a step down.
+- **The change is applied at once.** CloudFormation does not wait for the
+  maintenance window. The writer pauses for a short time and connections can
+  drop, so deploy at a quiet hour
+  ([minor version upgrades](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/USER_UpgradeDBInstance.PostgreSQL.MinorUpgrade.html)).
+- **The only way back is a restore**: to a point in time before the change,
+  within `auroraBackupRetentionDays`, or from a cluster snapshot you took
+  before it. It makes a new cluster without what was written since, and this
+  sample does not connect the application to it for you.
+
+#### Automatic minor version upgrade
+
+`auroraAutoMinorVersionUpgrade` says whether Aurora moves the cluster to newer
+minor versions by itself. The default is `off`: the cluster stays on the
+long-term support version. With `on`, Aurora upgrades it in its maintenance
+window, typically twice a year, and off the long-term support version
+([automatic minor version upgrades](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.VersionPolicy.Upgrading.html)).
+To turn it on, in `infra/deploy.config.json`:
+
+```json
+{ "auroraAutoMinorVersionUpgrade": "on" }
+```
+
+The template writes the value on the cluster and on every DB instance in it.
+
+What `off` asks of you:
+
+- **No new minor version arrives by itself.** To take one, set
+  `auroraEngineVersion`.
+- **Watch for pending patches.** AWS patches a long-term support version about
+  once a year, and sooner for critical fixes. To take a patch earlier, look for
+  it with `aws rds describe-pending-maintenance-actions`.
+- **AWS can still move the cluster to a newer version** for a critical security
+  issue, or when its version reaches the end of support.
+
+**If the cluster already runs a newer version than `17.7`.** Before this
+setting existed, the template left automatic upgrade on, so AWS may have moved
+your cluster. The next deployment turns automatic upgrade off and leaves the
+version as it is. The cluster does not go back to `17.7`, and the version it
+runs may have a shorter support window ([release
+calendar](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html)).
+Choose one:
+
+- Set `auroraAutoMinorVersionUpgrade` to `on`, and AWS keeps the version
+  current.
+- Leave it `off`, and set `auroraEngineVersion` to the version the cluster runs
+  or a later one, now and before each version's support ends. A later version is
+  installed during the deployment: [Aurora engine version](#aurora-engine-version).
+
+**What a change of the setting shows.** `cdk diff` and the change set can say
+that the two DB instances may be replaced, because CloudFormation lists this
+property among those that can replace a DB instance. Its [resource
+handler](https://github.com/aws-cloudformation/aws-cloudformation-resource-providers-rds/tree/master/aws-rds-dbinstance)
+changes the property in place.
+
+**Turn it on in your maintenance window.** If a newer minor version is waiting,
+turning the setting on can restart the instances.
+
+To read what is set, with `CLUSTER` as above:
+
+```bash
+aws rds describe-db-instances --filters "Name=db-cluster-id,Values=$CLUSTER" \
+  --query 'DBInstances[].[DBInstanceIdentifier,EngineVersion,AutoMinorVersionUpgrade]' \
+  --output text
+aws rds describe-db-clusters --db-cluster-identifier "$CLUSTER" \
+  --query 'DBClusters[0].[DBClusterIdentifier,EngineVersion,AutoMinorVersionUpgrade]' \
+  --output text
+```
 
 ### Redis access control
 
