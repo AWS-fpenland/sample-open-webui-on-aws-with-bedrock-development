@@ -885,6 +885,21 @@ def test_a_one_hour_write_at_another_rate_is_flagged(table, override, published,
     assert ("rate_fallback" in row) == flagged
 
 
+def test_a_one_hour_write_is_priced_at_the_routing_admitted(table):
+    rates = {"input": 2.2, "output": 11.0, "cache_write_1h": 4.4}
+    table.put(_grid_row(MODEL, {"in_region": {"standard": {"default": rates}},
+                                "global": {"standard": {"default": {**rates, "cache_write_1h": 4.0}}}}))
+    reply(table, model=f"global.{MODEL}", cache_write_tokens=300, cache_write_1h_tokens=300)
+    assert _row(table)["rate_cache_write_1h"] == {"N": "4e-06"}
+
+
+def test_a_one_hour_write_at_its_own_rate_leaves_the_flag_of_a_read(table):
+    table.put(_grid_row(MODEL, {"in_region": {"standard": {"default": {
+        "input": 2.2, "output": 11.0, "cache_write_1h": 4.4}}}}))
+    reply(table, **CACHED, cache_write_1h_tokens=300)
+    assert _row(table)["rate_fallback"] == {"BOOL": True}
+
+
 def test_a_one_hour_write_of_a_model_with_no_price_row_settles_unpriced(table):
     reply(table, model="vendor.never-published", **CACHED, cache_write_1h_tokens=300)
     row = _row(table)

@@ -154,7 +154,7 @@ class FakeDdb:
         self.calls.append("update_item")
         if self.fail:
             raise RuntimeError("store down")
-        assert ExpressionAttributeNames == {"#s": "state"}
+        assert (TableName, ExpressionAttributeNames) == ("metering", {"#s": "state"})
         if not self._holds(ConditionExpression, self.items.get(self._k(Key)), ExpressionAttributeValues):
             raise RuntimeError("ConditionalCheckFailed")
         self._apply(Key, UpdateExpression, ExpressionAttributeValues)

@@ -278,7 +278,7 @@ def path_1h(path):
 
 @pytest.mark.parametrize("form", ["whole", "a stream in batches", "a stream in one batch"])
 @pytest.mark.parametrize("one_hour", [300, 0, 120], ids=["one hour", "five minutes", "both"])
-def test_a_cache_write_is_charged_at_the_rate_of_its_lifetime(path_1h, capsys, form, one_hour):
+def test_a_cache_write_is_charged_at_the_rate_of_its_lifetime(path_1h, capsys, caplog, form, one_hour):
     path = path_1h
     _admit(path, _request(MESSAGES, stream=form != "whole"))
     calls = len(path.mod.ddb.calls)
@@ -289,6 +289,7 @@ def test_a_cache_write_is_charged_at_the_rate_of_its_lifetime(path_1h, capsys, f
     # the table is written only for a one-hour count that would be lost by the end
     noted = form == "a stream in batches" and one_hour > 0
     assert path.mod.ddb.calls[calls:] == (["update_item"] if noted else [])
+    assert "not noted" not in caplog.text
     path.queue.run()
 
     (row,) = _ledger(path)
@@ -357,6 +358,11 @@ def test_a_start_without_a_readable_one_hour_count_writes_nothing(path_1h, start
     path = path_1h
     _pass_on(path, _batches(MESSAGES, [start]))
     assert path.mod.ddb.calls == [] and path.queue.held == []
+
+
+def test_a_one_batch_stream_whose_end_cannot_be_read_is_counted_as_such(path_1h, capsys):
+    _pass_on(path_1h, _batches(MESSAGES, _written_stream(300, {"output_tokens": 1}), 4))
+    assert [line["reason"] for line in _unmatched(capsys)] == ["no_usage"]
 
 
 def test_a_start_that_comes_as_text_is_read(path_1h):

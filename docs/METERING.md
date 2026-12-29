@@ -404,7 +404,7 @@ from those two moments and from nothing else:
 
 | Part of the charge | Where it comes from |
 |---|---|
-| The token counts | The `usage` the provider wrote at the end of the reply, read by the interceptor as the reply passes |
+| The token counts | The `usage` the provider wrote at the end of the reply, read by the interceptor as the reply passes; for a Messages stream, also the one-hour cache writes named at its start |
 | The model, its routing, the lane | The admitted request, stored on its estimate |
 | The person, their groups, the billing group | The verified access token of the admitted request, stored on the same estimate |
 | The rates | The pricing catalog, or the operator's override, when the reply is settled |
@@ -430,7 +430,8 @@ costs is the operator's setting ([Known limits](#known-limits)).
 
 ### How the reply is read
 
-The interceptor takes the usage only from what ends a reply:
+The interceptor takes the usage from what ends a reply, except for one count of
+a Messages stream (below the table):
 
 | Lane | Streamed | Not streamed (status 200) |
 |---|---|---|
@@ -455,8 +456,9 @@ and the end has only the sum of all writes. When the count is above zero and
 the end is not in the same batch, the interceptor writes it on the request's
 open estimate (`cache_write_1h_tokens`), where the debit function reads it.
 That is one table write, which the first batch waits for, at most 1 second. No
-other reply causes one. If it fails, the interceptor logs a line that ends `were
-not noted`, and the reply's writes are all priced as five-minute ones.
+other reply causes one. If it fails or takes longer, the interceptor logs a line
+that ends `were not noted`. The reply's writes are then all priced as
+five-minute ones, unless a slow write still lands before the reply is settled.
 
 A Responses reply has to be the answer to its own request for this to work. The
 interceptor therefore takes the field `background` out of each request on that

@@ -215,7 +215,8 @@ cw = boto3.client("cloudwatch", config=Config(
 ))
 # The debit function, which charges the usage found in a reply (_hand_over).
 DEBIT_FUNCTION = os.environ.get("DEBIT_FUNCTION", "")
-# The most one reply's batch waits for the hand-over.
+# The most one reply's batch waits for a call of its own: the hand-over, or the
+# note of a stream's one-hour cache writes.
 HAND_OVER_S = 1.0
 debit = boto3.client("lambda", config=Config(
     connect_timeout=0.3, read_timeout=0.6, retries={"total_max_attempts": 1},
