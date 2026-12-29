@@ -53,32 +53,86 @@ def tokens(total_units: int) -> int:
 
 # ── the request: the least its input can be ─────────────────────────────────
 
-def _content(content) -> int:
-    """A message's content: a string, or parts of which those with text count.
-    An image, a file, an id or a signature does not."""
-    if isinstance(content, str):
-        return units(content)
-    total = 0
-    for part in content if isinstance(content, list) else []:
-        if isinstance(part, str):
-            total += units(part)
-        elif isinstance(part, dict):
-            total += units(part.get("text"))
+# The most of a request that is counted, in characters. The time of the count
+# grows with the text, and the request waits for it. What is behind the limit is
+# not counted, which can only lower the charge. Each part takes PART_CHARACTERS
+# of it beside its text, so that very many small parts end the count as well.
+REQUEST_CHARACTERS = 1_000_000
+PART_CHARACTERS = 20
+
+
+class _Full(Exception):
+    """The limit is reached: the count ends."""
+
+
+class _Request:
+    """The units of a request's texts, up to the limit."""
+
+    def __init__(self):
+        self.units, self.left = 0, REQUEST_CHARACTERS
+
+    def text(self, text) -> None:
+        """Count one text; anything else is a part without text."""
+        self.left -= PART_CHARACTERS
+        if self.left <= 0:
+            raise _Full
+        if not isinstance(text, str):
+            return
+        if len(text) >= self.left:
+            text = text[:self.left]
+            # not in the middle of a run, which the whole text has as one character
+            self.units += units(text.rstrip(text[-1]))
+            raise _Full
+        self.units += units(text)
+        self.left -= len(text)
+
+    def content(self, content) -> None:
+        """A message's content: a string, or parts of which those with text
+        count. An image, a file, an id or a signature does not."""
+        if not isinstance(content, list):
+            self.text(content)
+            return
+        for part in content:
+            if not isinstance(part, dict):
+                self.text(part)
+                continue
+            self.text(part.get("text"))
             kind = part.get("type")
             if kind == "tool_result":  # Messages: what a tool answered
-                total += _content(part.get("content"))
+                self.content(part.get("content"))
             elif kind == "tool_use":
-                total += _values(part.get("input"))
-    return total
+                self.values(part.get("input"))
 
+    def values(self, value) -> None:
+        """The strings in a tool call's arguments."""
+        if isinstance(value, dict):
+            value = list(value.values())
+        if not isinstance(value, list):
+            self.text(value)
+            return
+        self.text(None)  # an empty one takes time too
+        for v in value:
+            self.values(v)
 
-def _values(value) -> int:
-    """The strings in a tool call's arguments."""
-    if isinstance(value, str):
-        return units(value)
-    if isinstance(value, dict):
-        value = list(value.values())
-    return sum(_values(v) for v in value) if isinstance(value, list) else 0
+    def body(self, body: dict, lane: str) -> None:
+        self.content(body.get("instructions" if lane == "responses" else "system"))
+        items = body.get("input" if lane == "responses" else "messages")
+        if isinstance(items, str):
+            self.text(items)
+        for item in _dicts(items):
+            content = item.get("content")
+            if item.get("role") == "assistant" and isinstance(content, str):
+                content = _said(content)
+            if item.get("type") != "reasoning":
+                self.content(content)
+            self.content(item.get("output"))  # Responses: what a tool answered
+            self.text(item.get("arguments"))  # Responses: a tool call
+            for call in _dicts(item.get("tool_calls")):  # chat completions: a tool call
+                function = call.get("function")
+                self.text(function.get("arguments") if isinstance(function, dict) else None)
+        for tool in _dicts(body.get("tools")):
+            function = tool.get("function")
+            self.text((function if isinstance(function, dict) else tool).get("description"))
 
 
 def _said(text: str) -> str:
@@ -97,26 +151,14 @@ def _dicts(value) -> list:
 
 
 def request_tokens(body: dict, lane: str) -> int:
-    """The least the input of a request can be, by the text in it."""
-    total = _content(body.get("instructions" if lane == "responses" else "system"))
-    items = body.get("input" if lane == "responses" else "messages")
-    if isinstance(items, str):
-        total += units(items)
-    for item in _dicts(items):
-        content = item.get("content")
-        if item.get("role") == "assistant" and isinstance(content, str):
-            content = _said(content)
-        if item.get("type") != "reasoning":
-            total += _content(content)
-        total += _content(item.get("output"))  # Responses: what a tool answered
-        total += units(item.get("arguments"))  # Responses: a tool call
-        for call in _dicts(item.get("tool_calls")):  # chat completions: a tool call
-            function = call.get("function")
-            total += units(function.get("arguments")) if isinstance(function, dict) else 0
-    for tool in _dicts(body.get("tools")):
-        function = tool.get("function")
-        total += units((function if isinstance(function, dict) else tool).get("description"))
-    return tokens(total)
+    """The least the input of a request can be, by the text in it up to
+    REQUEST_CHARACTERS."""
+    request = _Request()
+    try:
+        request.body(body, lane)
+    except _Full:
+        pass
+    return tokens(request.units)
 
 
 # ── the reply: what one event of a stream shows ─────────────────────────────

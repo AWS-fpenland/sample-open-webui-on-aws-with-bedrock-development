@@ -679,7 +679,10 @@ is `GATEWAY_PARTIAL`.
 
 A token is counted for every six characters, or for every 3.3 of Chinese,
 Japanese, or Korean; the letters 6 to 20 of a long word are left out. An event
-with text in it is one token at least.
+with text in it is one token at least. The count of a request stops at one
+million characters, of which each part of a message takes 20 beside its text, so
+that a very long request does not hold up its admission. On Chat Completions and
+Responses, what is behind that is not charged if the reply is stopped.
 
 For example, a reader stopped a GPT-5.4 reply on Responses after 32 events with
 text. The text counted as 71 tokens and the short prompt as 10. At 16.50 USD a

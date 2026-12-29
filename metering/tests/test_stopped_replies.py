@@ -447,6 +447,73 @@ def test_reasoning_tags_that_are_never_closed_take_no_time(seen):
     assert time.monotonic() - started < 2
 
 
+WORDS = "the sea and the wind " * 100  # 2,100 characters
+
+
+def _asked(*texts):
+    return {"messages": [{"role": "user", "content": [{"type": "text", "text": t} for t in texts]}]}
+
+
+def test_the_count_of_a_request_stops_at_its_limit(seen, monkeypatch):
+    whole = seen.request_tokens(_asked(WORDS), CHAT)
+    monkeypatch.setattr(seen, "REQUEST_CHARACTERS", 1050)
+    cut = seen.request_tokens(_asked(WORDS), CHAT)
+    assert whole * 0.45 < cut < whole * 0.51  # a long text counts up to the limit
+    assert seen.request_tokens(_asked(WORDS, WORDS), CHAT) == cut  # and nothing behind it does
+    with mock.patch.object(seen, "units", wraps=seen.units) as counted:
+        seen.request_tokens(_asked(WORDS, WORDS), CHAT)
+    assert [len(c.args[0]) <= 1050 for c in counted.call_args_list] == [True]
+
+
+def test_texts_that_each_fit_reach_the_limit_together(seen, monkeypatch):
+    monkeypatch.setattr(seen, "REQUEST_CHARACTERS", 5000)
+    with mock.patch.object(seen, "units", wraps=seen.units) as counted:
+        seen.request_tokens(_asked(*[WORDS] * 10), CHAT)
+    assert [len(c.args[0]) for c in counted.call_args_list[:2]] == [2100, 2100]
+    assert sum(len(c.args[0]) for c in counted.call_args_list) <= 5000
+
+
+def test_the_limit_is_what_the_guide_says(seen):
+    guide = " ".join((sw.HERE.parents[1] / "docs/METERING.md").read_text().split())
+    assert "stops at one million characters, of which each part of a message takes 20 beside" in guide
+    assert (seen.REQUEST_CHARACTERS, seen.PART_CHARACTERS) == (1_000_000, 20)
+
+
+@pytest.mark.parametrize("text", [
+    WORDS, "telecommunications " * 20, "a" * 300, "ab" + "-" * 300, "漢字" * 100 + "。" * 90, "x \n\t " * 60, " " * 300,
+    "one" + " \n" * 100 + "two", "aaab" * 80])
+def test_a_text_that_is_cut_never_counts_above_the_whole(seen, monkeypatch, text):
+    whole = seen.units(text)
+    for limit in range(seen.PART_CHARACTERS, len(text) + 2 * seen.PART_CHARACTERS):
+        monkeypatch.setattr(seen, "REQUEST_CHARACTERS", limit)
+        request = seen._Request()
+        try:
+            request.text(text)
+        except seen._Full:
+            pass
+        assert request.units <= whole, limit
+
+
+@pytest.mark.parametrize("lane, body", [
+    (CHAT, _asked(*[""] * 1000)), (CHAT, {"messages": [{"role": "user", "content": [7] * 1000}]}),
+    (CHAT, {"messages": [{"role": "user"}] * 1000}), (CHAT, {"tools": [{}] * 1000}),
+    (MESSAGES, {"messages": [{"role": "assistant", "content": [{"type": "tool_use", "input": {"a": [7] * 1000}}]}]}),
+    (MESSAGES, {"messages": [{"role": "assistant", "content": [{"type": "tool_use", "input": {"a": [[]] * 1000}}]}]}),
+    (RESPONSES, {"input": [{"type": "function_call"}] * 1000}),
+    (CHAT, {"messages": [{"role": "assistant", "tool_calls": [{"function": None}] * 1000}]}),
+])
+def test_very_many_parts_without_text_end_the_count_too(seen, monkeypatch, lane, body):
+    monkeypatch.setattr(seen, "REQUEST_CHARACTERS", 100 * seen.PART_CHARACTERS)
+    with mock.patch.object(seen._Request, "text", autospec=True, side_effect=seen._Request.text) as counted:
+        seen.request_tokens(body, lane)
+    assert counted.call_count == 100
+
+
+def test_the_limit_is_above_an_ordinary_long_request(seen):
+    text = WORDS * 400  # 840,000 characters
+    assert seen.request_tokens(_asked(text), CHAT) == seen.tokens(seen.units(text))
+
+
 def test_a_request_whose_text_cannot_be_counted_is_admitted(path):
     with mock.patch.object(path.mod.seen, "request_tokens", side_effect=RecursionError()):
         _admit(path, _ask(CHAT))
