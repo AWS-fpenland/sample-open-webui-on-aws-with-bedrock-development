@@ -404,7 +404,7 @@ from those two moments and from nothing else:
 
 | Part of the charge | Where it comes from |
 |---|---|
-| The token counts | The `usage` the provider wrote at the end of the reply, read by the interceptor as the reply passes |
+| The token counts | The `usage` the provider wrote at the end of the reply, read by the interceptor as the reply passes; for a Messages stream, also the one-hour cache writes named at its start |
 | The model, its routing, the lane | The admitted request, stored on its estimate |
 | The person, their groups, the billing group | The verified access token of the admitted request, stored on the same estimate |
 | The rates | The pricing catalog, or the operator's override, when the reply is settled |
@@ -430,7 +430,8 @@ costs is the operator's setting ([Known limits](#known-limits)).
 
 ### How the reply is read
 
-The interceptor takes the usage only from what ends a reply:
+The interceptor takes the usage from what ends a reply, except for one count of
+a Messages stream (below the table):
 
 | Lane | Streamed | Not streamed (status 200) |
 |---|---|---|
@@ -448,6 +449,16 @@ with an asynchronous invocation and passes the reply on unchanged. It never
 ends a reply because of an error of its own: whatever fails, the events go on
 as they came, and the estimate is left to the sweeper. The hand-over waits at
 most 1 second.
+
+One count is not in what ends a stream: how many of a Messages reply's cache
+writes live one hour. The stream reports it at its start, in `message_start`,
+and the end has only the sum of all writes. When the count is above zero and
+the end is not in the same batch, the interceptor writes it on the request's
+open estimate (`cache_write_1h_tokens`), where the debit function reads it.
+That is one table write, which the first batch waits for, at most 1 second. No
+other reply causes one. If it fails or takes longer, the interceptor logs a line
+that ends `were not noted`. The reply's writes are then all priced as
+five-minute ones, unless a slow write still lands before the reply is settled.
 
 A Responses reply has to be the answer to its own request for this to work. The
 interceptor therefore takes the field `background` out of each request on that
@@ -500,22 +511,27 @@ their defaults.
 
 ### How each token count is priced
 
-A settlement works from four counts. `input_tokens` is the whole input of the
+A settlement works from five counts. `input_tokens` is the whole input of the
 call. Two parts of it have rates of their own: `cached_tokens`, the
 tokens read from a prompt cache, and `cache_write_tokens`, the tokens written
-to one. `output_tokens` is the output.
+to one. `cache_write_1h_tokens` says how many of those written live one hour;
+only the Messages API reports it. `output_tokens` is the output.
 
 | Count | Catalog rate | Where a row has no such rate |
 |---|---|---|
 | Input less the reads and the writes | `input` | The model is unpriced |
 | Cache reads (`cached_tokens`) | `cache_read` | `input` |
-| Cache writes (`cache_write_tokens`) | `cache_write_5m` for a Claude model (a catalog id that starts with `anthropic.`), `cache_write_30m` for any other | `cache_write`, the write rate without a lifetime, then `input` |
+| Cache writes that live one hour (`cache_write_1h_tokens`) | `cache_write_1h` | `cache_write`, the write rate without a lifetime, then `input` |
+| All other cache writes (`cache_write_tokens` less those) | `cache_write_5m` for a Claude model (a catalog id that starts with `anthropic.`), `cache_write_30m` for any other | `cache_write`, the write rate without a lifetime, then `input` |
 | Output | `output` | The model is unpriced |
 
 A cache rate is looked up only for a reply that holds that count. A cache
 count charged at the `input` rate sets `rate_fallback` on the ledger row, as
-a rate taken from another tier or routing does; a write charged at the rate
-without a lifetime does not, since that is the rate the catalog holds for it.
+a rate taken from another tier or routing does. A write charged at the rate
+without a lifetime does not, since that is the rate the catalog holds for it;
+a one-hour write does, since its own rate is a different one. The price list
+held a one-hour rate for every Claude model in `config/model-capabilities.json`
+on 2026-12-29, in-Region and global.
 An operator override is followed before the published rates. A cache count
 the override does not name is charged at the override's `cache_write` where
 it is a write and the override sets one, otherwise at the override's `input`
@@ -527,7 +543,11 @@ output rates.
 The ledger row keeps the whole input in `tokens_in`, the reads in
 `tokens_cached` and the writes in `tokens_cache_write`, with `rate_in`,
 `rate_out` and, for a count the row charged, `rate_cache_read` and
-`rate_cache_write`. The monthly counter's input count stays the whole input.
+`rate_cache_write`. A row with one-hour writes also has their count in
+`tokens_cache_write_1h`, which is part of `tokens_cache_write`, and their rate
+in `rate_cache_write_1h`; `rate_cache_write` is then the rate of the other
+writes, and absent where there are none. The monthly counter's input count
+stays the whole input.
 
 A reply whose reads and writes together exceed its input cannot be split.
 Its whole input is charged at the `input` rate, its row holds no cache count,
@@ -541,7 +561,10 @@ Where the interceptor takes the cache counts from:
   `cache_write_tokens`).
 - The Messages API reports them beside the input (`cache_read_input_tokens`,
   `cache_creation_input_tokens`). The interceptor adds both to the input, so
-  the input is whole on every lane.
+  the input is whole on every lane. The one-hour writes are
+  `cache_creation.ephemeral_1h_input_tokens` of the same usage; a stream has
+  them [only at its start](#how-the-reply-is-read). They are never counted
+  above the writes the end of the reply reports.
 
 The Claude pipe does not ask for caching: it sends no `cache_control`, so a
 Claude request through it reads and writes no cache today.

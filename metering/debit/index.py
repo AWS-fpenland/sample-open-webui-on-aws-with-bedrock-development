@@ -7,7 +7,8 @@ Invoked, asynchronously, by the gateway interceptor with the usage it read in
 the reply the gateway was passing on:
 
   {"gateway_usage": {"request_id", "ts", "input_tokens", "output_tokens",
-                     "cached_tokens", "cache_write_tokens"}}
+                     "cached_tokens", "cache_write_tokens",
+                     "cache_write_1h_tokens" (only where there are any)}}
 
 `request_id` is the gateway's id of the request. The interceptor stored the
 request's admission estimate under it (EST#est#<request_id> / EST), and that
@@ -38,7 +39,8 @@ charges nothing and writes nothing here (handler).
 The input is whole. Two parts of it have rates of their own: the tokens read
 from a prompt cache (`cached_tokens`) and those written to one
 (`cache_write_tokens`). The rest is charged at the input rate (_input_classes,
-_charge).
+_charge). Of the tokens written, those that live one hour
+(`cache_write_1h_tokens`) have a rate of their own (_one_hour_writes).
 
 Environment: TABLE (single-table name), SNS_TOPIC (threshold alerts),
 SOFT_DEFAULT/HARD_DEFAULT. Rates come from the DynamoDB pricing catalog
@@ -167,6 +169,14 @@ def _input_classes(detail: dict, model: str) -> tuple[int, int, int]:
         )
         return whole, 0, 0
     return whole, read, written
+
+
+def _one_hour_writes(usage: dict, est: dict, written: int) -> int:
+    """How many of the `written` tokens live one hour: the count handed over
+    with the usage or, for a stream, the one the interceptor kept on the
+    estimate when the reply began. Never more than were written."""
+    noted = int(float(est.get("cache_write_1h_tokens", {}).get("N", "0")))
+    return min(written, _event_count(usage, "cache_write_1h_tokens") or max(0, noted))
 
 
 def _estimate_key(request_id: str) -> dict:
@@ -300,8 +310,9 @@ def _counter_and_estimate_updates(
 
 def _charge(usage: dict, est: dict):
     """Price a reply's counts as its estimate says the request was admitted
-    and write the debit in one transaction. Each of the three parts of the
-    input (read from a cache, written to one, the rest) has its rate."""
+    and write the debit in one transaction. Each part of the input (read from
+    a cache, written to one for an hour, written for less, the rest) has its
+    rate."""
     request_id = usage["request_id"]
     sub = est["sub"]["S"]
     ts = int(usage.get("ts") or time.time())
@@ -312,6 +323,8 @@ def _charge(usage: dict, est: dict):
     # the interceptor holds every request to the standard tier
     tier, context = "standard", "default"
     tin, tcached, twritten = _input_classes(usage, model)
+    t1h = _one_hour_writes(usage, est, twritten)
+    tshort = twritten - t1h
     tout = _event_count(usage, "output_tokens")
 
     entry = _catalog_entry(model)
@@ -319,34 +332,41 @@ def _charge(usage: dict, est: dict):
     res_out = resolve_rate(entry, "output", tier=tier, routing=routing, context=context)
     rin, rout = res_in.per_token(), res_out.per_token()
     # A cache direction is resolved only for a count that is charged. A write
-    # is priced at the lifetime the lane writes with: 5 minutes for a Claude
-    # model (the Messages API's default), 30 minutes for any other. A lifetime
-    # the catalog does not hold takes the undated write rate, which is that
-    # rate and no substitution; a cache count priced at the input rate is one.
+    # not reported as a one-hour one is priced at the lifetime the lane writes
+    # with: 5 minutes for a Claude model (the Messages API's default), 30
+    # minutes for any other. Where the catalog does not hold that lifetime it
+    # takes the undated write rate, which is that rate and no substitution. A
+    # one-hour write at any rate but its own is a substitution, and so is a
+    # cache count priced at the input rate.
     where = {"tier": tier, "routing": routing, "context": context}
     used = [res_in, res_out]
-    from_input = False
-    rread = rwrite = None
+    substituted = False
+    rread = rwrite = r1h = None
     if tcached:
         res_read, at_input = _cache_rate(entry, "cache_read", res_in, **where)
-        rread, from_input = res_read.per_token(), from_input or at_input
+        rread, substituted = res_read.per_token(), at_input
         used.append(res_read)
-    if twritten:
+    if tshort:
         write_direction = "cache_write_5m" if model.startswith("anthropic.") else "cache_write_30m"
         res_write, at_input = _cache_rate(entry, write_direction, res_in, **where)
-        rwrite, from_input = res_write.per_token(), from_input or at_input
+        rwrite, substituted = res_write.per_token(), substituted or at_input
         used.append(res_write)
+    if t1h:
+        res_1h, _ = _cache_rate(entry, "cache_write_1h", res_in, **where)
+        r1h = res_1h.per_token()
+        substituted = substituted or res_1h.matched_direction not in ("cache_write_1h", None)
+        used.append(res_1h)
     unpriced = any(res.per_token() is None for res in used)
     tplain = tin - tcached - twritten
     usd = 0.0 if unpriced else round(
-        tplain * rin + tcached * (rread or 0) + twritten * (rwrite or 0) + tout * rout, 8)
+        tplain * rin + tcached * (rread or 0) + tshort * (rwrite or 0) + t1h * (r1h or 0) + tout * rout, 8)
     # pricing source drives the ledger's price_source (override|aws-published|unpriced)
     price_source = "unpriced" if unpriced else (
         res_in.source if res_in.source == res_out.source else res_in.source or res_out.source)
     # the version stamp is the offer version of the row that supplied the rate
     # (or the override stamp) — truthful provenance per row (Requirement 8.3)
     price_version = (res_in.version or res_out.version or "none") if not unpriced else "none"
-    rate_fallback = bool(from_input or any(res.routing_fallback or res.tier_fallback for res in used))
+    rate_fallback = bool(substituted or any(res.routing_fallback or res.tier_fallback for res in used))
     if unpriced:
         _metric("UnpricedModel", dims={"Model": model[:64]})
     else:
@@ -385,11 +405,15 @@ def _charge(usage: dict, est: dict):
     # the rate each cache count of this row was charged at
     if tcached:
         ledger_item["rate_cache_read"] = {"N": str(rread or 0)}
-    if twritten:
+    if tshort:
         ledger_item["rate_cache_write"] = {"N": str(rwrite or 0)}
+    if t1h:
+        # part of tokens_cache_write
+        ledger_item["tokens_cache_write_1h"] = {"N": str(t1h)}
+        ledger_item["rate_cache_write_1h"] = {"N": str(r1h or 0)}
     if rate_fallback:
         # tier/routing/context substitution occurred, or a cache count was
-        # charged at the input rate — auditable (Req 7.9)
+        # charged at another direction's rate — auditable (Req 7.9)
         ledger_item["rate_fallback"] = {"BOOL": True}
         matched = res_in.matched_routing or res_out.matched_routing
         if matched and matched != routing:

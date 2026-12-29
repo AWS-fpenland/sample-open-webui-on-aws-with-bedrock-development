@@ -820,6 +820,93 @@ def test_a_claude_model_called_through_a_profile_writes_with_the_claude_lifetime
     assert _row(table)["rate_cache_write"] == {"N": "2.5e-06"}
 
 
+# ── cache writes that live one hour ─────────────────────────────────────────
+# `cache_write_1h_tokens` of the tokens written: handed over with the usage, or
+# kept on the estimate when a stream began.
+
+R_1H = 4.4e-06
+
+
+@pytest.mark.parametrize("where", ["handed over", "on the estimate"])
+@pytest.mark.parametrize("one_hour, charged", [
+    (0, 0), (300, 300), (100, 100),
+    (301, 300), (9_000_000, 300),  # never more than were written
+    (-5, 0),
+])
+def test_a_one_hour_write_is_charged_at_its_own_rate(table, where, one_hour, charged):
+    table.put(CLAUDE_CACHE_ROW)
+    counts = dict(CACHED)
+    if where == "handed over":
+        counts["cache_write_1h_tokens"] = one_hour
+    else:
+        table.open_estimate("req-1", "alice", TS - 5, usd="0", cache_write_1h_tokens={"N": str(one_hour)})
+    reply(table, **counts)
+    row, short = _row(table), 300 - charged
+    assert float(row["usd"]["N"]) == pytest.approx(
+        100 * R_IN + 600 * R_READ + short * R_WRITE + charged * R_1H + 100 * R_OUT, abs=1e-12)
+    assert _split(row) == (1000, 600, 300, 100)  # tokens_cache_write stays every write
+    assert row.get("tokens_cache_write_1h") == ({"N": str(charged)} if charged else None)
+    assert row.get("rate_cache_write_1h") == ({"N": "4.4e-06"} if charged else None)
+    assert row.get("rate_cache_write") == ({"N": "2.75e-06"} if short else None)
+    assert "rate_fallback" not in row
+    assert table.counter()["used_in"] == 1000
+
+
+def test_the_count_handed_over_goes_before_the_one_on_the_estimate(table):
+    table.put(CLAUDE_CACHE_ROW)
+    table.open_estimate("req-1", "alice", TS - 5, usd="0", cache_write_1h_tokens={"N": "50"})
+    reply(table, **CACHED, cache_write_1h_tokens=200)
+    assert _row(table)["tokens_cache_write_1h"] == {"N": "200"}
+
+
+def test_an_input_that_cannot_be_split_has_no_one_hour_write(table):
+    table.put(CLAUDE_CACHE_ROW)
+    reply(table, cached_tokens=900, cache_write_tokens=101, cache_write_1h_tokens=101)
+    row = _row(table)
+    assert row["usd"] == {"N": str(USD)} and not [k for k in row if k.endswith("_1h")]
+
+
+@pytest.mark.parametrize("override, published, rate, flagged", [
+    (None, {"input": 2.2, "output": 11.0, "cache_write": 2.75}, 2.75e-06, True),
+    (None, {"input": 2.2, "output": 11.0, "cache_write_5m": 2.75}, 2.2e-06, True),
+    (None, {"input": 2.2, "output": 11.0}, 2.2e-06, True),
+    ({"cache_write_1h": 3.0}, {"input": 2.2, "output": 11.0, "cache_write_1h": 4.4}, 3e-06, False),
+    ({"cache_write": 1.25}, {"input": 2.2, "output": 11.0, "cache_write_1h": 4.4}, 1.25e-06, True),
+    ({"input": 1.0, "output": 5.0}, {"input": 2.2, "output": 11.0, "cache_write_1h": 4.4}, 1e-06, True),
+])
+def test_a_one_hour_write_at_another_rate_is_flagged(table, override, published, rate, flagged):
+    table.put(_grid_row(MODEL, {"in_region": {"standard": {"default": published}}}))
+    if override:
+        table.put(_override(override))
+    reply(table, input_tokens=1000, output_tokens=0, cache_write_tokens=1000, cache_write_1h_tokens=1000)
+    row = _row(table)
+    assert float(row["rate_cache_write_1h"]["N"]) == pytest.approx(rate, rel=1e-9)
+    assert float(row["usd"]["N"]) == pytest.approx(1000 * rate, abs=1e-12)
+    assert ("rate_fallback" in row) == flagged
+
+
+def test_a_one_hour_write_is_priced_at_the_routing_admitted(table):
+    rates = {"input": 2.2, "output": 11.0, "cache_write_1h": 4.4}
+    table.put(_grid_row(MODEL, {"in_region": {"standard": {"default": rates}},
+                                "global": {"standard": {"default": {**rates, "cache_write_1h": 4.0}}}}))
+    reply(table, model=f"global.{MODEL}", cache_write_tokens=300, cache_write_1h_tokens=300)
+    assert _row(table)["rate_cache_write_1h"] == {"N": "4e-06"}
+
+
+def test_a_one_hour_write_at_its_own_rate_leaves_the_flag_of_a_read(table):
+    table.put(_grid_row(MODEL, {"in_region": {"standard": {"default": {
+        "input": 2.2, "output": 11.0, "cache_write_1h": 4.4}}}}))
+    reply(table, **CACHED, cache_write_1h_tokens=300)
+    assert _row(table)["rate_fallback"] == {"BOOL": True}
+
+
+def test_a_one_hour_write_of_a_model_with_no_price_row_settles_unpriced(table):
+    reply(table, model="vendor.never-published", **CACHED, cache_write_1h_tokens=300)
+    row = _row(table)
+    assert row["unpriced"] == {"BOOL": True} and float(row["usd"]["N"]) == 0.0 and "rate_fallback" not in row
+    assert (row["tokens_cache_write_1h"], row["rate_cache_write_1h"]) == ({"N": "300"}, {"N": "0"})
+
+
 def _override(rates):
     return {"pk": {"S": f"PRICING#{MODEL}"}, "sk": {"S": "OVERRIDE"}, "_UNIT": {"S": "USD/1M-tokens"},
             "scope": {"S": "ALL"}, "rates": {"M": {d: {"N": str(r)} for d, r in rates.items()}},
