@@ -5,6 +5,14 @@ SPDX-License-Identifier: MIT-0
 
 # 00 — Morning Report: metering / tracking / enforcement design run (overnight 2026-07-14 → 15)
 
+> **Correction, 2026-12-29.** This record says that a response interceptor
+> cannot see a streamed reply. AWS has since added response interception for
+> streamed replies of inference targets, and the module uses it: the interceptor
+> reads the provider's usage at the end of each reply, and that is what a charge is
+> made from ([`METERING.md`](../../METERING.md#where-a-charge-comes-from)). The text below is
+> kept as it was written; the places that say otherwise are marked *(corrected
+> above)*.
+
 ## 1. Outcome and recommendation, in two sentences
 
 The research-and-design run is complete: four evidence tracks (AWS primitives, prior
@@ -25,7 +33,7 @@ module inside this repo whose off-state is bit-identical to today's sample.**
 
 - **Token source of truth vs the invoice.** No single source on our path is per-call
   accurate *and* invoice-authoritative: gateway response interception doesn't exist for
-  streams (docs now say it explicitly), Bedrock invocation logging doesn't cover
+  streams (docs now say it explicitly) *(corrected above)*, Bedrock invocation logging doesn't cover
   mantle, and `AWS/BedrockMantle` CloudWatch metrics turned out to be unreliable in
   practice (our spike-night traffic never appeared, even 4 h later). Resolution: a
   three-layer ladder — per-call truth from the provider's own `usage` block (spike-
@@ -106,7 +114,7 @@ module inside this repo whose off-state is bit-identical to today's sample.**
   E2E; interceptor crash = fail-closed + stack-trace leak (defaulted exceptionLevel).
 - **Current-docs citations that decided things (all retrieved 2026-07-14/15, URLs in
   `01-LANDSCAPE.md` + `research/`):** "Interceptors are not yet supported in streaming
-  mode" (the RESPONSE-interceptor trap, now explicit); "use Projects instead" (AIP
+  mode" (the RESPONSE-interceptor trap, now explicit) *(corrected above)*; "use Projects instead" (AIP
   exclusion); "not currently captured by invocation logging" (mantle); mantle TPM
   quotas incl. mid-generation output cutoff; Budgets 8–24 h latency + monthly-only
   actions; CE usage-type unit = 1K tokens (confirmed against live rows to the cent);

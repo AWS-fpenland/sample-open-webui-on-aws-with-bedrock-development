@@ -11,24 +11,22 @@ a model answers.
 
   MODE=block    a synthetic user pinned over a ~zero quota calls the gateway;
                 anything other than HTTP 429/quota_exceeded ⇒ BlockCanaryFailure.
-  MODE=capture  a synthetic user emits a usage event to the metering bus and
-                asserts its counter settles (req_count increments) within 60 s;
-                no settle ⇒ CaptureCanaryFailure. This exercises the
-                bus → debit → transactional-settle pipeline the seeded filter
-                feeds. (Filter emission itself is proven at deploy-verify and
-                watched by the capture-liveness alarm.)
+  MODE=capture  a synthetic user sends one streamed request on each lane named
+                in SERVED_LANES and asserts that its counter settles every one
+                of them (req_count rises by the number of lanes) within 60 s;
+                a lane that does not answer 200, or a reply that does not
+                settle ⇒ CaptureCanaryFailure. This exercises what charges a
+                reply: the interceptor reading the usage in the stream, the
+                gateway's request id joining it to the estimate, the hand-over
+                to the debit function and the transactional settle.
   MODE=served   a synthetic user whose limit admits it sends one request on
                 each lane named in SERVED_LANES (chat/completions, responses,
                 messages), asking for the fewest output tokens the lane takes;
                 any lane that does not answer 200 with a model's reply ⇒
-                ServedCanaryFailure. This is the only one of the three whose
-                request reaches a model: it exercises the gateway's
-                authorizer, the interceptor's admission, the gateway role's
-                call to Bedrock and the model's answer. After each reply it
-                sends the usage event the application's filter would have
-                sent, so the estimate the admission wrote is settled at the
-                reply's own token counts (docs/METERING.md, "The served
-                canary").
+                ServedCanaryFailure. It exercises the gateway's authorizer, the
+                interceptor's admission, the gateway role's call to Bedrock
+                and the model's answer, which is not streamed
+                (docs/METERING.md, "The served canary").
 
 The canary manages its own Cognito user at runtime (AdminGetUser →
 AdminCreateUser for a user that is not there), sets its password from the
@@ -41,14 +39,8 @@ group check lets that group through, and it gives no role in the application
 and no cost-center group) and
 discovers the gateway URL from SSM — both written by the gateway stack —
 so no CloudFormation cycle exists between the metering and gateway stacks.
-Canary usage events are tagged source=CANARY, and so are their ledger rows.
-The served canary's calls are real and are counted as spend. The capture
-canary's event has no model call behind it and is not: the capture canary
-marks its own user's policy row (`synthetic`), and the debit function settles
-an event of a subject so marked without dollars and outside SettledUSD and
-SettledCalls (metering/debit/index.py, _is_synthetic). The mark is a row of
-the table, not a field of the event: the application's role may put events on
-the bus and cannot write the table.
+The capture and served canaries' calls are real: they are settled as any other
+request is and are counted as spend.
 
 Every run that completes reports exactly one of <Mode>CanaryOK or
 <Mode>CanaryFailure; a run that ends in an error reports Failure and fails.
@@ -66,7 +58,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 
 import boto3
 from botocore.exceptions import ClientError
@@ -76,7 +67,6 @@ log.setLevel(logging.INFO)
 
 MODE = os.environ["MODE"]  # block | capture | served
 TABLE = os.environ["TABLE"]
-BUS = os.environ.get("BUS", "")
 USER_POOL_ID = os.environ["USER_POOL_ID"]
 CLIENT_ID = os.environ["CLIENT_ID"]
 PASSWORD_SECRET_ARN = os.environ["PASSWORD_SECRET_ARN"]
@@ -87,7 +77,7 @@ USERNAME = os.environ.get("USERNAME", f"metering-{MODE}-canary@example.invalid")
 CANARY_GROUP = os.environ.get("CANARY_GROUP", "metering-canary")
 MODEL = os.environ.get("CANARY_MODEL", "qwen.qwen3-32b")
 TARGET_PREFIX = os.environ.get("TARGET_PREFIX", "bedrock/")
-# The served canary's lanes and the model it asks on each: a JSON object,
+# The capture and served canaries' lanes and the model they ask on each: a JSON object,
 # lane → model id (infra/lib/served-canary-settings.ts checks and sets it).
 SERVED_LANES = os.environ.get(
     "SERVED_LANES", '{"chat/completions": "qwen.qwen3-32b", "responses": "openai.gpt-oss-20b"}'
@@ -97,7 +87,6 @@ idp = boto3.client("cognito-idp")
 ddb = boto3.client("dynamodb")
 ssm = boto3.client("ssm")
 sm = boto3.client("secretsmanager")
-events = boto3.client("events")
 cw = boto3.client("cloudwatch")
 
 
@@ -155,7 +144,7 @@ def _sub(token: str) -> str:
     return claims["sub"]
 
 
-def _set_policy(sub: str, hard_usd: str, synthetic: bool = False):
+def _set_policy(sub: str, hard_usd: str):
     """Set the canary user's policy row to the canary's own values, every run.
 
     The row is this function's: a run does not depend on what an earlier run,
@@ -164,15 +153,10 @@ def _set_policy(sub: str, hard_usd: str, synthetic: bool = False):
     is removed, so the row a run leaves is the row a first run creates.
     created_at is written once and kept (the console's policy list shows it).
 
-    With `synthetic` the row also says that this user's usage events have no
-    model call behind them (the capture canary's): the debit function reads it
-    there and settles such an event without dollars. It is written at every
-    run, before the event is sent, because an edit through the admin API
-    replaces the row and with it the mark. Without it the mark is removed:
-    the block and served canaries' requests are real, whatever user they are
-    given.
+    A `synthetic` mark that the capture canary of an earlier version left on the
+    row is removed: every request of a canary is real.
     """
-    names = {"#state": "state", "#note": "note"}
+    names = {"#state": "state", "#note": "note", "#synthetic": "synthetic"}
     values = {
         ":limit": {"N": hard_usd},
         ":rpm": {"N": "60"},
@@ -180,19 +164,14 @@ def _set_policy(sub: str, hard_usd: str, synthetic: bool = False):
         ":policy": {"S": "POLICY"},
         ":now": {"N": str(int(time.time()))},
     }
-    names["#synthetic"] = "synthetic"
-    mark = ""
-    if synthetic:
-        mark = ", #synthetic = :yes"
-        values[":yes"] = {"BOOL": True}
     ddb.update_item(
         TableName=TABLE,
         Key={"pk": {"S": f"POLICY#USER#{sub}"}, "sk": {"S": "POLICY"}},
         UpdateExpression=(
             "SET hard_limit_usd = :limit, soft_limit_usd = :limit, rpm_limit = :rpm, #note = :note, "
             # estimates-GSI stamp: the console's policy list queries state=POLICY
-            f"#state = :policy, created_at = if_not_exists(created_at, :now){mark} "
-            "REMOVE override_until, updated_by, updated_at" + ("" if synthetic else ", #synthetic")
+            "#state = :policy, created_at = if_not_exists(created_at, :now) "
+            "REMOVE override_until, updated_by, updated_at, #synthetic"
         ),
         ExpressionAttributeNames=names,
         ExpressionAttributeValues=values,
@@ -306,47 +285,7 @@ def run_block(sub: str, token: str):
         log.error(f"BLOCK CANARY FAILED: status={status} code={code} body={json.dumps(body)[:300]}")
 
 
-def run_capture(sub: str, token: str):
-    # The policy is set each run, with the mark that this user's usage is
-    # made up (the debit function settles the event below without dollars);
-    # the counter is the pipeline's to write and this canary only reads it.
-    _set_policy(sub, "1000", synthetic=True)
-    window = time.strftime("%Y-%m", time.gmtime())
-    before = int(_counter(sub, window).get("req_count", {}).get("N", "0"))
-    events.put_events(
-        Entries=[
-            {
-                "Source": "openwebui.metering",
-                "DetailType": "usage",
-                "EventBusName": BUS,
-                "Detail": json.dumps(
-                    {
-                        "sub": sub,
-                        "groups": ["canary"],
-                        "model": MODEL,
-                        "response_id": f"canary-{uuid.uuid4().hex}",
-                        "input_tokens": 1000,
-                        "output_tokens": 100,
-                        "source": "CANARY",
-                        "ts": int(time.time()),
-                    }
-                ),
-            }
-        ]
-    )
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        after = int(_counter(sub, window).get("req_count", {}).get("N", "0"))
-        if after > before:
-            _metric("CaptureCanaryOK")
-            log.info(f"capture canary OK (req_count {before}→{after})")
-            return
-        time.sleep(5)
-    _metric("CaptureCanaryFailure")
-    log.error("CAPTURE CANARY FAILED: usage event did not settle within 60s")
-
-
-# ── The served canary ───────────────────────────────────────────────────────
+# ── The canaries whose requests reach a model ────────────────────────────────
 
 # The user's limit for a month, USD. Its own traffic cannot reach it: an
 # hourly run of three lanes is 2,232 calls in a 31-day month, each of a
@@ -360,6 +299,9 @@ SERVED_LIMIT_USD = "100"
 # longer than that ends the run at the function's time-out, which the silent
 # alarm sees.
 SERVED_TIMEOUT_S = 30
+# The capture canary also waits for the settlements, inside the same two minutes.
+CAPTURE_TIMEOUT_S = 15
+CAPTURE_SETTLE_S = 60
 
 
 # The two OpenAI lanes say `store: false`, as a chat of the deployment does by
@@ -404,12 +346,11 @@ def _is_messages_reply(body: dict) -> bool:
     return body.get("type") == "message" and isinstance(body.get("content"), list)
 
 
-# lane → (the request's body for a model, what a model's reply looks like,
-# the reply's input and output token counts in `usage`)
+# lane → (the request's body for a model, what a model's reply looks like)
 SERVED = {
-    "chat/completions": (_served_chat, _is_chat_reply, ("prompt_tokens", "completion_tokens")),
-    "responses": (_served_responses, _is_responses_reply, ("input_tokens", "output_tokens")),
-    "messages": (_served_messages, _is_messages_reply, ("input_tokens", "output_tokens")),
+    "chat/completions": (_served_chat, _is_chat_reply),
+    "responses": (_served_responses, _is_responses_reply),
+    "messages": (_served_messages, _is_messages_reply),
 }
 
 
@@ -440,50 +381,43 @@ def _error_code(body: dict) -> str:
     return ""
 
 
-def _count(usage, name: str) -> int:
-    value = usage.get(name) if isinstance(usage, dict) else None
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
-
-
-def _settle_served(sub: str, lane: str, model: str, body: dict):
-    """Send the usage event of one served call, as the application's filter
-    does for a chat's: the debit function settles the admission's estimate at
-    the reply's own counts. It is not part of the verdict: an event that
-    cannot be sent leaves the estimate to the sweeper, which refunds it."""
-    _, _, (tokens_in, tokens_out) = SERVED[lane]
-    usage = body.get("usage")
-    reply_id = body.get("id")
-    try:
-        answer = events.put_events(
-            Entries=[
-                {
-                    "Source": "openwebui.metering",
-                    "DetailType": "usage",
-                    "EventBusName": BUS,
-                    "Detail": json.dumps(
-                        {
-                            "sub": sub,
-                            "groups": ["canary"],
-                            "model": model,
-                            "lane": lane,
-                            "response_id": (
-                                reply_id if isinstance(reply_id, str) and reply_id else f"canary-{uuid.uuid4().hex}"
-                            ),
-                            "input_tokens": _count(usage, tokens_in),
-                            "output_tokens": _count(usage, tokens_out),
-                            "source": "CANARY",
-                            "ts": int(time.time()),
-                        }
-                    ),
-                }
-            ]
+def run_capture(sub: str, token: str):
+    # The counter is the pipeline's to write; this canary only reads it.
+    lanes = _served_lanes()
+    _set_policy(sub, SERVED_LIMIT_USD)
+    url = _gateway_url()
+    window = time.strftime("%Y-%m", time.gmtime())
+    before = int(_counter(sub, window).get("req_count", {}).get("N", "0"))
+    failed = []
+    for lane, model in lanes.items():
+        payload = {**SERVED[lane][0](f"{TARGET_PREFIX}{model}"), "stream": True}
+        try:
+            status, body = _post(token, f"{url}/v1/{lane}", payload, CAPTURE_TIMEOUT_S)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            status, body = type(e).__name__, {}
+        if status != 200:
+            failed.append(lane)
+            log.error(f"CAPTURE CANARY: no reply to settle on lane={lane} status={status} code={_error_code(body)}")
+    # A run over the turn of a month finds its replies in the new month's counter.
+    deadline = time.time() + CAPTURE_SETTLE_S
+    due = len(lanes) - len(failed)
+    settled = 0
+    while due and settled < due:
+        settled = int(_counter(sub, window).get("req_count", {}).get("N", "0")) - before
+        month = time.strftime("%Y-%m", time.gmtime())
+        if month != window:
+            settled += int(_counter(sub, month).get("req_count", {}).get("N", "0"))
+        if settled >= due or time.time() >= deadline:
+            break
+        time.sleep(5)
+    if failed or settled < due:
+        _metric("CaptureCanaryFailure")
+        log.error(
+            f"CAPTURE CANARY FAILED: {max(settled, 0)} of {len(lanes)} replies settled within {CAPTURE_SETTLE_S}s"
         )
-        # an entry the bus refused comes back counted, not raised
-        cause = "FailedEntry" if answer.get("FailedEntryCount") else ""
-    except Exception as e:  # noqa: BLE001 — the verdict stands without it
-        cause = type(e).__name__
-    if cause:
-        log.warning(f"served canary: usage event for lane={lane} not sent ({cause}); the sweeper refunds its estimate")
+    else:
+        _metric("CaptureCanaryOK")
+        log.info(f"capture canary OK (settled a streamed reply on {', '.join(lanes)})")
 
 
 def run_served(sub: str, token: str):
@@ -495,7 +429,7 @@ def run_served(sub: str, token: str):
     failed = []
     # Every lane is called, also after one that failed: the run says which.
     for lane, model in lanes.items():
-        payload, is_reply, _ = SERVED[lane]
+        payload, is_reply = SERVED[lane]
         try:
             status, body = _post(token, f"{url}/v1/{lane}", payload(f"{TARGET_PREFIX}{model}"), SERVED_TIMEOUT_S)
         except (OSError, ValueError, http.client.HTTPException) as e:
@@ -505,10 +439,8 @@ def run_served(sub: str, token: str):
             log.error(f"SERVED CANARY FAILED: lane={lane} status=none code={type(e).__name__} body={{}}")
             continue
         if status == 200 and is_reply(body):
-            _settle_served(sub, lane, model, body)
             continue
-        # Refused, or answered 200 with something that is not a model's reply
-        # (an estimate the admission wrote is then the sweeper's to refund).
+        # Refused, or answered 200 with something that is not a model's reply.
         failed.append(lane)
         log.error(
             f"SERVED CANARY FAILED: lane={lane} status={status} code={_error_code(body)} "

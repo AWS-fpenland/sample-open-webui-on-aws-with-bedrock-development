@@ -5,6 +5,14 @@ SPDX-License-Identifier: MIT-0
 
 # Track D — Accuracy & Reconciliation: making metered numbers trustworthy against the AWS invoice
 
+> **Correction, 2026-12-29.** This record says that a response interceptor
+> cannot see a streamed reply. AWS has since added response interception for
+> streamed replies of inference targets, and the module uses it: the interceptor
+> reads the provider's usage at the end of each reply, and that is what a charge is
+> made from ([`METERING.md`](../../../METERING.md#where-a-charge-comes-from)). The text below is
+> kept as it was written; the places that say otherwise are marked *(corrected
+> above)*.
+
 Research session 2026-07-14/15 (overnight). Every load-bearing claim below is sourced to a URL
 fetched this session or a read-only AWS CLI probe run this session (profile `prod`, us-east-1,
 account 8895********). Items that could not be verified are marked `[unverified]` and repeated in
@@ -12,7 +20,7 @@ the CLAIMED/UNVERIFIED section at the bottom.
 
 Cross-references: `04-SPIKE-FINDINGS.md` (S4/S5 usage-through-gateway, S6 Projects, S8 telemetry
 gaps), `research/track-b-prior-art.md` (industry patterns P1/P2), `research/track-c-gateway-internals.md`
-(no RESPONSE interceptor in streaming mode).
+(no RESPONSE interceptor in streaming mode) *(corrected above)*.
 
 ---
 
@@ -124,7 +132,7 @@ Where each capture point sits on the abort-loss spectrum (our stack):
 |---|---|---|---|
 | **AWS bill (CE/CUR usage types)** | ✔ always | ✔ always (billed tokens) | Ground truth; 1K-token granularity, ≥daily lag (§5) |
 | **Provider-side logs/metrics** (`AWS/BedrockMantle` CW) | ✖ unreliable | ✖ unreliable | S8: spike-night traffic never appeared even at +4 h — not a metering or reconciliation source today |
-| **Gateway interceptor** | ✖ (request only) | ✖ | Track C: RESPONSE interceptors "not yet supported in streaming mode" for HTTP/inference targets — token usage cannot be observed at the gateway response hop for streaming traffic |
+| **Gateway interceptor** | ✖ (request only) | ✖ | Track C: RESPONSE interceptors "not yet supported in streaming mode" for HTTP/inference targets — token usage cannot be observed at the gateway response hop for streaming traffic *(corrected above)* |
 | **OWUI backend (pipe lane)** | ✔ (pipe parses `message_start`/`message_delta`) | ✖/partial — the pipe generator is consumed by OWUI's response task; on client disconnect the task is cancelled and the tail is never read `[mechanism unverified in OWUI source]` | Our code: `pipe/gateway_anthropic_pipe.py` L279–415 |
 | **OWUI DB (`message.usage`, native lanes)** | ✔ only if the final usage chunk was requested AND received | ✖ | Chat-completions lane additionally requires OWUI's per-model `capabilities.usage` flag or interceptor body-mutation (S4 corollary + S5) |
 
@@ -344,7 +352,7 @@ Capture points: **A** = OWUI DB (`message.usage`, written by OWUI when the strea
 contains usage), **B** = pipe-emitted usage (our manifold pipe synthesizes an OpenAI-shape usage
 chunk from `message_start`/`message_delta` — `pipe/gateway_anthropic_pipe.py` L279–415, valve
 `EMIT_USAGE`, verified in-repo this session), **C** = interceptor (request-only; Track C: response
-interception impossible for streaming), **D** = bill (usage types).
+interception impossible for streaming) *(corrected above)*, **D** = bill (usage types).
 
 | Lane | A: OWUI DB | B: pipe | C: interceptor | D: bill | Miss risk | Double-count risk |
 |---|---|---|---|---|---|---|

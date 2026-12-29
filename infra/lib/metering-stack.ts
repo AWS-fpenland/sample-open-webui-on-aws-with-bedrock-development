@@ -85,10 +85,10 @@ type CanaryMode = 'block' | 'capture' | 'served';
  *   USE#<sub>#<yyyy-mm> / COUNTER  per-user window counters (used + estimates)
  *   GROUP#<g>#<yyyy-mm> / COUNTER  async group rollups (ceilings, not chargeback)
  *   RPM#<sub>#<minute> / RPM       per-minute rate buckets (TTL)
- *   EST#<key> / EST                open admission estimates (sweeper-resolved)
+ *   EST#est#<request id> / EST     one admission estimate per request, settled by its reply's usage or closed by the sweeper
+ *   EST#est#<request id> / SEEN    what that request's reply has shown so far: counts and times (TTL 7 days)
  *   LEDGER#<yyyy-mm-dd> / ts#key   append-only usage ledger (TTL ~15 months)
- *   IDEM#<key>[#in#out] / IDEM     one per settled usage event that is not a message sum (its ledger row's TTL)
- *   DEBITED#<digest> / DEBITED     tokens charged so far for one message's summed usage (its last ledger row's TTL)
+ *   IDEM#…, DEBITED#…              written by earlier versions only; they expire by their TTL
  *   AUDIT#<yyyy-mm-dd> / ts#actor  admin-action audit records
  */
 export class MeteringStack extends cdk.Stack {
@@ -195,7 +195,10 @@ export class MeteringStack extends cdk.Stack {
       conditions: { StringEquals: { 'cloudwatch:namespace': 'Metering' } },
     });
 
-    // ── Debit Lambda: settle usage events (transactional, idempotent) ─────
+    // ── Debit Lambda: settle each reply's usage (transactional, once) ─────
+    // Invoked asynchronously by the gateway interceptor, by name, with the
+    // usage it read in the reply (lib/gateway-stack.ts, DEBIT_FUNCTION). A
+    // failed run is tried twice more and then kept in the queue below.
     const debitDlq = new sqs.Queue(this, 'DebitDlq', {
       queueName: `${envPrefix}open-webui-metering-debit-dlq`,
       retentionPeriod: cdk.Duration.days(14),
@@ -214,31 +217,19 @@ export class MeteringStack extends cdk.Stack {
       environment: {
         TABLE: this.table.tableName,
         SNS_TOPIC: this.alertsTopic.topicArn,
-        GROUP_ORDER: JSON.stringify(
-          JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'config', 'metering-groups.json'), 'utf-8')).groups ?? [],
-        ),
         HARD_DEFAULT_USD: '5',
         SOFT_DEFAULT_USD: '4',
       },
       logRetention: logs.RetentionDays.ONE_MONTH,
       deadLetterQueue: debitDlq,
     });
-    // Debit writes ledger/IDEM/EST/counters + reads estimates — table-scoped only.
+    // Debit reads and settles the estimate, writes ledger and counters — table-scoped only.
     this.table.grantReadWriteData(debitFn);
     this.alertsTopic.grantPublish(debitFn);
     debitFn.addToRolePolicy(metricsPolicy);
 
-    new events.Rule(this, 'UsageRule', {
-      eventBus: this.bus,
-      description: 'Usage events from the seeded metering filter (the interceptor writes estimates to DynamoDB directly)',
-      eventPattern: { source: ['openwebui.metering'], detailType: ['usage'] },
-      targets: [
-        new targets.LambdaFunction(debitFn, {
-          deadLetterQueue: debitDlq,
-          retryAttempts: 2,
-        }),
-      ],
-    });
+    // The bus above still takes the usage events of the application's filter.
+    // No rule reads them: they set no charge.
 
     // ── Sweeper: resolve orphaned admission estimates (refund by default) ──
     const sweeperFn = new lambda.Function(this, 'SweeperFn', {
@@ -252,11 +243,22 @@ export class MeteringStack extends cdk.Stack {
         TABLE: this.table.tableName,
         MAX_STREAM_SECONDS: '900',
         SWEEPER_MODE: 'refund', // strict deployments: 'settle' (docs/METERING.md)
+        // The rate the input of a stopped reply is charged at on Chat
+        // Completions and Responses: 'cache_read' or 'input' (docs/METERING.md,
+        // "What a stopped reply costs").
+        STOPPED_INPUT_RATE: 'cache_read',
+        DEBIT_FUNCTION: debitFn.functionName,
       },
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
     this.table.grantReadWriteData(sweeperFn);
     sweeperFn.addToRolePolicy(metricsPolicy);
+    // The counts of a reply that was cut, or whose debit failed, go to the
+    // debit function: this function alone, and no version or alias of it.
+    sweeperFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['lambda:InvokeFunction'],
+      resources: [debitFn.functionArn],
+    }));
     // The schedule invokes asynchronously, and Lambda would run a failed
     // asynchronous invocation twice more (about 1 and 3 minutes later): one
     // failed scheduled run would be three runs and up to three Errors. The
@@ -343,6 +345,27 @@ export class MeteringStack extends cdk.Stack {
     });
     unpricedAlarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
 
+    // A reply that was served and is not charged by its usage. The join of a
+    // reply to its estimate is the gateway's request id, which is the same in
+    // the two calls of the interceptor by measurement and not by a promise of
+    // the service's documentation: were it to change, every reply would be
+    // unmatched and, by the sweeper's default, free. So one is enough.
+    const unmatchedAlarm = new cloudwatch.Alarm(this, 'UnmatchedRepliesAlarm', {
+      alarmName: `${envPrefix}open-webui-metering-unmatched-replies`,
+      alarmDescription:
+        'The usage of a reply charged nothing: no request id, no readable usage, no debit queued, or no open '
+        + 'estimate under the id. The sweeper closes the estimate. The cause is in the log of the interceptor '
+        + 'or of the debit function; docs/METERING.md, "Replies that are not matched".',
+      metric: new cloudwatch.Metric({
+        namespace: 'Metering', metricName: 'UnmatchedReplies',
+        statistic: 'Sum', period: cdk.Duration.minutes(15),
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    unmatchedAlarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
+
     // In ENFORCE the interceptor answers 503 or 500, and sends nothing to a
     // model, when metering itself is at fault (METERING_FAULT_REASONS). The
     // caller did nothing wrong and cannot fix it, so the operator is told.
@@ -387,10 +410,11 @@ export class MeteringStack extends cdk.Stack {
 
     // ── Canaries: prove BOTH failure directions hourly (design §4.2/§4.8) ──
     // Block canary: over-quota synthetic user must get 429. Capture canary:
-    // a usage event must settle. Served canary: a request the gateway admits
-    // must be answered by a model, on each lane it is given. They
+    // a streamed reply must settle, on each lane. Served canary: a request
+    // the gateway admits must be answered by a model, on each lane. They
     // authenticate as real Cognito users so the whole JWT→interceptor→DDB
-    // path is exercised; only the served canary's request goes on to Bedrock.
+    // path is exercised; the capture and served canaries' requests go on to
+    // Bedrock and are counted as spend.
     const canaryPassword = new secretsmanager.Secret(this, 'CanaryPassword', {
       secretName: `open-webui/${envPrefix}metering-canary-password`,
       generateSecretString: { excludePunctuation: false, passwordLength: CANARY_PASSWORD_LENGTH },
@@ -401,7 +425,6 @@ export class MeteringStack extends cdk.Stack {
     });
     const canaryEnvCommon = {
       TABLE: this.table.tableName,
-      BUS: this.bus.eventBusName,
       USER_POOL_ID: props.userPool.userPoolId,
       CLIENT_ID: props.canaryClient.userPoolClientId,
       PASSWORD_SECRET_ARN: canaryPassword.secretArn,
@@ -424,7 +447,6 @@ export class MeteringStack extends cdk.Stack {
         logRetention: logs.RetentionDays.ONE_MONTH,
       });
       this.table.grantReadWriteData(fn);
-      this.bus.grantPutEventsTo(fn);
       canaryPassword.grantRead(fn);
       gatewayUrlParam.grantRead(fn);
       fn.addToRolePolicy(new iam.PolicyStatement({
@@ -440,7 +462,7 @@ export class MeteringStack extends cdk.Stack {
         resources: [props.userPool.userPoolArn],
       }));
       fn.addToRolePolicy(metricsPolicy);
-      if (mode === 'served') {
+      if (mode !== 'block') {
         // A run that fails is not tried again: each try is a model call on
         // every lane, and the next hour's run is the next reading.
         fn.configureAsyncInvoke({ retryAttempts: 0 });
@@ -498,11 +520,12 @@ export class MeteringStack extends cdk.Stack {
       return fn;
     };
     mkCanary('block');
-    mkCanary('capture');
-    // The served canary is the same function with a third mode, its own
-    // user, role, schedule and pair of alarms. Its lanes are a setting: a
-    // lane whose model the account cannot call reports Failure every hour.
-    mkCanary('served', { SERVED_LANES: JSON.stringify(props.servedCanaryLanes) });
+    // The three are one function with three modes, each with its own user,
+    // role, schedule and pair of alarms. The lanes of these two are a setting:
+    // a lane whose model the account cannot call reports Failure every hour.
+    const lanes = { SERVED_LANES: JSON.stringify(props.servedCanaryLanes) };
+    mkCanary('capture', lanes);
+    mkCanary('served', lanes);
 
     // ── Reconciler: nightly ledger-vs-invoice drift (design M3) ────────────
     const reconcilerFn = new lambda.Function(this, 'ReconcilerFn', {
@@ -896,6 +919,7 @@ export class MeteringStack extends cdk.Stack {
         new cloudwatch.GraphWidget({ title: 'Canaries (failures)', left: [m('BlockCanaryFailure'), m('CaptureCanaryFailure'), m('ServedCanaryFailure')], width: 8 }),
       ], [
         new cloudwatch.GraphWidget({ title: 'Reconciliation drift % (ALL)', left: [m('ReconciliationDriftPct', 'Maximum', { Model: 'ALL' })], width: 8 }),
+        new cloudwatch.GraphWidget({ title: 'Replies not charged by their usage', left: [m('UnmatchedReplies')], width: 8 }),
       ]],
     });
 

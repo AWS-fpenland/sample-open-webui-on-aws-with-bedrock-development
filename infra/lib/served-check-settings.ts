@@ -16,9 +16,8 @@
  * The check does not need the metering module: it is what asks, on a
  * deployment without it, whether an admitted request is answered by a model.
  * With metering on it runs beside the module's served canary. The module
- * admits its user like any other without a cost-center group, but nothing
- * settles its requests (the check sends no usage event): the sweeper refunds
- * each estimate, and the calls are in no ledger row.
+ * admits its user like any other without a cost-center group and charges its
+ * replies as any other user's: they are in the ledger under that user.
  */
 import { absent } from './data-settings';
 

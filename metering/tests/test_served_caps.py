@@ -322,7 +322,7 @@ def test_without_the_variable_the_row_is_not_read():
     # A function of a version before the switch, or a variable removed by hand.
     mod, built = bare_interceptor()
     assert mod.CAPS_ROW == "off" and mod.caps_ddb is None
-    assert [kw for svc, kw in built if svc == "dynamodb"] == [{}]
+    assert len([kw for svc, kw in built if svc == "dynamodb"]) == 2  # the admission's own, the reply's
 
 
 def test_the_row_is_read_at_most_once_a_minute():
@@ -414,7 +414,7 @@ def test_the_listing_is_answered_when_the_store_and_the_metric_both_fail():
 
 def test_the_row_client_gives_up_within_about_two_seconds():
     mod, built = bare_interceptor(MODEL_CAPS_ROW="on")
-    [config] = [kw["config"] for svc, kw in built if svc == "dynamodb" and "config" in kw]
+    _, config, _ = [kw["config"] for svc, kw in built if svc == "dynamodb"]  # the admission's, the row's, the reply's
     assert (config.connect_timeout, config.read_timeout) == (1, 1)
     assert config.retries == {"total_max_attempts": 1}
     assert mod.caps_ddb is not None

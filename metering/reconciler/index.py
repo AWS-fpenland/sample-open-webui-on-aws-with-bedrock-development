@@ -41,8 +41,8 @@ dropped without a trace:
                   model was called in that Region (docs/METERING.md, "What the
                   reconciliation compares").
 
-A ledger row marked `synthetic` (the capture canary's hourly event, settled
-with no model call behind it) is on neither side: the report counts such rows
+A ledger row marked `synthetic` (written for the capture canary of an earlier
+version, whose hourly event had no model call behind it) is on neither side: the report counts such rows
 and their tokens apart (`synthetic`).
 
 The ledger's model is the id the request named, without its routing scope; the
@@ -58,8 +58,8 @@ cross-Region usage out. Not measured: the usage type of a geographic profile
 Publishes Metering/ReconciliationDriftPct per model and an aggregate; the
 alarm thresholds live in the stack (page >5%, floor 100K tokens/day — below
 the floor drift is statistically meaningless; a single aborted stream shows
-as double-digit %). The unsettled-estimate baseline (aborts, direct callers,
-OWUI-internal calls) is reported separately, not mixed into drift.
+as double-digit %). The unsettled-estimate baseline (replies cut
+before their end, requests the provider refused) is reported separately, not mixed into drift.
 """
 
 import datetime
