@@ -1,5 +1,13 @@
 # Track A — AWS-native metering/enforcement primitives (July 2026)
 
+> **Correction, 2026-12-29.** This record says that a response interceptor
+> cannot see a streamed reply. AWS has since added response interception for
+> streamed replies of inference targets, and the module uses it: the interceptor
+> reads the provider's usage at the end of each reply, and that is what a charge is
+> made from ([`METERING.md`](../../../METERING.md#where-a-charge-comes-from)). The text below is
+> kept as it was written; the places that say otherwise are marked *(corrected
+> above)*.
+
 Research date: 2026-07-14. Region us-east-1, account 8895******** (profile `prod`, read-only probes only).
 Scope: what exists TODAY and whether it reaches OUR path — AgentCore inference gateway (CUSTOM_JWT/Cognito) → connector target `bedrock-mantle` → `bedrock-mantle.us-east-1.api.aws` (OpenAI chat-completions, Responses, Anthropic Messages; streaming SSE).
 
@@ -84,7 +92,7 @@ Evidence keys:
 
 **5d. Interceptors (what the docs say).** [DOC] https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-interceptors-types.html (retrieved 2026-07-14):
 - REQUEST runs before target, RESPONSE before replying. **Inference targets use the HTTP interceptor payload** ("HTTP targets (AgentCore Runtime and passthrough) and inference targets all use this `http` payload structure"); bodies are base64 strings; `headers` passed only with `passRequestHeaders:true`; REQUEST interceptor can return `transformedGatewayRequest` (headers+body — i.e., **can inject/rewrite outbound headers and body**) or short-circuit with `transformedGatewayResponse` (then RESPONSE interceptor does not run).
-- **CRITICAL NEGATIVE:** "HTTP targets support both REQUEST and RESPONSE interceptors **in buffered mode**, in which the gateway buffers the full response before invoking the response interceptor. **Interceptors are not yet supported in streaming mode.**" The per-event streaming RESPONSE-interceptor contract (`isStreamingResponse`, invoked once per eligible event) is documented **for MCP targets only**. ⇒ On our streaming SSE inference lanes, a RESPONSE interceptor cannot observe/count output tokens today; only the REQUEST side is actionable (which matches our live setup: REQUEST interceptor fires on every call incl. /v1/models).
+- **CRITICAL NEGATIVE:** "HTTP targets support both REQUEST and RESPONSE interceptors **in buffered mode**, in which the gateway buffers the full response before invoking the response interceptor. **Interceptors are not yet supported in streaming mode.**" The per-event streaming RESPONSE-interceptor contract (`isStreamingResponse`, invoked once per eligible event) is documented **for MCP targets only**. ⇒ On our streaming SSE inference lanes, a RESPONSE interceptor cannot observe/count output tokens today *(corrected above)*; only the REQUEST side is actionable (which matches our live setup: REQUEST interceptor fires on every call incl. /v1/models).
 - Streaming passthrough: "the gateway passes through the SSE stream from the provider without transformation." [DOC] gateway-target-inference-connector.html.
 
 **5e. Inference target routing (context).** Model-based routing on the `model` body field; `{targetName}/{modelId}` qualified routing; collision → prefer Bedrock target; connector `bedrock-mantle` auto-handles ops/paths/prefix-stripping; outbound auth `GATEWAY_IAM_ROLE` (SigV4) for Bedrock. `/v1/models` returns target-prefixed IDs. [DOC] gateway-target-inference-connector.html (retrieved 2026-07-14). [LIVE] `get-gateway` on `uni-agent-gw-m*********` → `authorizerType: CUSTOM_JWT`, `exceptionLevel: DEBUG`.
@@ -130,7 +138,7 @@ Evidence keys:
 - CloudTrail: no token counts; inference events cost extra (data events).
 - Gateway: **no native usage plans, rate limits, per-user quotas, or token-limit API fields**; no RPM/TPM feature on inference targets in the control plane today.
 - Cedar policy: **cannot reference usage/quota state** — static identity claims + request context only; no counters.
-- RESPONSE interceptors: **do not run in streaming mode for HTTP/inference targets** — no gateway-side output-token counting on our SSE traffic today.
+- RESPONSE interceptors: **do not run in streaming mode for HTTP/inference targets** — no gateway-side output-token counting on our SSE traffic today. *(corrected above)*
 - `AWS/BedrockMantle` has **no per-user dimension** — Project is the finest native slice; everything today lands in `Project="default"`.
 - mantle quotas: per-account per-model per-region only; no per-user granularity; increases via Support case only.
 - Budget Actions: not available for DAILY budget periods; 8–24h reaction latency class.
@@ -140,5 +148,5 @@ Evidence keys:
 ## Decision-relevant synthesis (for 02-DESIGN)
 
 - The native building blocks that DO reach our path: **Projects** (per-team/app attribution: metrics dimension + billed-dollar tags in CE/CUR 2.0 + IAM-scopeable resource + Responses-state isolation), **AWS/BedrockMantle metrics** (near-real-time token telemetry incl. per-request datums at Project+Model), **mantle TPM quotas** (account backstop), **CloudTrail data events** (audit incl. verbatim `metadata`), **Cedar LOG_ONLY/ENFORCE** (identity/model allow-listing once inference action space is confirmed), **REQUEST interceptor** (per-request identity extraction, header/body rewrite — e.g., inject `OpenAI-Project`, clamp `max_tokens`, deny over-budget users via short-circuit 429), **Budgets Actions/CAD** (slow finance guardrail).
-- The blocks that DON'T: AIPs, invocation logging, per-request billing metadata, IAM principal attribution (yet), Cedar usage state, streaming RESPONSE interceptors, any native token-limit/usage-plan API.
+- The blocks that DON'T: AIPs, invocation logging, per-request billing metadata, IAM principal attribution (yet), Cedar usage state, streaming RESPONSE interceptors *(corrected above)*, any native token-limit/usage-plan API.
 - Net: **fast-loop per-user metering/enforcement must be built** (REQUEST-interceptor + own ledger, with usage fed from AWS/BedrockMantle metrics and/or provider-reported usage captured by our pipe lane), while Projects + quotas + Budgets provide the native attribution and backstop layers. Projects-per-team (≤1000) via injected header is the most promising native upgrade — pending Spike #1.

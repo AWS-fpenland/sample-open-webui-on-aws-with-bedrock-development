@@ -7,7 +7,7 @@
 //
 //  1. With metering on there is a third canary function. It is the block
 //     and capture canaries' code with its own mode, user, role and hourly
-//     schedule, and it is told its lanes. (Its two alarms are held with the
+//     schedule. It and the capture canary are told the lanes. (Its two alarms are held with the
 //     other canaries', test/metering-durability.test.ts; what its role may
 //     do in the pool, test/sign-in-surface.test.ts.)
 //  2. Without the setting the lanes are the two whose default models an
@@ -44,10 +44,12 @@ function canaries(templates: Record<string, Template>): Record<string, { id: str
   return found;
 }
 
-/** The templates with the served canary's lanes taken out. */
+/** The templates with the two canaries' lanes taken out. */
 function withoutLanes(templates: Record<string, Template>): Record<string, Template> {
   const copy: Record<string, Template> = JSON.parse(JSON.stringify(templates));
-  delete canaries(copy).served.resource.Properties.Environment.Variables.SERVED_LANES;
+  for (const mode of ['capture', 'served']) {
+    delete canaries(copy)[mode].resource.Properties.Environment.Variables.SERVED_LANES;
+  }
   return copy;
 }
 
@@ -131,9 +133,9 @@ describe('with metering on', () => {
     expect([blockMode, blockUser]).toEqual(['block', 'metering-block-canary@example.invalid']);
     expect(shared).toEqual(blockShared);
     expect(SERVED_LANES).toBeDefined();
-    // Only the served canary is told lanes.
+    // The capture canary streams on the same lanes; the block canary has none.
     expect(block.resource.Properties.Environment.Variables.SERVED_LANES).toBeUndefined();
-    expect(found.capture.resource.Properties.Environment.Variables.SERVED_LANES).toBeUndefined();
+    expect(found.capture.resource.Properties.Environment.Variables.SERVED_LANES).toBe(SERVED_LANES);
     // A role of its own.
     const roles = Object.values(found).map((fn) => fn.resource.Properties.Role['Fn::GetAtt'][0]);
     expect(new Set(roles).size).toBe(3);
@@ -154,16 +156,16 @@ describe('with metering on', () => {
     expect(actions.filter((a) => /^(bedrock|bedrock-mantle|bedrock-agentcore)/.test(a))).toEqual([]);
   });
 
-  test('a failed run of it is not tried again; the other canaries keep Lambda\'s retries', () => {
+  test('a failed run that calls a model is not tried again; the block canary keeps Lambda\'s retries', () => {
     const found = canaries(without);
     const configs = resourcesOfType(without['OpenWebUI-Metering'], 'AWS::Lambda::EventInvokeConfig')
       .map((c) => c.resource.Properties);
-    expect(configs.filter((c) => c.FunctionName?.Ref === found.served.id)).toEqual([
-      { FunctionName: { Ref: found.served.id }, MaximumRetryAttempts: 0, Qualifier: '$LATEST' },
-    ]);
-    for (const mode of ['block', 'capture']) {
-      expect(configs.filter((c) => c.FunctionName?.Ref === found[mode].id)).toEqual([]);
+    for (const mode of ['capture', 'served']) {
+      expect(configs.filter((c) => c.FunctionName?.Ref === found[mode].id)).toEqual([
+        { FunctionName: { Ref: found[mode].id }, MaximumRetryAttempts: 0, Qualifier: '$LATEST' },
+      ]);
     }
+    expect(configs.filter((c) => c.FunctionName?.Ref === found.block.id)).toEqual([]);
   });
 
   test('without the setting it calls the default lanes', () => {
@@ -172,8 +174,10 @@ describe('with metering on', () => {
   });
 
   test('with it, exactly the lanes named, and nothing else changes in any stack', () => {
-    expect(JSON.parse(canaries(withSetting).served.resource.Properties.Environment.Variables.SERVED_LANES))
-      .toEqual(ALL_THREE);
+    for (const mode of ['capture', 'served']) {
+      expect(JSON.parse(canaries(withSetting)[mode].resource.Properties.Environment.Variables.SERVED_LANES))
+        .toEqual(ALL_THREE);
+    }
     expect(withoutLanes(withSetting)).toEqual(withoutLanes(without));
   });
 

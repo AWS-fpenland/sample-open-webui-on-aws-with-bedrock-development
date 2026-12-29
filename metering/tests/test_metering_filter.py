@@ -9,7 +9,7 @@ import importlib.util
 import json
 import logging
 import pathlib
-import subprocess
+import re
 import sys
 import threading
 import time
@@ -218,6 +218,7 @@ def test_the_whole_event():
     assert out["chat_id"] == "chat-1"  # the body goes on unchanged
     (detail,) = events.calls[0]
     assert before <= detail.pop("ts") <= int(time.time())
+    assert re.fullmatch(r"[0-9a-f]{32}", detail.pop("event_id"))
     assert detail == {
         "sub": "sub-abc",
         "user_id": "user-1",
@@ -234,6 +235,15 @@ def test_the_whole_event():
         "usage_scope": "message",
         "source": "FILTER",
     }
+
+
+def test_each_reply_has_an_event_id_of_its_own():
+    events = Events()
+    f = _filter(events)
+    for _ in range(2):  # the same body: ids and counts alike, as two API replies can be
+        _run_outlet(f, _body(OPENAI))
+    ids = [detail["event_id"] for call in events.calls for detail in call]
+    assert len(ids) == 2 and len(set(ids)) == 2
 
 
 # What Open WebUI stores on the message (utils/response.py merge_usage, read at
@@ -478,7 +488,7 @@ def test_a_workspace_model_is_sent_under_its_base_model_and_named_beside_it(base
     assert (detail["model"], detail["workspace_model"]) == (base, "my-assistant")
     # but for that one name it is the event of the base model picked itself
     assert "workspace_model" not in plain
-    assert {k: v for k, v in detail.items() if k != "workspace_model"} == plain | {"ts": detail["ts"]}
+    assert {k: v for k, v in detail.items() if k != "workspace_model"} == plain | {k: detail[k] for k in ("ts", "event_id")}
     assert _lines(caplog) == []
 
 
@@ -1093,7 +1103,7 @@ def test_a_fault_while_the_choice_is_taken_out_leaves_the_routers_id_and_relabel
 def test_the_two_places_that_name_the_filters_version_agree():
     source = (ROOT / "pipe" / "metering_filter.py").read_text(encoding="utf-8")
     assert [line for line in source.splitlines() if line.startswith("version: ")] == [f"version: {mf.__filter_version__}"]
-    assert mf.__filter_version__ == "1.6.0"
+    assert mf.__filter_version__ == "1.7.0"
 
 
 def test_the_hooks_take_what_they_read_by_the_names_open_webui_gives():
@@ -1397,6 +1407,7 @@ def test_an_event_still_refused_is_logged_whole_on_one_line(caplog):
     assert set(drop["detail"]) == {
         "sub", "user_id", "groups", "model", "lane", "chat_id", "message_id", "response_id",
         "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "usage_scope", "source", "ts",
+        "event_id",
     }  # fmt: skip
     for private in ("THE PROMPT TEXT", "THE REPLY TEXT", "person@example.com", "A Person", "must not carry"):
         assert private not in line
@@ -1629,49 +1640,10 @@ def test_the_clients_make_one_short_attempt():
         assert config.retries["total_max_attempts"] == 1
 
 
-def test_the_docs_replay_sends_what_the_filter_logged(caplog, tmp_path, monkeypatch):
-    """Runs the script of docs/METERING.md on lines the filter wrote, as
-    CloudWatch Logs returns them, with `aws events put-events` replaced."""
+def test_the_guide_names_the_drop_line_and_asks_for_no_action():
+    """A dropped event changes no charge, so the guide has nothing to run."""
     doc = (ROOT / "docs" / "METERING.md").read_text()
     section = doc.split("### Send a dropped usage event again", 1)[1].split("\n### ", 1)[0]
-    assert f"'\"{mf.DROP_MARKER}\"'" in section  # the log filter pattern
-    assert mf.__filter_version__ in section
-    script = section.split("<<'REPLAY'\n", 1)[1].split("\nREPLAY\n", 1)[0]
-
-    events = Events(*[ClientError("InternalFailure", 500)] * 48)
-    f = _filter(events)
-
-    async def go():
-        for n in range(12):
-            await f.outlet(_body(OPENAI, id=f"msg-{n}"), __user__=USER)
-        await _settle(f)
-
-    with caplog.at_level(logging.ERROR):
-        asyncio.run(go())
-    written = [r.getMessage() for r in caplog.records if r.getMessage().startswith(mf.DROP_MARKER)]
-    sent = [detail for call in events.calls for detail in call]
-    assert len(written) == 12
-    lines = [f"2026-01-01 00:00:00.000 | ERROR    | function_metering:_log_dropped:1 - {line}" for line in written]
-    lines[3] += ' - {"trace_id": "abc"}'  # a log format that puts more after the message
-    lines.append("an unrelated line that says METERING_USAGE_DROP and no more")
-    lines.append('{"message": "METERING_USAGE_DROP {\\"attempts\\":4}"}')  # LOG_FORMAT=json
-    (tmp_path / "dropped.json").write_text(json.dumps(lines))
-
-    batches = []
-
-    def fake_run(command, **kwargs):
-        assert command[:4] == ["aws", "events", "put-events", "--entries"]
-        batches.append(json.loads(command[4]))
-        return types.SimpleNamespace(stdout=json.dumps({"FailedEntryCount": 0, "Entries": []}))
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(sys, "argv", ["-", BUS])
-    exec(compile(script, "docs/METERING.md replay", "exec"), {"__name__": "__main__"})
-
-    assert [len(batch) for batch in batches] == [10, 2]  # PutEvents takes ten
-    entries = [entry for batch in batches for entry in batch]
-    assert {(e["EventBusName"], e["Source"], e["DetailType"]) for e in entries} == {(BUS, mf.EVENT_SOURCE, mf.EVENT_DETAIL_TYPE)}
-    replayed = [json.loads(e["Detail"]) for e in entries]
-    assert sorted(d["message_id"] for d in replayed) == sorted(f"msg-{n}" for n in range(12))
-    assert all(d in sent for d in replayed)  # each is a detail the filter sent, unchanged
+    assert mf.DROP_MARKER in section
+    assert "There is no need to." in section
+    assert "put-events" not in section

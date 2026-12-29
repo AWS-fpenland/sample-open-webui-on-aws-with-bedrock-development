@@ -291,10 +291,16 @@ export class GatewayStack extends cdk.Stack {
         runtime: lambda.Runtime.PYTHON_3_12,
         handler: 'index.lambda_handler',
         code: interceptorCode,
+        // For a request: each of its calls has a shorter limit of its own. A
+        // reply waits at most HAND_OVER_S for the one call made for it (both in
+        // gateway/metering-interceptor/index.py).
         timeout: cdk.Duration.seconds(10),
         memorySize: 256,
         environment: {
           TARGET_PREFIX: 'bedrock/',
+          // By name: the metering stack, which makes the function, is deployed
+          // after this one and depends on it.
+          DEBIT_FUNCTION: `${envPrefix}open-webui-metering-debit`,
           TABLE: `${envPrefix}open-webui-metering`,
           // Where the capability list is served from. The list is NOT in this
           // environment: the alias pins a version whose environment is frozen,
@@ -335,6 +341,13 @@ export class GatewayStack extends cdk.Stack {
         actions: ['cloudwatch:PutMetricData'],
         resources: ['*'],
         conditions: { StringEquals: { 'cloudwatch:namespace': 'Metering' } },
+      }));
+      // Hand the usage of a reply to the debit function, and to no other.
+      interceptor.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['lambda:InvokeFunction'],
+        resources: [
+          `arn:${cdk.Aws.PARTITION}:lambda:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:function:${envPrefix}open-webui-metering-debit`,
+        ],
       }));
 
       const version = interceptor.currentVersion;
@@ -460,8 +473,15 @@ export class GatewayStack extends cdk.Stack {
         InterceptorConfigurations: [
           {
             Interceptor: { Lambda: { Arn: interceptorInvokeArn } },
-            InterceptionPoints: ['REQUEST'],
+            InterceptionPoints: props.metering ? ['REQUEST', 'RESPONSE'] : ['REQUEST'],
             InputConfiguration: { PassRequestHeaders: true },
+            // The metering interceptor also reads each reply, for the usage
+            // it is charged from. A stream is shown to it three events at a
+            // time and goes on as it came.
+            ...(props.metering ? {
+              ResponseInterceptionMode: 'STREAM',
+              ResponseStreamingConfiguration: { MaxEventsPerInvocation: 3 },
+            } : {}),
           },
         ],
       },

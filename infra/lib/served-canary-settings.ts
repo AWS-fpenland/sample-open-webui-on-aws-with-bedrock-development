@@ -3,19 +3,19 @@
 /**
  * The one setting `servedCanaryLanes` (CDK context or deploy.config.json,
  * bin/app.ts), checked here before any stack is made: the lanes the served
- * canary (metering/canary/index.py, MODE=served) sends its hourly request
- * on, and the model it asks on each. It is read only with metering on.
+ * and capture canaries (metering/canary/index.py) send their hourly requests
+ * on, and the model they ask on each. It is read only with metering on.
  *
  *  - not given: `chat/completions` and `responses`, each on an open-weight
- *    model that an account calls without a step of its own, so the canary
- *    reports OK on a new deployment.
+ *    model that an account calls without a step of its own, so they
+ *    report OK on a new deployment.
  *  - a JSON object, lane to model id: exactly these lanes are called. The
  *    `messages` lane is named here by a deployment whose account can call an
  *    Anthropic model (the account's one-time use-case form is submitted).
  *
  * A lane whose model the account cannot call is answered 403 or 404 by the
- * gateway: the canary reports Failure every hour, with the lane, the status
- * and the error code in its log, until the lane is given a model the account
+ * gateway: both canaries report Failure every hour, with the lane, the status
+ * and the error code in their logs, until the lane is given a model the account
  * has or is left out.
  */
 import { absent } from './data-settings';
