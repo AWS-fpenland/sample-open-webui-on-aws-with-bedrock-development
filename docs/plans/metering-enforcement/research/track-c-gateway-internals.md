@@ -1,5 +1,13 @@
 # Track C — AgentCore Gateway interception + telemetry capabilities (verified against current docs)
 
+> **Correction, 2026-12-29.** This record says that a response interceptor
+> cannot see a streamed reply. AWS has since added response interception for
+> streamed replies of inference targets, and the module uses it: the interceptor
+> reads the provider's usage at the end of each reply, and that is what a charge is
+> made from ([`METERING.md`](../../../METERING.md#where-a-charge-comes-from)). The text below is
+> kept as it was written; the places that say otherwise are marked *(corrected
+> above)*.
+
 Research date: **2026-07-14**. All URLs below were fetched this session (via the AWS docs MCP tools, which return verbatim page text). Live probes ran read-only `aws` CLI against account 8895********, region us-east-1, profile `prod`. Our internal notes being re-verified date from 2026-07-09/10.
 
 Substrate (given): gateway `owui-models-jwt-b***********` (CUSTOM_JWT/Cognito) → inference **connector** target `bedrock` (connectorId `bedrock-mantle`, GATEWAY_IAM_ROLE) + provider target `responses-scoped`; REQUEST interceptor Lambda `owui-gw-models-filter` with `passRequestHeaders: true`; streaming SSE traffic.
@@ -9,7 +17,7 @@ Substrate (given): gateway `owui-models-jwt-b***********` (CUSTOM_JWT/Cognito) �
 ## TL;DR (decision-relevant)
 
 1. **Inference targets use the HTTP interceptor payload shape** (`http` key, base64 bodies) — not the MCP shape. REQUEST interceptor can mutate **body + headers** (not path, not method) and can short-circuit with **statusCode + headers + contentType + body**.
-2. **RESPONSE interceptors do NOT run for streaming responses on HTTP/inference targets** — "buffered mode" only, "not yet supported in streaming mode" (exact quote below). MCP targets DID gain streaming response interceptors (per-event invocation), but that is the MCP lane, not ours.
+2. **RESPONSE interceptors do NOT run for streaming responses on HTTP/inference targets** — "buffered mode" only, "not yet supported in streaming mode" (exact quote below). MCP targets DID gain streaming response interceptors (per-event invocation), but that is the MCP lane, not ours. *(corrected above)*
 3. **No token-usage metric and no per-caller dimension exists for gateway inference traffic** in CloudWatch. `InputTokenUsage`/`OutputTokenUsage`/`TokenCount` are Memory-only (confirmed live). Worse (live finding): our inference gateway's data-plane requests currently emit **no Invocations/Latency metrics at all** — only `InboundAuthorizationSuccess/Failure`.
 4. **Gateway vended logs = APPLICATION_LOGS only** (CW Logs/S3/Firehose). Documented content is MCP-oriented (request/response bodies for *MCP operations*); no token counts, no JWT-sub field in the documented schema. No USAGE_LOGS for gateway (that's Runtime).
 5. **A "token limit policy" for inference targets is referenced by the docs but has no config surface** in the current API model or docs (searched shapes + docs; the "Gateway policies" link 404s). Do not design around it existing today.
@@ -75,14 +83,14 @@ and, from the MCP-vs-HTTP comparison table on the same page:
 
 > "Response interceptor | [MCP target] Supported | [HTTP target] **Supported in buffered mode (not yet supported in streaming mode)**"
 
-So for our inference lanes (streaming SSE chat/completions, Responses, /v1/messages): **a RESPONSE interceptor will not see streamed responses.** This re-confirms our 2026-07-09/10 note; the docs wording is now explicit ("not yet supported in streaming mode") rather than implied.
+So for our inference lanes (streaming SSE chat/completions, Responses, /v1/messages): **a RESPONSE interceptor will not see streamed responses.** *(corrected above)* This re-confirms our 2026-07-09/10 note; the docs wording is now explicit ("not yet supported in streaming mode") rather than implied.
 
 Two nuances the current docs added since our notes:
 
 1. **MCP targets now DO support streaming response interceptors** (section "Response interceptors with streaming enabled"): when `protocolConfiguration.mcp.streamingConfiguration.enableResponseStreaming: true`, the response interceptor "is invoked multiple times during a streaming response — once per eligible event", with `gatewayResponse.isStreamingResponse: true`; only the first invocation may override `headers`/`statusCode`; it is *not* invoked for `notifications/progress`, `notifications/message`, or pings. This is MCP-payload-shaped and gated on JSON-RPC `id`-bearing events — **it does not apply to inference targets**, but it shows the service direction (streaming interception exists in one lane already).
 2. **Buffered-mode response interceptors ARE supported for HTTP/inference targets** — with a 6 MB Lambda-payload caveat: "Lambda synchronous invocation has a 6 MB payload limit... If a target returns a large body — **which is common with inference models** — the base64-encoded payload can exceed this limit." Mitigation: `payloadFilter.exclude: [{field: "RESPONSE_BODY"}]`, after which the response interceptor still sees `statusCode`/`contentType`/`headers` (body `null`) and can inject headers/override status. (Types + Configuration pages.)
 
-Implication for metering: **token usage cannot be observed at the gateway response hop for streaming inference traffic.** For non-streaming calls only, a buffered RESPONSE interceptor could parse `usage` from the body.
+Implication for metering: **token usage cannot be observed at the gateway response hop for streaming inference traffic.** *(corrected above)* For non-streaming calls only, a buffered RESPONSE interceptor could parse `usage` from the body.
 
 ### Q1c. Interceptor timeout / latency budget / fail-open-vs-closed
 
@@ -163,7 +171,7 @@ Implication for metering: **token usage cannot be observed at the gateway respon
 
 ## Negative findings (explicit)
 
-1. **RESPONSE interceptors are NOT invoked for streaming responses on HTTP/inference targets** — no response-side interception point exists for our SSE traffic. (Docs-confirmed, exact quote in Q1b.)
+1. **RESPONSE interceptors are NOT invoked for streaming responses on HTTP/inference targets** — no response-side interception point exists for our SSE traffic. *(corrected above)* (Docs-confirmed, exact quote in Q1b.)
 2. **No token-usage metric exists for gateway inference targets**; `InputTokenUsage`/`OutputTokenUsage`/`TokenCount` are Memory-only. (Docs + live list-metrics.)
 3. **No per-caller/per-user dimension exists on any gateway metric.** Closest identity-adjacent metric is `InboundAuthorizationSuccess/Failure` per gateway, with no principal dimension. (Docs + live.)
 4. **No USAGE_LOGS log type for gateways** (Runtime-only); gateway vended logs are APPLICATION_LOGS with MCP-oriented content, no token counts, no JWT sub. (Docs + live delivery-source inventory.)

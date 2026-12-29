@@ -14,6 +14,7 @@ import base64
 import importlib.util
 import itertools
 import json
+import logging
 import pathlib
 import re
 import time
@@ -25,7 +26,6 @@ HERE = pathlib.Path(__file__).parent
 
 ENV = {
     "TABLE": "t",
-    "BUS": "b",
     "USER_POOL_ID": "us-east-1_EXAMPLE",
     "CLIENT_ID": "example-client-id",
     "PASSWORD_SECRET_ARN": "arn:aws:secretsmanager:us-east-1:111111111111:secret:example",
@@ -132,28 +132,31 @@ class _Table:
         return {"Item": item} if item else {}
 
 
-class _Bus:
-    """EventBridge and the debit function behind it: an accepted usage event
-    settles as one more request on the subject's counter."""
+LANES = {"chat/completions": "qwen.qwen3-32b", "responses": "openai.gpt-oss-20b"}
 
-    def __init__(self, table, settles=True):
-        self.table = table
-        self.settles = settles
-        self.entries = []
 
-    def put_events(self, Entries):
-        self.entries.extend(Entries)
-        for entry in Entries:
-            detail = json.loads(entry["Detail"])
-            if not self.settles:
-                continue
-            window = time.strftime("%Y-%m", time.gmtime(detail["ts"]))
-            key = (f"USE#{detail['sub']}#{window}", "COUNTER")
+class _Served:
+    """The gateway and what settles behind it: a reply answered 200 settles as
+    one more request on the user's counter. A lane answers the status (or
+    raises the exception) that `answers` holds for it."""
+
+    def __init__(self, table, settles=True, answers=None, month=None):
+        self.table, self.settles, self.answers, self.month = table, settles, answers or {}, month
+        self.calls = []
+
+    def __call__(self, token, url, payload, timeout):
+        lane = url.split("/v1/", 1)[1]
+        self.calls.append((lane, payload, timeout))
+        status = self.answers.get(lane, 200)
+        if isinstance(status, Exception):
+            raise status
+        if status == 200 and self.settles:
+            key = (f"USE#{SUB}#{self.month or time.strftime('%Y-%m', time.gmtime())}", "COUNTER")
             counter = self.table.items.setdefault(
                 key, {"pk": {"S": key[0]}, "sk": {"S": key[1]}, "req_count": {"N": "0"}}
             )
-            counter["req_count"] = {"N": str(int(counter["req_count"]["N"]) + 1)}
-        return {"FailedEntryCount": 0}
+            counter["req_count"] = {"N": str(int(counter.get("req_count", {"N": "0"})["N"]) + 1)}
+        return status, {}
 
 
 def _load(monkeypatch, mode):
@@ -331,70 +334,38 @@ def test_a_block_canary_the_gateway_refuses_for_its_groups_reports_once_and_is_n
     assert metrics == ["BlockCanaryFailure"]
 
 
-def test_capture_canary_reports_ok_on_its_second_run(monkeypatch):
+def _capture(monkeypatch, **served):
     canary, table, metrics = _load(monkeypatch, "capture")
-    window = canary.time.strftime("%Y-%m", canary.time.gmtime())
-    counter_key = (f"USE#{SUB}#{window}", "COUNTER")
-    bus = _Bus(table)  # the first run finds no counter row: settlement creates it
-    monkeypatch.setattr(canary, "events", bus)
+    gateway = _Served(table, **served)
+    monkeypatch.setattr(canary, "_post", gateway)
+    return canary, table, metrics, gateway
 
-    canary.handler({}, None)
+
+def test_capture_canary_reports_ok_on_its_second_run(monkeypatch):
+    canary, table, metrics, gateway = _capture(monkeypatch)
+    counter_key = (f"USE#{SUB}#{canary.time.strftime('%Y-%m', canary.time.gmtime())}", "COUNTER")
+
+    canary.handler({}, None)  # finds no counter row
     canary.handler({}, None)
 
     assert metrics == ["CaptureCanaryOK", "CaptureCanaryOK"]
-    assert table.items[counter_key]["req_count"] == {"N": "2"}
-    assert table.items[POLICY_KEY]["hard_limit_usd"] == {"N": "1000"}
-    # This canary writes its policy and nothing else: the counter is the
-    # pipeline's (here, the bus stub's), and holds only what settlement wrote.
+    # one streamed request a lane, with the served canary's own few tokens
+    assert [lane for lane, *_ in gateway.calls] == list(LANES) * 2
+    for lane, payload, timeout in gateway.calls:
+        assert payload == {**canary.SERVED[lane][0](f"bedrock/{LANES[lane]}"), "stream": True}
+        assert timeout == 15
+    assert table.items[counter_key]["req_count"] == {"N": "4"}
+    assert table.items[POLICY_KEY]["hard_limit_usd"] == {"N": "100"}
+    # It writes its policy and nothing else: the counter is the pipeline's
+    # (here, the stub's), and holds only what settlement wrote.
     assert table.updated_keys == [POLICY_KEY, POLICY_KEY]
     assert set(table.items[counter_key]) == {"pk", "sk", "req_count"}
-    assert [e["EventBusName"] for e in bus.entries] == ["b", "b"]
-    # The policy row says that this user's usage is made up; the debit
-    # function reads it there (test_capture_canary_not_spend.py).
-    assert table.items[POLICY_KEY]["synthetic"] == {"BOOL": True}
 
 
-def test_capture_canary_marks_its_policy_row_before_it_sends_its_event(monkeypatch):
-    canary, table, metrics = _load(monkeypatch, "capture")
-    marked_at_send = []
-
-    class Bus(_Bus):
-        def put_events(self, Entries):
-            marked_at_send.append(table.items.get(POLICY_KEY, {}).get("synthetic"))
-            return super().put_events(Entries)
-
-    monkeypatch.setattr(canary, "events", Bus(table))
-    canary.handler({}, None)
-    # an edit through the admin API replaces the row, and the mark with it
-    _operator_edits_policy(table, 0.5)
-    assert "synthetic" not in table.items[POLICY_KEY]
-    canary.handler({}, None)
-
-    assert metrics == ["CaptureCanaryOK", "CaptureCanaryOK"]
-    assert marked_at_send == [{"BOOL": True}, {"BOOL": True}]
-
-
-def test_only_the_capture_canary_marks_its_user(monkeypatch):
-    """The block canary's call is refused and the served canary's calls are
-    real: neither user's usage is marked as made up."""
-    canary, table, metrics = _load(monkeypatch, "block")
-    monkeypatch.setattr(canary, "_chat", _denied)
-    canary.handler({}, None)
-    assert metrics == ["BlockCanaryOK"] and "synthetic" not in table.items[POLICY_KEY]
-
-    canary, table, metrics = _load(monkeypatch, "served")
-    monkeypatch.setattr(canary, "events", _Bus(table))
-    monkeypatch.setattr(canary, "_post", lambda token, url, payload, timeout: (
-        200, {"choices": [{}], "object": "response", "status": "completed", "usage": {}}))
-    canary.handler({}, None)
-    assert metrics == ["ServedCanaryOK"] and "synthetic" not in table.items[POLICY_KEY]
-
-
-@pytest.mark.parametrize("mode", ["block", "served"])
-def test_a_canary_whose_requests_are_real_takes_the_mark_off_the_row_it_is_given(monkeypatch, mode):
-    """A user that was the capture canary's (a function given another mode,
-    or another function given that user) holds the mark; real calls must not
-    be settled as made up."""
+@pytest.mark.parametrize("mode", ["block", "capture", "served"])
+def test_a_canary_takes_the_mark_of_an_earlier_version_off_its_row(monkeypatch, mode):
+    """The capture canary of an earlier version marked its user's usage as
+    made up. Every canary's requests are real."""
     canary, table, metrics = _load(monkeypatch, mode)
     table.items[POLICY_KEY] = {"pk": {"S": POLICY_KEY[0]}, "sk": {"S": "POLICY"}, "synthetic": {"BOOL": True}}
     canary._set_policy(SUB, "100")
@@ -403,10 +374,9 @@ def test_a_canary_whose_requests_are_real_takes_the_mark_off_the_row_it_is_given
 
 
 def test_capture_canary_sets_its_policy_again_and_leaves_its_counter(monkeypatch):
-    canary, table, metrics = _load(monkeypatch, "capture")
+    canary, table, metrics, _ = _capture(monkeypatch)
     window = canary.time.strftime("%Y-%m", canary.time.gmtime())
     counter_key = (f"USE#{SUB}#{window}", "COUNTER")
-    monkeypatch.setattr(canary, "events", _Bus(table))
 
     canary.handler({}, None)
     _operator_edits_policy(table, 0.5, until=int(time.time()) + 86400)
@@ -416,24 +386,73 @@ def test_capture_canary_sets_its_policy_again_and_leaves_its_counter(monkeypatch
 
     assert metrics == ["CaptureCanaryOK", "CaptureCanaryOK"]
     policy = table.items[POLICY_KEY]
-    assert policy["hard_limit_usd"] == policy["soft_limit_usd"] == {"N": "1000"}
+    assert policy["hard_limit_usd"] == policy["soft_limit_usd"] == {"N": "100"}
     assert policy["note"] == {"S": "metering capture canary policy (managed by the canary Lambda)"}
     assert not {"override_until", "updated_by", "updated_at"} & set(policy)
-    # The reset counter is as the operator left it, but for the settled request.
+    # The reset counter is as the operator left it, but for the settled requests.
     assert {k: v for k, v in table.items[counter_key].items() if k != "req_count"} == counter_after_reset
     assert table.updated_keys == [POLICY_KEY, POLICY_KEY]
 
 
-def test_capture_canary_reports_failure_when_the_event_never_settles(monkeypatch):
-    canary, table, metrics = _load(monkeypatch, "capture")
-    monkeypatch.setattr(canary, "events", _Bus(table, settles=False))
-    clock = iter(range(0, 10_000, 20))
-    monkeypatch.setattr(canary.time, "time", lambda: next(clock))
+def _clock(monkeypatch, canary, step=20):
+    ticks = itertools.count(1_700_000_000, step)
+    monkeypatch.setattr(canary.time, "time", lambda: next(ticks))
+
+
+def test_capture_canary_reports_failure_when_no_reply_settles(monkeypatch):
+    canary, table, metrics, _ = _capture(monkeypatch, settles=False)
+    _clock(monkeypatch, canary)
 
     canary.handler({}, None)
     canary.handler({}, None)
 
     assert metrics == ["CaptureCanaryFailure", "CaptureCanaryFailure"]
+
+
+def test_capture_canary_counts_only_what_its_own_run_settled(monkeypatch):
+    """The counter still holds the run before it."""
+    canary, table, metrics, gateway = _capture(monkeypatch)
+    _clock(monkeypatch, canary)
+
+    canary.handler({}, None)
+    gateway.settles = False
+    canary.handler({}, None)
+
+    assert metrics == ["CaptureCanaryOK", "CaptureCanaryFailure"]
+
+
+def test_capture_canary_reports_failure_when_one_lane_of_two_does_not_settle(monkeypatch, caplog):
+    canary, table, metrics, gateway = _capture(monkeypatch)
+    _clock(monkeypatch, canary)
+
+    def one_settles(token, url, payload, timeout):
+        gateway.settles = url.endswith("/responses")
+        return gateway(token, url, payload, timeout)
+
+    monkeypatch.setattr(canary, "_post", one_settles)
+    canary.handler({}, None)
+
+    assert metrics == ["CaptureCanaryFailure"]
+    assert "1 of 2 replies settled within 60s" in caplog.text
+
+
+@pytest.mark.parametrize("answer, status", [(429, "429"), (500, "500"), (TimeoutError("x"), "TimeoutError")])
+def test_a_lane_without_a_reply_fails_the_capture_canary_and_the_other_is_still_sent(
+        monkeypatch, caplog, answer, status):
+    canary, table, metrics, gateway = _capture(monkeypatch, answers={"chat/completions": answer})
+    with caplog.at_level(logging.ERROR):
+        canary.handler({}, None)
+    assert metrics == ["CaptureCanaryFailure"]
+    assert [lane for lane, *_ in gateway.calls] == list(LANES)
+    assert f"no reply to settle on lane=chat/completions status={status} code=" in caplog.text
+
+
+def test_a_capture_run_over_the_turn_of_a_month_finds_its_replies_in_the_new_one(monkeypatch):
+    canary, table, metrics, gateway = _capture(monkeypatch, month="2026-02")
+    months = itertools.chain(["2026-01"], itertools.repeat("2026-02"))
+    monkeypatch.setattr(canary.time, "strftime", lambda fmt, t: next(months))
+    canary.handler({}, None)
+    assert metrics == ["CaptureCanaryOK"]
 
 
 def test_a_refused_policy_write_is_a_failed_run(monkeypatch):
@@ -563,7 +582,7 @@ def test_a_canary_user_that_exists_is_put_in_the_canaries_group_before_it_signs_
     if mode == "block":
         monkeypatch.setattr(canary, "_chat", _gateway(table)[0])
     else:
-        monkeypatch.setattr(canary, "events", _Bus(table))
+        monkeypatch.setattr(canary, "_post", _Served(table))
 
     canary.handler({}, None)
 
@@ -580,7 +599,7 @@ def test_a_new_canary_user_is_put_in_the_group_and_every_later_run_does_it_again
     if mode == "block":
         monkeypatch.setattr(canary, "_chat", _gateway(table)[0])
     else:
-        monkeypatch.setattr(canary, "events", _Bus(table))
+        monkeypatch.setattr(canary, "_post", _Served(table))
 
     canary.handler({}, None)
     # Someone takes the user out of the group; the next run puts it back.

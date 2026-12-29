@@ -139,7 +139,7 @@ export default function HealthPage() {
               empty={<Box textAlign="center" padding="l" color="inherit">None in 24h: every request was checked in full</Box>}
             />
           </Container>
-          <Container header={<Header variant="h2" description="USD refunded from admission estimates that never settled (aborts, direct callers)">Sweeper refunds (24h)</Header>}>
+          <Container header={<Header variant="h2" description="USD refunded from admission estimates that never settled (replies cut before their end, requests the provider refused)">Sweeper refunds (24h)</Header>}>
             <LineChart
               series={swept.length ? [{ title: 'Swept USD', type: 'line', data: swept, valueFormatter: (v) => usd(v, 4) }] : []}
               xScaleType="time"

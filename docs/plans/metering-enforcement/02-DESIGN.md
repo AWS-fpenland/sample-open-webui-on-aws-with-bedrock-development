@@ -5,6 +5,14 @@ SPDX-License-Identifier: MIT-0
 
 # 02 — Design: Token Metering, Consumption Tracking, and Quota Enforcement
 
+> **Correction, 2026-12-29.** This record says that a response interceptor
+> cannot see a streamed reply. AWS has since added response interception for
+> streamed replies of inference targets, and the module uses it: the interceptor
+> reads the provider's usage at the end of each reply, and that is what a charge is
+> made from ([`METERING.md`](../../METERING.md#where-a-charge-comes-from)). The text below is
+> kept as it was written; the places that say otherwise are marked *(corrected
+> above)*.
+
 > **Status: PROPOSED — HUMAN SIGN-OFF REQUIRED.**
 > This document recommends one architecture and records the alternatives it rejected.
 > Nothing here is built. The recommendation, the in-repo-vs-companion decision, and the
@@ -30,7 +38,7 @@ gateway. Requirements: **meter** (who consumed what, per call, durable + queryab
 2. **Streaming SSE everywhere** — cost is known only at end-of-stream, and the gateway's
    RESPONSE interceptors do not run for streaming responses on inference targets
    (docs: "Interceptors are not yet supported in streaming mode" [C]). There is **no
-   server-side hook of ours inside the response stream.**
+   server-side hook of ours inside the response stream.** *(corrected above)*
 3. **Identity is already in-path** — every call carries the user's own Cognito access
    token; the REQUEST interceptor receives it verbatim (`passRequestHeaders: true`) [S1].
 4. **The bill is the truth** — finance trusts Cost Explorer/CUR, which carries per-model
@@ -45,7 +53,7 @@ The design space collapsed considerably once each candidate primitive was tested
 | Primitive | Verdict for our path | Evidence |
 |---|---|---|
 | REQUEST interceptor: sees every call, user JWT, full body; can **mutate body+headers**; can **short-circuit any status (429 proven)**; fail-closed on crash | ✅ the universal control point | [S1][S2][S5][S7][C] |
-| RESPONSE interceptor on streaming | ❌ not invoked | [C] docs quote |
+| RESPONSE interceptor on streaming | ❌ not invoked *(corrected above)* | [C] docs quote |
 | `usage` in the stream, all 3 lanes, **through** the gateway | ✅ survives passthrough (chat needs `stream_options.include_usage`; Responses/Messages automatic) | [S4][D] |
 | Interceptor can force `include_usage` server-side | ✅ body-rewrite proven E2E | [S5] |
 | Open WebUI persists per-message `usage` + runs **global filter functions** (inlet/outlet) on every model; both seeded via DB, zero image change | ✅ palette-approved capture + UX surface | [owui@v0.10.2 middleware.py, filter.py, functions.py][repo pipe/seed.py] |
@@ -212,7 +220,7 @@ and invoice-authoritative:
 
 - **M1 — operational per-call ledger (primary).** The provider's `usage` block is the only
   per-call token truth available on this path (gateway response interception is
-  impossible for streams [C]; invocation logging doesn't cover mantle [A]). It already
+  impossible for streams [C] *(corrected above)*; invocation logging doesn't cover mantle [A]). It already
   reaches the app on all three lanes [S4], and Open WebUI normalizes + persists it
   per message [owui@v0.10.2 `middleware.py`]. Capture = a **seeded global filter
   function** (delivered by `seed.py` exactly like the pipe — DB row, no image change):

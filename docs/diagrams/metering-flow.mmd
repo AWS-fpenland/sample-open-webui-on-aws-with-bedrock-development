@@ -9,7 +9,7 @@ sequenceDiagram
   participant GW as AgentCore gateway + interceptor
   participant DB as DynamoDB ledger and pricing
   participant BR as Amazon Bedrock
-  participant EV as EventBridge + debit
+  participant EV as Debit function
   participant OPS as Console + assurance jobs
 
   User->>OWUI: Send a model request
@@ -26,9 +26,10 @@ sequenceDiagram
     OWUI-->>User: Present the upstream error through the active lane
   else Admitted (all three written), or OBSERVE mode, which never refuses
     GW->>BR: Invoke with gateway IAM role + project/workspace header
-    BR-->>OWUI: Model response with provider usage when available
-    OWUI->>EV: Seeded filter emits persisted normalized usage
-    EV->>DB: Transactionally append ledger, add actual usage, subtract and close estimate
+    BR-->>GW: Model response, the provider's usage at its end
+    GW-->>OWUI: The reply passes on unchanged
+    GW->>EV: Hand over the usage and the gateway's request id, asynchronously
+    EV->>DB: One write, close the estimate under that id, append ledger, add actual usage, subtract the estimate
     DB-->>OPS: Serve self-service and admin usage views
   end
 
@@ -39,8 +40,8 @@ sequenceDiagram
     Note over OPS,DB: Refund is the default, settle-at-estimate is an operator configuration
   and Assurance signals
     OPS->>GW: Hourly block canary uses the real Chat Completions path
-    OPS->>EV: Hourly capture canary begins at EventBridge
+    OPS->>GW: Hourly capture canary streams one reply on each lane and waits for its settlement
     OPS->>DB: Nightly D-2 token comparison uses account Cost Explorer data
   end
 
-  Note over OWUI,OPS: The decision uses what is already recorded, and the decision and the reservation are one write. Requests that arrive together are decided one after another by the store. A request that fits is admitted whole, so the counter can pass the limit by at most one request's estimate. Every admitted request holds an estimate of its own, a repeated body and a gateway retry included. ENFORCE forwards only what it has metered, apart from the grace. Unpriced models remain available at $0 recorded cost.
+  Note over OWUI,OPS: The decision uses what is already recorded, and the decision and the reservation are one write. Requests that arrive together are decided one after another by the store. A request that fits is admitted whole, so the counter can pass the limit by at most one request's estimate. Every admitted request holds an estimate of its own, a repeated body and a gateway retry included. The charge is made from the usage in the reply and from the admitted request, never from the application. ENFORCE forwards only what it has metered, apart from the grace. Unpriced models remain available at $0 recorded cost.

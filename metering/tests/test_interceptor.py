@@ -19,6 +19,7 @@ import os
 import pathlib
 import sys
 import time
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -94,6 +95,8 @@ class FakeDdb:
         if expr == "attribute_not_exists(pk)":
             return item is None
         item = item or {}
+        if expr == "#s = :open":
+            return item.get("state") == vals[":open"]
         if expr == "attribute_not_exists(n) OR n < :lim":
             return "n" not in item or num("n") < float(vals[":lim"]["N"])
         has_room = "est_usd" not in item or num("est_usd") < float(vals[":room"]["N"])
@@ -112,6 +115,8 @@ class FakeDdb:
         elif expr == "ADD n :one SET #t = :ttl":
             item["n"] = {"N": str(int(item.get("n", {"N": "0"})["N"]) + 1)}
             item["ttl"] = vals[":ttl"]
+        elif expr == "SET cache_write_1h_tokens = :n":
+            item["cache_write_1h_tokens"] = vals[":n"]
         else:
             raise AssertionError(f"FakeDdb was not taught the update: {expr}")
 
@@ -143,6 +148,16 @@ class FakeDdb:
             else:
                 self._apply(spec["Key"], spec["UpdateExpression"], spec.get("ExpressionAttributeValues", {}))
         return {}
+
+    def update_item(self, TableName, Key, UpdateExpression, ConditionExpression, ExpressionAttributeNames,
+                    ExpressionAttributeValues):
+        self.calls.append("update_item")
+        if self.fail:
+            raise RuntimeError("store down")
+        assert (TableName, ExpressionAttributeNames) == ("metering", {"#s": "state"})
+        if not self._holds(ConditionExpression, self.items.get(self._k(Key)), ExpressionAttributeValues):
+            raise RuntimeError("ConditionalCheckFailed")
+        self._apply(Key, UpdateExpression, ExpressionAttributeValues)
 
 
 # ── module load with env + stubs ────────────────────────────────────────────
@@ -671,12 +686,14 @@ def test_the_models_listing_is_not_forwarded_when_its_answer_cannot_be_made(path
 
 @pytest.mark.parametrize("mode", ["ENFORCE", "OBSERVE"])
 def test_an_unhandled_error_in_the_response_phase_passes_the_response_on(mode):
+    """More of this phase: test_gateway_usage.py."""
     mod = load_interceptor(FakeDdb(), enforce=mode)
-    with mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom")):
+    with mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom")), \
+            mock.patch.object(mod, "_response", side_effect=RuntimeError("boom")):
         response_phase = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
         response_phase["http"]["gatewayResponse"] = {"statusCode": 200}
         r = mod.lambda_handler(response_phase, None)
-        assert "transformedGatewayResponse" not in r["http"]
+        assert r == {"interceptorOutputVersion": "1.0", "http": {}}
     assert _deny_reasons(mod) == []
 
 
@@ -1061,7 +1078,8 @@ def _sweep(ddb, at):
 
 def test_a_gateway_retry_reserves_again_is_forwarded_and_the_sweeper_refunds_the_second():
     """The gateway runs the function a second time for one request: the event
-    is the same, and nothing in it says so. Each run reserves. One model call
+    is the same, and nothing in it says so. Each run reserves (with the
+    gateway's id: test_a_key_that_already_names_a_row_is_left…). One model call
     follows, so one settlement closes the older row; the other is refunded by
     the sweeper, which this change does not touch."""
     ddb = FakeDdb()
@@ -1160,20 +1178,50 @@ def test_the_estimate_key_is_made_once_per_request_and_not_from_the_request():
     assert sorted(e["pk"]["S"] for e in _rows(ddb, "EST#")) == sorted({seen[0], seen[3]})
 
 
-def test_a_key_that_already_names_a_row_ends_at_the_attempts_limit():
-    """No request is admitted on a row it did not write. A key that is taken
-    (128 random bits: not in practice) is tried ADMIT_ATTEMPTS times and
-    refused, with nothing written and no grace."""
+def _id_context(request_id="5b0c1c1e-3f43-4c0e-9d51-0c3f8d2a7e10"):
+    return SimpleNamespace(client_context=SimpleNamespace(custom={"REQUEST_ID": request_id}))
+
+
+def test_the_estimate_is_kept_under_the_gateways_id_of_the_request():
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb)
+    mod.lambda_handler(gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt()), _id_context("id-1"))
+    est, = _rows(ddb, "EST#")
+    assert est["pk"] == {"S": "EST#est#id-1"}
+
+
+def test_a_key_that_already_names_a_row_is_left_and_the_request_has_one_of_its_own():
+    """No request is admitted on a row it did not write: the gateway's second
+    run for one request finds the first's row under the id, and is tried again
+    under a random key."""
     ddb = FakeDdb()
     seed_pricing(ddb)
     mod = load_interceptor(ddb)
     ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
-    with mock.patch.object(mod, "_est_key", return_value="0" * 32) as key, \
-            mock.patch.object(mod.time, "sleep") as sleep:
+    with mock.patch.object(mod.time, "sleep"):
+        assert "transformedGatewayRequest" in mod.lambda_handler(ev, _id_context("id-1"))["http"]
+        first = dict(_rows(ddb, "EST#")[0])
+        ddb.calls.clear()
+        assert "transformedGatewayRequest" in mod.lambda_handler(ev, _id_context("id-1"))["http"]
+    assert ddb.calls == ["batch_get_item"] + ["transact_write_items"] * 2
+    a, b = _rows(ddb, "EST#")
+    kept, own = (a, b) if a["pk"] == first["pk"] else (b, a)
+    assert kept == first and len(own["pk"]["S"]) == len("EST#est#") + 32
+    assert float(_counter(ddb)["est_usd"]["N"]) == pytest.approx(2 * float(first["usd"]["N"]))
+    assert _rows(ddb, "RPM#")[0]["n"]["N"] == "2"
+    assert _deny_reasons(mod) == [] and _degraded_reasons(mod) == []
+
+
+def test_a_key_that_is_always_taken_ends_at_the_attempts_limit():
+    """128 random bits: not in practice. Nothing is written and no grace is spent."""
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    mod = load_interceptor(ddb)
+    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
+    with mock.patch.object(mod, "_est_key", return_value="0" * 32), mock.patch.object(mod.time, "sleep") as sleep:
         assert "transformedGatewayRequest" in mod.lambda_handler(ev, None)["http"]
         ddb.calls.clear()
         r = mod.lambda_handler(ev, None)
-    assert key.call_count == 2          # once per request, not once per try
     assert ddb.calls == ["batch_get_item"] + ["transact_write_items"] * mod.ADMIT_ATTEMPTS
     assert sleep.call_count == mod.ADMIT_ATTEMPTS - 1
     assert _status(r) == 429 and _resp_body(r)["error"]["code"] == "too_many_concurrent_requests"

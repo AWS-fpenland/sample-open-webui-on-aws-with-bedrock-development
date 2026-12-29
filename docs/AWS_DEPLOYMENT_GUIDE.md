@@ -986,7 +986,7 @@ Everything the tasks send outside the VPC, except to the services in the
 endpoint table below, leaves through a NAT gateway: the pull of the Open WebUI
 image from its registry, inference and model listing (the AgentCore gateway and
 `bedrock-mantle`), the Cognito endpoints the sign-in uses, with metering the
-filter's usage events and its read of the user's balance (EventBridge and
+filter's event and its read of the user's balance (EventBridge and
 DynamoDB), and whatever the application downloads or an operator connects it
 to. `0` is refused for that reason.
 
@@ -1002,8 +1002,8 @@ to. `0` is refused for that reason.
   their way out. With one, a failure of the first zone, or of the gateway
   itself, leaves the tasks of both zones without one: the application still
   answers and still reaches Aurora, Redis and the services in the table below,
-  but no model answers, nobody new can sign in, no usage event of the
-  metering filter is sent, and a task that starts cannot pull its image,
+  but no model answers, nobody new can sign in, no
+  soft-limit warning of the metering filter is shown, and a task that starts cannot pull its image,
   until the zone is back. Suited to a deployment that can
   be down for that long.
 - **Changing it on a running deployment.** The VPC, the subnets and the first
@@ -1600,10 +1600,10 @@ a legitimately empty regional Claude catalog is not necessarily a pipe defect.
 
 If enabled, follow [`METERING.md#enable-and-validate`](METERING.md#enable-and-validate).
 In particular, run the first pricing refresh before relying on USD limits and
-understand that the capture canary begins at EventBridge rather than at the Open
-WebUI filter. The served canary sends one small request an hour to a model on
-each of its lanes (`servedCanaryLanes`; two open-weight models by default) and
-reports Failure for a lane whose model the account cannot call:
+understand that the capture canary checks the settlement at the gateway, not the
+application. The capture and served canaries each send one small request an hour to a model on
+each of their lanes (`servedCanaryLanes`; two open-weight models by default) and
+report Failure for a lane whose model the account cannot call:
 [`METERING.md#the-served-canary`](METERING.md#the-served-canary). A deployment
 without metering gets the same question asked by the opt-in
 [served check](#the-served-check).
@@ -1902,7 +1902,8 @@ gateway made as this sample makes it (below).
   stack's, so both stacks; and for the script, once it is run from this
   version. Those already there go when their 30 days end. Deleting one
   sooner takes its id, and the refresher and the script keep none; the
-  canary's is the `response_id` of its usage event.
+  canary's, in a version that sent a usage event itself, is the
+  `response_id` of that event.
 
 Aurora keeps automated backups for 7 days, and the Redis node is not
 snapshotted, unless the deployment sets otherwise
@@ -2140,12 +2141,8 @@ default lanes, 3 with all three, each a few input tokens and at most 16
 output tokens, billed by Amazon Bedrock at the model's price. Beside that:
 24 invocations a day of a 256 MB function, one secret, two alarms and two
 custom metrics. With metering on, the module admits the check's user like
-any other in no cost-center group, but nothing settles its requests: the
-check sends no usage event, so each request leaves an estimate that the
-sweeper refunds (one more on `SweptEstimates` for each lane of each run).
-The check's calls are then billed by Amazon Bedrock and are in no ledger
-row: they add a few tokens an hour to the billed side of the nightly
-reconciliation, which the module's own served canary does not
+any other in no cost-center group and settles its requests from their
+replies: one ledger row for each lane of each run, counted as spend
 ([what each canary leaves in the books](METERING.md#what-each-canary-leaves-in-the-books)).
 With metering on, the served canary already asks the same question; the
 check is for a deployment without the module, and for the steps of taking

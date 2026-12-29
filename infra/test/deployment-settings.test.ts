@@ -97,12 +97,13 @@ describe('with metering on and no setting given', () => {
     for (const group of configuredGroups) expect(created).toContain(group);
   });
 
-  test('the interceptor, the projects and the debit function get the file\'s groups, in its order', () => {
+  test('the interceptor and the projects get the file\'s groups, in its order', () => {
     const order = JSON.stringify(configuredGroups);
     const groupOrders = [s.templates['OpenWebUI-Gateway'], metering].map((t) => Object.values(t.Resources)
       .map((r) => r.Properties?.Environment?.Variables?.GROUP_ORDER)
       .filter((value) => value !== undefined));
-    expect(groupOrders).toEqual([[order], [order]]);
+    // The debit function takes the group from the estimate, which the interceptor wrote.
+    expect(groupOrders).toEqual([[order], []]);
     const provisioned = Object.values(s.templates['OpenWebUI-Gateway'].Resources)
       .map((r) => r.Properties?.Groups)
       .filter((value) => value !== undefined);

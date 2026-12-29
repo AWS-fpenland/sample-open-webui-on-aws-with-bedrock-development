@@ -297,7 +297,11 @@ interceptor behind a versioned `live` alias and CodeDeploy canary. Model-list
 behavior remains (the list comes from the interceptor's package or, with the
 scheduled refresher, from its row of the metering table; never from the
 function's environment), while inference paths add per-user admission checks,
-reservations, output clamps, and project/workspace headers. The rest of that
+reservations, output clamps, and project/workspace headers. With metering on
+the gateway also calls this interceptor while a reply passes back, in batches
+of up to three events of a stream: it reads the usage at the end (and, at the
+start of a Messages stream, its one-hour cache writes), hands it to the
+settlement and passes the reply on unchanged. The rest of that
 contract—including what ENFORCE refuses and what OBSERVE forwards—is owned by
 [`METERING.md`](METERING.md).
 
