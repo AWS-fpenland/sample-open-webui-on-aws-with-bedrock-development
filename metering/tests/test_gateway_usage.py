@@ -246,6 +246,127 @@ def test_requests_of_one_body_at_once_are_each_charged_their_own_reply(path):
     assert _counter(path)["est_usd"] == pytest.approx(0) and set(_estimates(path).values()) == {"SETTLED"}
 
 
+# ── Cache writes that live one hour ─────────────────────────────────────────
+# As the endpoint reports them (measured in December 2026): a whole reply has the
+# writes by lifetime beside their sum; a stream has them in message_start only,
+# and the sum alone in the message_delta that ends it.
+
+RATE_1H = 10.0
+
+
+def _lifetimes(one_hour, written=300):
+    return {"cache_creation_input_tokens": written,
+            "cache_creation": {"ephemeral_5m_input_tokens": written - one_hour, "ephemeral_1h_input_tokens": one_hour}}
+
+
+def _written_stream(one_hour, end=None):
+    events = _stream(MESSAGES, end)
+    events[0]["message"]["usage"].update(_lifetimes(one_hour))
+    return events
+
+
+def _usd_1h(one_hour, written=300):
+    return (100 * RATES["input"] + 600 * RATES["cache_read"] + (written - one_hour) * RATES["cache_write"]
+            + one_hour * RATE_1H + 100 * RATES["output"]) / 1e6
+
+
+@pytest.fixture
+def path_1h(path):
+    path.table.put(dl._grid_row(OPUS, {"in_region": {"standard": {"default": {**RATES, "cache_write_1h": RATE_1H}}}}))
+    return path
+
+
+@pytest.mark.parametrize("form", ["whole", "a stream in batches", "a stream in one batch"])
+@pytest.mark.parametrize("one_hour", [300, 0, 120], ids=["one hour", "five minutes", "both"])
+def test_a_cache_write_is_charged_at_the_rate_of_its_lifetime(path_1h, capsys, form, one_hour):
+    path = path_1h
+    _admit(path, _request(MESSAGES, stream=form != "whole"))
+    calls = len(path.mod.ddb.calls)
+    if form == "whole":
+        _pass_on(path, [_whole(MESSAGES, {"id": "x", "usage": {**USAGE[MESSAGES], **_lifetimes(one_hour)}})])
+    else:
+        _pass_on(path, _batches(MESSAGES, _written_stream(one_hour), 2 if form == "a stream in batches" else 4))
+    # the table is written only for a one-hour count that would be lost by the end
+    noted = form == "a stream in batches" and one_hour > 0
+    assert path.mod.ddb.calls[calls:] == (["update_item"] if noted else [])
+    path.queue.run()
+
+    (row,) = _ledger(path)
+    assert float(row["usd"]["N"]) == pytest.approx(_usd_1h(one_hour))
+    assert _counter(path)["used_usd"] == pytest.approx(_usd_1h(one_hour))
+    assert _counter(path)["est_usd"] == pytest.approx(0)
+    assert row["tokens_cache_write"] == {"N": "300"}
+    assert row.get("tokens_cache_write_1h") == ({"N": str(one_hour)} if one_hour else None)
+    assert _estimates(path) == {RID: "SETTLED"} and _unmatched(capsys) == []
+
+
+@pytest.mark.parametrize("written, one_hour", [(500, 300), (200, 200), (0, 0)])
+def test_the_sum_at_the_end_of_a_stream_bounds_its_one_hour_writes(path_1h, written, one_hour):
+    path = path_1h
+    _admit(path, _request(MESSAGES))
+    _pass_on(path, _batches(MESSAGES, _written_stream(
+        300, {**USAGE[MESSAGES], "cache_creation_input_tokens": written}), 2))
+    path.queue.run()
+    (row,) = _ledger(path)
+    assert float(row["usd"]["N"]) == pytest.approx(_usd_1h(one_hour, written))
+
+
+@pytest.mark.parametrize("fault", ["raises", "is slow", "finds no open estimate"])
+def test_a_one_hour_count_that_cannot_be_kept_never_changes_the_reply(path_1h, capsys, monkeypatch, caplog, fault):
+    path, released = path_1h, threading.Event()
+    _admit(path, _request(MESSAGES))
+    first, last = _batches(MESSAGES, _written_stream(300), 2)
+    row = path.table.rows[(f"EST#est#{RID}", "EST")]
+    if fault == "raises":
+        monkeypatch.setattr(path.mod.ddb, "fail", True)
+    elif fault == "is slow":
+        monkeypatch.setattr(path.mod, "HAND_OVER_S", 0.01)
+        monkeypatch.setattr(path.mod.ddb, "update_item", lambda **kw: released.wait(5))
+    else:
+        row["state"] = {"S": "EXPIRED"}
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING):
+        _pass_on(path, [first])
+    assert time.monotonic() - started < 2
+    released.set()
+    assert "cache_write_1h_tokens" not in row and RID in caplog.text and _unmatched(capsys) == []
+
+    monkeypatch.setattr(path.mod.ddb, "fail", False)
+    monkeypatch.setattr(path.mod, "HAND_OVER_S", 1.0)
+    row["state"] = {"S": "OPEN"}
+    _pass_on(path, [last])
+    path.queue.run()
+    assert _counter(path)["used_usd"] == pytest.approx(_usd_1h(0))  # not more than the usage reported
+
+
+def test_a_one_hour_count_without_a_row_to_keep_it_on_writes_none(path_1h):
+    path = path_1h
+    _pass_on(path, _batches(MESSAGES, _written_stream(300), 2)[:1])
+    _pass_on(path, _batches(MESSAGES, _written_stream(300), 2)[:1], request_id=None)
+    assert _estimates(path) == {} and path.mod.ddb.calls == ["update_item"]
+
+
+@pytest.mark.parametrize("start", [
+    None, "message_start", "{", 7, {"type": "message_start"}, {"type": "message_start", "message": 7},
+    *({"type": "message_start", "message": {"usage": u}} for u in (
+        None, [], {"cache_creation": None}, {"cache_creation": 7}, {"cache_creation": {}},
+        *({"cache_creation": {"ephemeral_1h_input_tokens": n}} for n in (None, "5", -1, 1.5, True, 0)))),
+    {"type": "message_delta", "message": {"usage": _lifetimes(300)}},
+])
+def test_a_start_without_a_readable_one_hour_count_writes_nothing(path_1h, start):
+    path = path_1h
+    _pass_on(path, _batches(MESSAGES, [start]))
+    assert path.mod.ddb.calls == [] and path.queue.held == []
+
+
+def test_a_start_that_comes_as_text_is_read(path_1h):
+    path = path_1h
+    _admit(path, _request(MESSAGES))
+    _pass_on(path, _batches(MESSAGES, [json.dumps(e) for e in _written_stream(300)], 2))
+    path.queue.run()
+    assert _counter(path)["used_usd"] == pytest.approx(_usd_1h(300))
+
+
 # ── A reply that is not matched ─────────────────────────────────────────────
 
 def test_an_id_that_differs_between_the_two_calls_settles_nothing_and_is_counted(path, caplog):

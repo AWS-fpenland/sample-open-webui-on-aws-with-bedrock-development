@@ -95,6 +95,8 @@ class FakeDdb:
         if expr == "attribute_not_exists(pk)":
             return item is None
         item = item or {}
+        if expr == "#s = :open":
+            return item.get("state") == vals[":open"]
         if expr == "attribute_not_exists(n) OR n < :lim":
             return "n" not in item or num("n") < float(vals[":lim"]["N"])
         has_room = "est_usd" not in item or num("est_usd") < float(vals[":room"]["N"])
@@ -113,6 +115,8 @@ class FakeDdb:
         elif expr == "ADD n :one SET #t = :ttl":
             item["n"] = {"N": str(int(item.get("n", {"N": "0"})["N"]) + 1)}
             item["ttl"] = vals[":ttl"]
+        elif expr == "SET cache_write_1h_tokens = :n":
+            item["cache_write_1h_tokens"] = vals[":n"]
         else:
             raise AssertionError(f"FakeDdb was not taught the update: {expr}")
 
@@ -144,6 +148,16 @@ class FakeDdb:
             else:
                 self._apply(spec["Key"], spec["UpdateExpression"], spec.get("ExpressionAttributeValues", {}))
         return {}
+
+    def update_item(self, TableName, Key, UpdateExpression, ConditionExpression, ExpressionAttributeNames,
+                    ExpressionAttributeValues):
+        self.calls.append("update_item")
+        if self.fail:
+            raise RuntimeError("store down")
+        assert ExpressionAttributeNames == {"#s": "state"}
+        if not self._holds(ConditionExpression, self.items.get(self._k(Key)), ExpressionAttributeValues):
+            raise RuntimeError("ConditionalCheckFailed")
+        self._apply(Key, UpdateExpression, ExpressionAttributeValues)
 
 
 # ── module load with env + stubs ────────────────────────────────────────────

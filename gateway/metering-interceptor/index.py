@@ -28,11 +28,12 @@ per request (docs/METERING.md, "Enforcement contract"):
   an MCP request          → the same, answered in the gateway's MCP shape
 
 The gateway calls this function again with the reply, whole or in batches of a
-stream's events (the RESPONSE interception point). That call only reads: it
+stream's events (the RESPONSE interception point). That call reads: it
 finds the usage the provider reported and hands it, with the gateway's id of
 the request, to the debit function, which charges the estimate row written
-under the same id (_response). The reply is always handed back unchanged, also
-when this function fails.
+under the same id (_response). One count comes only at the start of a stream,
+the cache writes that live one hour: it is kept on that row until the end. The
+reply is always handed back unchanged, also when this function fails.
 
 The sample adds no MCP target to the gateway. The gateway hands a request for
 one (POST /mcp) to this function under `mcp` instead of `http`, and takes the
@@ -1064,16 +1065,48 @@ def _token_counts(usage, lane: str) -> dict | None:
         written = _count(details.get("cache_write_tokens")) or 0
     if tin is None or tout is None:
         return None
-    return {"input_tokens": tin, "output_tokens": tout, "cached_tokens": read, "cache_write_tokens": written}
+    counts = {"input_tokens": tin, "output_tokens": tout, "cached_tokens": read, "cache_write_tokens": written}
+    one_hour = _one_hour_writes(usage) if lane == "messages" else 0
+    return {**counts, "cache_write_1h_tokens": one_hour} if one_hour else counts
+
+
+def _one_hour_writes(usage) -> int:
+    """How many of a Messages reply's cache writes live one hour. They have a
+    rate of their own, and they are part of cache_creation_input_tokens."""
+    split = usage.get("cache_creation") if isinstance(usage, dict) else None
+    return (_count(split.get("ephemeral_1h_input_tokens")) or 0) if isinstance(split, dict) else 0
+
+
+def _started_one_hour_writes(data) -> int:
+    """The same count of one event of a Messages stream. Only its first event,
+    message_start, has the writes by lifetime; the usage at the end has their
+    sum."""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return 0
+    if not isinstance(data, dict) or data.get("type") != "message_start":
+        return 0
+    message = data.get("message")
+    return _one_hour_writes(message.get("usage")) if isinstance(message, dict) else 0
+
+
+def _bounded(call) -> bool:
+    """Run a call that a reply waits for, for HAND_OVER_S at most. It runs in a
+    thread of its own because a client's timeouts do not bound a name lookup.
+    True once it has returned true."""
+    done = []
+    worker = threading.Thread(target=lambda: call() and done.append(True), daemon=True)
+    worker.start()
+    worker.join(HAND_OVER_S)
+    return bool(done)
 
 
 def _hand_over(usage: dict) -> bool:
     """Queue the debit of one reply. The call is asynchronous: Lambda keeps the
     event, runs the debit, tries it again when it fails and then keeps it in
-    the debit's queue. It runs in a thread of its own because a client's
-    timeouts do not bound a name lookup, and the reply waits. True once Lambda
-    has answered that it holds the event."""
-    held = []
+    the debit's queue. True once Lambda has answered that it holds the event."""
 
     def send():
         try:
@@ -1081,23 +1114,44 @@ def _hand_over(usage: dict) -> bool:
                 FunctionName=DEBIT_FUNCTION, InvocationType="Event",
                 Payload=json.dumps({"gateway_usage": usage}).encode(),
             )
-            if answer.get("StatusCode") == 202:
-                held.append(True)
+            return answer.get("StatusCode") == 202
         except Exception as e:  # noqa: BLE001
             log.warning(f"the debit was not queued ({e.__class__.__name__})")
+            return False
 
-    if debit is None:
-        return False
-    worker = threading.Thread(target=send, daemon=True)
-    worker.start()
-    worker.join(HAND_OVER_S)
-    return bool(held)
+    return debit is not None and _bounded(send)
+
+
+def _note_one_hour_writes(request_id: str, tokens: int) -> None:
+    """Keep the one-hour writes of a stream on its open estimate, where the
+    debit reads them: the batch that ends the stream may come to another copy
+    of this function. Without the note those writes are charged at the
+    five-minute rate."""
+
+    def write():
+        try:
+            ddb.update_item(
+                TableName=TABLE,
+                Key={"pk": {"S": f"EST#est#{request_id}"}, "sk": {"S": "EST"}},
+                UpdateExpression="SET cache_write_1h_tokens = :n",
+                ConditionExpression="#s = :open",
+                ExpressionAttributeNames={"#s": "state"},
+                ExpressionAttributeValues={":n": {"N": str(tokens)}, ":open": {"S": "OPEN"}},
+            )
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"write of the one-hour count failed ({e.__class__.__name__})")
+            return False
+
+    if ddb is None or not _bounded(write):
+        log.warning(f"the one-hour cache writes of request {request_id} ({tokens} tokens) were not noted")
 
 
 def _response(http: dict, request_id: str | None) -> None:
     """Read one reply, or one batch of a stream's events, and hand its final
     usage over. An error status carries none and is passed by; so is a batch
-    that does not hold the end."""
+    that does not hold the end, but for the one-hour cache writes that the
+    start of a Messages stream reports (_note_one_hour_writes)."""
     req, reply = http.get("gatewayRequest"), http["gatewayResponse"]
     lane = _lane(req.get("path")) if isinstance(req, dict) else None
     if lane is None:
@@ -1109,16 +1163,22 @@ def _response(http: dict, request_id: str | None) -> None:
         if reply.get("statusCode") != 200:
             return
         events, whole = [_decode_body(reply.get("body"))[0]], True
-    ended, usage = False, None
+    ended, usage, one_hour = False, None, 0
     for data in events:
+        if lane == "messages" and not whole:
+            one_hour = one_hour or _started_one_hour_writes(data)
         final, found = _final_usage(data, lane, whole)
         if final:
             ended, usage = True, found
     if whole and not isinstance(events[0], dict):
         ended = True  # a 200 this function cannot read
     if not ended:
+        if one_hour and request_id is not None:
+            _note_one_hour_writes(request_id, one_hour)
         return
     counts = _token_counts(usage, lane)
+    if counts is not None and one_hour:  # a reply so short that one batch holds all of it
+        counts.setdefault("cache_write_1h_tokens", one_hour)
     if counts is None:
         _count_unmatched("no_usage", request_id=request_id, lane=lane)
     elif request_id is None:
