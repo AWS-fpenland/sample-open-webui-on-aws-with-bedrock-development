@@ -89,14 +89,17 @@ the secret cost more than the calls.
 `./deploy.sh --metering` adds or activates:
 
 - a DynamoDB on-demand table with streams and global secondary indexes;
-- EventBridge, Lambda, SQS DLQ, Scheduler/Rules, SNS, and CloudWatch resources;
+- EventBridge, Lambda, SQS DLQ, Scheduler/Rules, SNS, and CloudWatch resources
+  (the interceptor runs for each request, and again for every three events of a
+  streamed reply, with one small table write each time; the debit function runs
+  once for each reply);
 - a separate private-S3/CloudFront console and an HTTP API;
 - hourly canaries, daily pricing refresh, and nightly reconciliation (the
-  served canary is the one that calls models: one request an hour on each of
-  its lanes with 1 to 16 output tokens, about $0.02 a month at `us-east-1`
+  capture and the served canary call models: each sends one request an hour on each of
+  its lanes with 1 to 16 output tokens. For one of them that is about $0.02 a month at `us-east-1`
   list price in 2026-12 for all three lanes with `qwen.qwen3-32b`,
   `openai.gpt-oss-20b` and `anthropic.claude-haiku-4-5`, under $0.01 for the
-  two default lanes; its two custom metrics and two alarms cost more than its
+  two default lanes, and twice that for both; their custom metrics and alarms cost more than their
   calls); and
 - a metering interceptor version/alias with a CodeDeploy canary deployment.
 

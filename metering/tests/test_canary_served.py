@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: MIT-0
 """The served canary: an admitted request is answered by a model, each lane.
 
-The block canary passes on a refusal and the capture canary never calls the
-gateway, so neither sees a gateway that admits a request and cannot serve it.
+The block canary passes on a refusal and the capture canary's verdict is about
+the settlement of a streamed reply. This one says, lane by lane, whether the
+gateway admits a request and a model answers it.
 The served canary sends one request on each lane it is given and reports OK
 only when every one of them is answered 200 with a model's reply. These tests
 put a stub in the place of the gateway's address and hold, lane by lane, what
-is sent, what counts as a reply, what a refusal reports and logs, and what
-the run writes to the books."""
+is sent, what counts as a reply, and what a refusal reports and logs."""
 
 import importlib.util
 import http.client
@@ -106,13 +106,7 @@ def _load(monkeypatch, lanes=ALL_LANES, answers=None):
     monkeypatch.setattr(canary, "_gateway_url", lambda: URL)
     gateway = _Gateway(answers)
     monkeypatch.setattr(canary, "_urlopen_https", gateway)
-    bus = runs._Bus(table)
-    monkeypatch.setattr(canary, "events", bus)
-    return canary, table, metrics, gateway, bus
-
-
-def _details(bus):
-    return [json.loads(entry["Detail"]) for entry in bus.entries]
+    return canary, table, metrics, gateway
 
 
 # ── One per lane: the request, and that its reply is what makes the run OK ──
@@ -142,7 +136,7 @@ REQUESTS = {
 
 @pytest.mark.parametrize("lane", list(ALL_LANES))
 def test_the_lane_is_called_with_the_canary_users_token_and_its_reply_is_ok(monkeypatch, lane):
-    canary, table, metrics, gateway, bus = _load(monkeypatch, {lane: ALL_LANES[lane]})
+    canary, table, metrics, gateway = _load(monkeypatch, {lane: ALL_LANES[lane]})
 
     canary.handler({}, None)
 
@@ -160,7 +154,7 @@ def test_the_lane_is_called_with_the_canary_users_token_and_its_reply_is_ok(monk
 
 
 def test_a_run_calls_all_three_lanes_and_reports_once(monkeypatch):
-    canary, table, metrics, gateway, bus = _load(monkeypatch)
+    canary, table, metrics, gateway = _load(monkeypatch)
 
     canary.handler({}, None)
     canary.handler({}, None)
@@ -172,7 +166,7 @@ def test_a_run_calls_all_three_lanes_and_reports_once(monkeypatch):
 def test_the_functions_own_lanes_without_the_setting_are_the_two_open_weight_ones(monkeypatch):
     """The stack always names the lanes (infra/test/served-canary.test.ts holds
     its default); this is the function's own, the same two."""
-    canary, table, metrics, gateway, bus = _load(monkeypatch, lanes=None)
+    canary, table, metrics, gateway = _load(monkeypatch, lanes=None)
 
     canary.handler({}, None)
 
@@ -204,7 +198,7 @@ REFUSALS = [
 @pytest.mark.parametrize("lane", list(ALL_LANES))
 @pytest.mark.parametrize("status, body, code", REFUSALS)
 def test_a_refused_lane_is_a_failure_that_names_lane_status_and_code(monkeypatch, caplog, lane, status, body, code):
-    canary, table, metrics, gateway, bus = _load(monkeypatch, answers={lane: (status, body)})
+    canary, table, metrics, gateway = _load(monkeypatch, answers={lane: (status, body)})
 
     with caplog.at_level(logging.ERROR):
         canary.handler({}, None)  # a verdict, not a failed run: Lambda does not try it again
@@ -214,8 +208,6 @@ def test_a_refused_lane_is_a_failure_that_names_lane_status_and_code(monkeypatch
     assert gateway.lanes == list(ALL_LANES)
     [line] = [r.getMessage() for r in caplog.records]
     assert line.startswith(f"SERVED CANARY FAILED: lane={lane} status={status} code={code} body=")
-    # No usage event for the refused lane: there is nothing to settle.
-    assert [d["lane"] for d in _details(bus)] == [other for other in ALL_LANES if other != lane]
 
 
 NOT_REPLIES = {
@@ -228,19 +220,18 @@ NOT_REPLIES = {
 
 @pytest.mark.parametrize("lane, body", [(lane, body) for lane, bodies in NOT_REPLIES.items() for body in bodies])
 def test_a_200_that_is_not_a_models_reply_is_a_failure(monkeypatch, lane, body):
-    canary, table, metrics, gateway, bus = _load(monkeypatch, answers={lane: (200, body)})
+    canary, table, metrics, gateway = _load(monkeypatch, answers={lane: (200, body)})
 
     canary.handler({}, None)
 
     assert metrics == ["ServedCanaryFailure"]
-    assert lane not in [d["lane"] for d in _details(bus)]
 
 
 def test_a_reply_cut_at_the_output_limit_is_a_reply(monkeypatch):
     """The Responses lane answers `incomplete`, with no output, when the
     limit is reached before any text."""
     cut = {"id": "resp_cut", "object": "response", "status": "incomplete", "error": None, "output": []}
-    canary, table, metrics, gateway, bus = _load(monkeypatch, answers={"responses": (200, cut)})
+    canary, table, metrics, gateway = _load(monkeypatch, answers={"responses": (200, cut)})
 
     canary.handler({}, None)
 
@@ -249,19 +240,18 @@ def test_a_reply_cut_at_the_output_limit_is_a_reply(monkeypatch):
 
 @pytest.mark.parametrize("lane", list(ALL_LANES))
 @pytest.mark.parametrize("status", [403, 429, 500])
-def test_a_models_reply_under_another_status_is_a_failure_and_is_not_settled(monkeypatch, lane, status):
+def test_a_models_reply_under_another_status_is_a_failure(monkeypatch, lane, status):
     """Both halves of the verdict: 200, and a reply."""
-    canary, table, metrics, gateway, bus = _load(monkeypatch, answers={lane: (status, REPLIES[lane])})
+    canary, table, metrics, gateway = _load(monkeypatch, answers={lane: (status, REPLIES[lane])})
 
     canary.handler({}, None)
 
     assert metrics == ["ServedCanaryFailure"]
-    assert lane not in [d["lane"] for d in _details(bus)]
 
 
 @pytest.mark.parametrize("answer", [[REPLIES["chat/completions"]], "ok", 7, None])
 def test_an_answer_that_is_json_and_not_an_object_is_a_failure(monkeypatch, caplog, answer):
-    canary, table, metrics, gateway, bus = _load(monkeypatch, answers={"chat/completions": (200, answer)})
+    canary, table, metrics, gateway = _load(monkeypatch, answers={"chat/completions": (200, answer)})
 
     with caplog.at_level(logging.ERROR):
         canary.handler({}, None)
@@ -272,7 +262,7 @@ def test_an_answer_that_is_json_and_not_an_object_is_a_failure(monkeypatch, capl
 
 
 def test_the_policy_is_set_before_the_first_lane_is_called(monkeypatch):
-    canary, table, metrics, gateway, bus = _load(monkeypatch)
+    canary, table, metrics, gateway = _load(monkeypatch)
     seen = []
     urlopen = canary._urlopen_https
     monkeypatch.setattr(
@@ -295,7 +285,7 @@ def test_the_policy_is_set_before_the_first_lane_is_called(monkeypatch):
     ],
 )
 def test_a_lane_that_does_not_answer_is_a_failure_and_the_others_are_still_called(monkeypatch, caplog, error):
-    canary, table, metrics, gateway, bus = _load(monkeypatch, answers={"chat/completions": error})
+    canary, table, metrics, gateway = _load(monkeypatch, answers={"chat/completions": error})
 
     with caplog.at_level(logging.ERROR):
         canary.handler({}, None)
@@ -309,7 +299,7 @@ def test_a_lane_that_does_not_answer_is_a_failure_and_the_others_are_still_calle
 def test_the_log_holds_no_token_and_no_more_of_the_body_than_the_block_canary_logs(monkeypatch, caplog):
     token = runs._access_token(runs.SUB)
     echo = {"error": {"code": "internal_error", "authorization": f"Bearer {token}", "message": "x" * 2000}}
-    canary, table, metrics, gateway, bus = _load(monkeypatch, answers={"messages": (500, echo)})
+    canary, table, metrics, gateway = _load(monkeypatch, answers={"messages": (500, echo)})
 
     with caplog.at_level(logging.DEBUG):
         canary.handler({}, None)
@@ -321,90 +311,12 @@ def test_the_log_holds_no_token_and_no_more_of_the_body_than_the_block_canary_lo
     assert "Bearer [token]" in failed
 
 
-# ── The books ───────────────────────────────────────────────────────────────
-
-def test_each_served_call_sends_its_usage_event_at_the_replys_own_counts(monkeypatch):
-    canary, table, metrics, gateway, bus = _load(monkeypatch)
-
+def test_the_canary_writes_its_policy_and_nothing_else(monkeypatch):
+    """Its calls are settled as any other request is; the counter is the pipeline's."""
+    canary, table, metrics, gateway = _load(monkeypatch)
     canary.handler({}, None)
-
-    assert [e["EventBusName"] for e in bus.entries] == ["b"] * 3
-    assert {(e["Source"], e["DetailType"]) for e in bus.entries} == {("openwebui.metering", "usage")}
-    details = _details(bus)
-    assert all(isinstance(d.pop("ts"), int) for d in details)
-    common = {"sub": runs.SUB, "groups": ["canary"], "source": "CANARY"}
-    assert details == [
-        {**common, "lane": "chat/completions", "model": "qwen.qwen3-32b", "response_id": "chatcmpl-example",
-         "input_tokens": 14, "output_tokens": 1},
-        {**common, "lane": "responses", "model": "openai.gpt-oss-20b", "response_id": "resp_example",
-         "input_tokens": 69, "output_tokens": 16},
-        {**common, "lane": "messages", "model": "anthropic.claude-haiku-4-5", "response_id": "msg_bdrk_example",
-         "input_tokens": 9, "output_tokens": 1},
-    ]
-    # The canary writes its policy and nothing else: the counter is the pipeline's.
-    assert table.updated_keys == [runs.POLICY_KEY]
-
-
-def test_a_reply_without_usage_or_id_is_settled_at_zero_under_a_key_of_its_own(monkeypatch):
-    bare = {"object": "response", "status": "incomplete", "output": []}
-    canary, table, metrics, gateway, bus = _load(
-        monkeypatch, {"responses": "openai.gpt-oss-20b"}, answers={"responses": (200, bare)}
-    )
-
-    canary.handler({}, None)
-    canary.handler({}, None)
-
-    first, second = _details(bus)
-    assert (first["input_tokens"], first["output_tokens"]) == (0, 0)
-    assert first["response_id"].startswith("canary-") and first["response_id"] != second["response_id"]
-
-
-def test_a_usage_event_that_cannot_be_sent_does_not_change_the_verdict(monkeypatch, caplog):
-    canary, table, metrics, gateway, bus = _load(monkeypatch)
-
-    def refused(Entries):
-        raise RuntimeError("bus refused: secret detail")
-
-    monkeypatch.setattr(bus, "put_events", refused)
-    with caplog.at_level(logging.WARNING):
-        canary.handler({}, None)
-
-    assert metrics == ["ServedCanaryOK"]
-    assert gateway.lanes == list(ALL_LANES)
-    assert [r.getMessage() for r in caplog.records] == [
-        f"served canary: usage event for lane={lane} not sent (RuntimeError); the sweeper refunds its estimate"
-        for lane in ALL_LANES
-    ]
-
-
-def test_a_usage_event_the_bus_refuses_is_logged_and_does_not_change_the_verdict(monkeypatch, caplog):
-    """EventBridge answers an entry it refused with a count; it raises nothing."""
-    canary, table, metrics, gateway, bus = _load(monkeypatch, {"messages": ALL_LANES["messages"]})
-    monkeypatch.setattr(
-        bus, "put_events", lambda Entries: {"FailedEntryCount": 1, "Entries": [{"ErrorCode": "ThrottlingException"}]}
-    )
-
-    with caplog.at_level(logging.WARNING):
-        canary.handler({}, None)
-
-    assert metrics == ["ServedCanaryOK"]
-    assert [r.getMessage() for r in caplog.records] == [
-        "served canary: usage event for lane=messages not sent (FailedEntry); the sweeper refunds its estimate"
-    ]
-
-
-@pytest.mark.parametrize("count", [-3, True, "14", 2.5, None])
-def test_a_token_count_that_is_not_a_count_is_sent_as_zero(monkeypatch, count):
-    reply = {**REPLIES["messages"], "id": 7, "usage": {"input_tokens": count, "output_tokens": 1}}
-    canary, table, metrics, gateway, bus = _load(
-        monkeypatch, {"messages": ALL_LANES["messages"]}, answers={"messages": (200, reply)}
-    )
-
-    canary.handler({}, None)
-
-    [detail] = _details(bus)
-    assert (detail["input_tokens"], detail["output_tokens"]) == (0, 1)
-    assert detail["response_id"].startswith("canary-")  # an id that is not text is not a key
+    assert table.updated_keys == [runs.POLICY_KEY] and set(table.items) == {runs.POLICY_KEY}
+    assert not hasattr(canary, "events")
 
 
 # ── Its settings, and a run that cannot reach a verdict ─────────────────────
@@ -413,7 +325,7 @@ def test_a_token_count_that_is_not_a_count_is_sent_as_zero(monkeypatch, count):
     "lanes", ["", "not json", "[]", "{}", '{"embeddings": "m"}', '{"responses": ""}', '{"responses": 3}']
 )
 def test_lanes_that_are_not_lanes_fail_the_run_before_any_call(monkeypatch, lanes):
-    canary, table, metrics, gateway, bus = _load(monkeypatch, lanes)
+    canary, table, metrics, gateway = _load(monkeypatch, lanes)
 
     with pytest.raises(ValueError, match="SERVED_LANES must be a JSON object"):
         canary.handler({}, None)
@@ -423,7 +335,7 @@ def test_lanes_that_are_not_lanes_fail_the_run_before_any_call(monkeypatch, lane
 
 
 def test_a_run_that_cannot_sign_in_reports_failure_and_fails(monkeypatch):
-    canary, table, metrics, gateway, bus = _load(monkeypatch)
+    canary, table, metrics, gateway = _load(monkeypatch)
 
     def refused(**kwargs):
         raise RuntimeError("sign-in refused")

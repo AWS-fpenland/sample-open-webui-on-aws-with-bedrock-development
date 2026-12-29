@@ -955,8 +955,8 @@ the alarm `…-metering-block-canary` goes to `ALARM` for that hour's period.
 The canary runs once an hour, so at most one scheduled run falls between the
 two updates of a deploy that goes through; a refused run reports once and is
 not tried again. If the deploy stops between the two stacks, every hourly run fails
-until the Metering stack is updated. The capture canary does not call the
-gateway and is not affected. The first block-canary run after the Metering
+until the Metering stack is updated. The capture canary, in a release where it
+calls the gateway, is affected in the same way (`CaptureCanaryFailure`). The first block-canary run after the Metering
 stack's update reports `BlockCanaryOK`. The served canary is made by the
 Metering stack's update, after the group exists, so its first run is not in
 this window; on a later deploy that turns the check on, the same holds for it
@@ -975,7 +975,7 @@ own: the Gateway stack deletes the group before the Metering stack brings the
 earlier code back, and a run of a canary between the two cannot join the
 group, fails before it signs in and reports `BlockCanaryFailure`,
 `CaptureCanaryFailure` or `ServedCanaryFailure` (Lambda tries a failed run of
-the first two twice more, one and three minutes later). The next run after the Metering stack's update reports OK.
+the block canary twice more, one and three minutes later). The next run after the Metering stack's update reports OK.
 
 ## The metering console's client names its flow on an existing deployment
 
@@ -1034,6 +1034,68 @@ Metering stack's output `ConsoleClientId`.
 To go back, deploy the earlier release: the same in-place change, the other
 way.
 
+## Replies are charged from the gateway's usage
+
+This section is for a deployment with metering on. Without the module nothing
+changes: the base interceptor is called for requests only, as before.
+
+From the release that has this section, a reply is charged from the usage the
+gateway sees in it, at the price of the model and routing it admitted
+([where a charge comes from](METERING.md#where-a-charge-comes-from)). The usage
+event of the application's filter charges nothing.
+
+**What you will see in the numbers.**
+
+- No reply is charged more than the usage the provider reported for it. A
+  charge that was too low rises to that: a direct gateway call, a reply whose
+  event was lost, and the finished calls of a turn the user stopped. Expect the
+  recorded spend of such users to rise, and review
+  their limits before you deploy.
+- A reply that a reader stops is charged for the text that had passed, 15 to 20
+  minutes later, on a ledger row with `source` `GATEWAY_PARTIAL`
+  ([what a stopped reply costs](METERING.md#what-a-stopped-reply-costs)). An
+  earlier version charged nothing for it, or the whole estimate in `settle`
+  mode. `STOPPED_INPUT_RATE` sets the rate of its input. A Chat Completions or
+  Responses request that the earlier version admitted, and that is stopped during
+  the upgrade, is charged for its output only.
+- Each model call is one ledger row. A turn with tool calls, one row before, is
+  now one row for each call. `source` is `GATEWAY` (`GATEWAY_PARTIAL` for a
+  stopped reply), and new rows have no chat,
+  message or workspace-model id.
+- A Responses request with `background` set is answered with the finished
+  reply, not with an id to ask for it later
+  ([how the reply is read](METERING.md#how-the-reply-is-read)).
+- The capture canary now calls a model on each lane of `servedCanaryLanes`
+  once an hour, and its calls are spend, as the served canary's are
+  ([costs](COSTS.md#optional-metering-module-cost)).
+- `UnmatchedReplies` and its alarm are new. `DuplicateSettleMismatch`,
+  `MessageSumRaces` and `EstimateLookupTruncated` are no longer published:
+  take them out of a dashboard or an alarm of your own.
+
+Nothing already on the ledger or on a counter is changed.
+
+**The deploy.** Update every stack, as `deploy.sh` does, at a quiet time. The
+Gateway stack is updated before the Metering stack, and the interceptor's new
+version takes over by a canary deployment of about five minutes. Until the
+Metering stack is updated, the earlier debit function goes on settling the
+filter's events and ignores what the gateway hands over. A reply under way when
+either stack changes may not be charged by its usage: the sweeper closes its
+estimate, and `UnmatchedReplies` can count some. If the `…-unmatched-replies`
+alarm goes off then and returns to OK, no action is needed.
+The Metering stack removes the rule that passed the bus's events to the debit
+function. The bus stays. Let the debit queue
+(`<prefix>open-webui-metering-debit-dlq`) be empty before the deploy: a usage
+event left in it cannot be settled by the new version.
+
+**Check it.** After the capture canary's next hourly run, `CaptureCanaryOK` has a
+datapoint, and the ledger of its user has one new row for each lane with
+`source` `GATEWAY`. Send one chat on each lane you use and
+find its row in the console.
+
+**Going back.** Deploy the earlier release. Its rule and its settlement from the
+application's event return with the Metering stack. An estimate
+that is open at that moment is settled by that release's event or closed by
+the sweeper.
 ## Capability refresh is a separate change
 
 An Open WebUI upgrade does not require a model-capability refresh. Keep image
