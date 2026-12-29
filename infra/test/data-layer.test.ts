@@ -32,6 +32,11 @@ function only(template: Template, type: string): Record<string, any> {
   return found[0].resource.Properties;
 }
 const cluster = (data: Template) => only(data, 'AWS::RDS::DBCluster');
+/** AutoMinorVersionUpgrade as the template writes it, for the cluster and for each instance. */
+const autoMinor = (data: Template) => {
+  const of = (type: string) => resourcesOfType(data, type).map((r) => r.resource.Properties.AutoMinorVersionUpgrade);
+  return { cluster: of('AWS::RDS::DBCluster'), instances: of('AWS::RDS::DBInstance') };
+};
 const redis = (data: Template) => only(data, 'AWS::ElastiCache::ReplicationGroup');
 
 /** Synthesizes with a deploy.config.json of this content. */
@@ -62,11 +67,8 @@ describe('the data layer, as deployed by default', () => {
     expect(cluster(data).EngineVersion).toBe('17.7');
   });
 
-  test('automatic minor version upgrades stay at the service\'s default, on, as the guide says', () => {
-    const rds = Object.values<any>(data.Resources)
-      .filter((r) => ['AWS::RDS::DBCluster', 'AWS::RDS::DBInstance'].includes(r.Type));
-    expect(rds.length).toBeGreaterThan(1);
-    for (const r of rds) expect(r.Properties).not.toHaveProperty('AutoMinorVersionUpgrade');
+  test('automatic minor version upgrade is off, on the cluster and on every instance', () => {
+    expect(autoMinor(data)).toEqual({ cluster: [false], instances: [false, false] });
   });
 
   test('Aurora keeps its automated backups for 7 days', () => {
@@ -168,6 +170,31 @@ describe('the data layer\'s settings', () => {
     expect(cluster(s.templates['OpenWebUI-Dev-Data']).EngineVersion).toBe('17.10');
   }, TIMEOUT);
 
+  test('auroraAutoMinorVersionUpgrade=on turns it on in all three places, and changes nothing else in the stack', () => {
+    const before = synthesize(ARGS).templates['OpenWebUI-Data'];
+    const s = synthesize([...ARGS, '-c', 'auroraAutoMinorVersionUpgrade=on']);
+    expect(s.status).toBe(0);
+    const after = s.templates['OpenWebUI-Data'];
+    expect(autoMinor(after)).toEqual({ cluster: [true], instances: [true, true] });
+    for (const type of ['AWS::RDS::DBCluster', 'AWS::RDS::DBInstance']) {
+      for (const { resource } of resourcesOfType(after, type)) resource.Properties.AutoMinorVersionUpgrade = false;
+    }
+    expect(after).toEqual(before);
+  }, TIMEOUT);
+
+  test('auroraAutoMinorVersionUpgrade in the config file: a named environment reads its own key', () => {
+    const s = withConfigFile(
+      { auroraAutoMinorVersionUpgrade: 'off', devAuroraAutoMinorVersionUpgrade: 'on' }, ['-c', 'environment=dev']);
+    expect(s.status).toBe(0);
+    expect(autoMinor(s.templates['OpenWebUI-Dev-Data'])).toEqual({ cluster: [true], instances: [true, true] });
+  }, TIMEOUT);
+
+  test('auroraAutoMinorVersionUpgrade with another value stops the synthesis and says so', () => {
+    const s = synthesize([...ARGS, '-c', 'auroraAutoMinorVersionUpgrade=true']);
+    expect(s.status).not.toBe(0);
+    expect(s.output).toContain("auroraAutoMinorVersionUpgrade must be 'on' or 'off', got \"true\"");
+  }, TIMEOUT);
+
   test('another major version stops the synthesis and says so', () => {
     const s = synthesize([...ARGS, '-c', 'auroraEngineVersion=18.3']);
     expect(s.status).not.toBe(0);
@@ -267,9 +294,9 @@ describe('the data layer\'s settings', () => {
 });
 
 describe('what each setting takes (lib/data-settings.ts)', () => {
-  test('nothing given is the defaults: Aurora 17.7, 7 days, no Redis snapshot and no node named, no failover, no access control', () => {
+  test('nothing given is the defaults: Aurora 17.7 with no automatic minor upgrade, 7 days, no Redis snapshot and no node named, no failover, no access control', () => {
     expect(DATA_SETTING_DEFAULTS).toEqual({
-      auroraEngineVersion: '17.7',
+      auroraEngineVersion: '17.7', auroraAutoMinorVersionUpgrade: false,
       auroraBackupRetentionDays: 7, redisSnapshotRetentionDays: 0, redisSnapshotNode: undefined,
       redisFailover: false, redisAccessControl: 'off', redisPasswordSerial: 1,
     });
@@ -278,9 +305,19 @@ describe('what each setting takes (lib/data-settings.ts)', () => {
     expect(checkedDataSettings({}).redisSnapshotNode).toBeUndefined();
     expect(checkedDataSettings({ redisSnapshotRetentionDays: 5 }).redisSnapshotNode).toBeUndefined();
     expect(checkedDataSettings({
-      auroraEngineVersion: '', auroraBackupRetentionDays: '', redisSnapshotRetentionDays: null, redisSnapshotNode: '',
+      auroraEngineVersion: '', auroraAutoMinorVersionUpgrade: '', auroraBackupRetentionDays: '', redisSnapshotRetentionDays: null, redisSnapshotNode: '',
       redisFailover: undefined,
     })).toEqual(DATA_SETTING_DEFAULTS);
+  });
+
+  test('auroraAutoMinorVersionUpgrade takes on and off, and refuses the rest', () => {
+    const read = (value: unknown) =>
+      checkedDataSettings({ auroraAutoMinorVersionUpgrade: value }).auroraAutoMinorVersionUpgrade;
+    expect(read('on')).toBe(true);
+    expect(read('off')).toBe(false);
+    for (const value of ['On', 'true', ' on', 'yes', 1, 0, true, false, ['on']]) {
+      expect(() => read(value)).toThrow("auroraAutoMinorVersionUpgrade must be 'on' or 'off', got ");
+    }
   });
 
   test.each(['17.7', '17.9', '17.10', '17.12'])('auroraEngineVersion takes %p', (version) => {

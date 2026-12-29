@@ -185,6 +185,7 @@ function getDataSetting(key: string): unknown {
 }
 const dataSettings = checkedDataSettings({
   auroraEngineVersion: getDataSetting('auroraEngineVersion'),
+  auroraAutoMinorVersionUpgrade: getDataSetting('auroraAutoMinorVersionUpgrade'),
   auroraBackupRetentionDays: getDataSetting('auroraBackupRetentionDays'),
   redisSnapshotRetentionDays: getDataSetting('redisSnapshotRetentionDays'),
   redisSnapshotNode: getDataSetting('redisSnapshotNode'),
@@ -241,6 +242,7 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
   auroraMaxCapacity: envConfig?.auroraMaxCapacity,
   auroraDeletionProtection: envConfig?.auroraDeletionProtection,
   auroraEngineVersion: dataSettings.auroraEngineVersion,
+  auroraAutoMinorVersionUpgrade: dataSettings.auroraAutoMinorVersionUpgrade,
   auroraBackupRetentionDays: dataSettings.auroraBackupRetentionDays,
   redisSnapshotRetentionDays: dataSettings.redisSnapshotRetentionDays,
   redisSnapshotNode: dataSettings.redisSnapshotNode,

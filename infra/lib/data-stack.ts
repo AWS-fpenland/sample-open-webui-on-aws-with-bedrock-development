@@ -21,6 +21,8 @@ export interface DataStackProps extends cdk.StackProps {
   auroraDeletionProtection?: boolean;
   /** Context `auroraEngineVersion` (lib/data-settings.ts): a 17.x version. Default 17.7. */
   auroraEngineVersion?: string;
+  /** Context `auroraAutoMinorVersionUpgrade` (lib/data-settings.ts). Default off. */
+  auroraAutoMinorVersionUpgrade?: boolean;
   /** Context `auroraBackupRetentionDays` (lib/data-settings.ts): 1 to 35. Default 7. */
   auroraBackupRetentionDays?: number;
   /** Context `redisSnapshotRetentionDays`: 0 (no snapshot) to 35. Default 0. */
@@ -64,6 +66,8 @@ export class DataStack extends cdk.Stack {
 
     const { vpc, ecsSecurityGroup } = props;
     const auroraEngineVersion = props.auroraEngineVersion ?? DATA_SETTING_DEFAULTS.auroraEngineVersion;
+    const autoMinorVersionUpgrade = props.auroraAutoMinorVersionUpgrade
+      ?? DATA_SETTING_DEFAULTS.auroraAutoMinorVersionUpgrade;
     const auroraBackupRetentionDays = props.auroraBackupRetentionDays
       ?? DATA_SETTING_DEFAULTS.auroraBackupRetentionDays;
     const redisSnapshotRetentionDays = props.redisSnapshotRetentionDays
@@ -97,11 +101,10 @@ export class DataStack extends cdk.Stack {
       // The default is an Aurora PostgreSQL **LTS** minor version on purpose. LTS
       // minors get a multi-year standard-support window (17.7: through
       // 2030-02-28); the others age out in ~12-18 months. This is the version
-      // a cluster starts on, not one it is held to: automatic minor version
-      // upgrade is on, the service's default, and Aurora then moves the cluster
-      // to a newer minor in its maintenance window, off the LTS one. How to turn
-      // it off: docs/AWS_DEPLOYMENT_GUIDE.md, "Stay on the long-term support
-      // version". What AWS says of it:
+      // a cluster starts on. What keeps it there is automatic minor version
+      // upgrade being off (`autoMinorVersionUpgrade`, below): with it on, the
+      // service's default, Aurora moves the cluster to a newer minor in its
+      // maintenance window, off the LTS one. What AWS says of it:
       // https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Updates.LTS.html
       // When bumping, prefer the current LTS minor and re-check the
       // release calendar rather than picking the newest available number:
@@ -111,6 +114,11 @@ export class DataStack extends cdk.Stack {
       engine: rds.DatabaseClusterEngine.auroraPostgres({
         version: rds.AuroraPostgresEngineVersion.of(auroraEngineVersion, AURORA_ENGINE_MAJOR),
       }),
+      // One value in three places: here and on both instances below. Aurora
+      // upgrades a cluster by itself only while every instance has it on, so
+      // the instances' value is the one that counts. AWS's pages disagree on
+      // whether the cluster's own is read; set too, it cannot say otherwise.
+      autoMinorVersionUpgrade,
       vpc,
       vpcSubnets: {
         subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS,
@@ -119,10 +127,12 @@ export class DataStack extends cdk.Stack {
       serverlessV2MinCapacity: auroraMinCapacity,
       serverlessV2MaxCapacity: auroraMaxCapacity,
       writer: rds.ClusterInstance.serverlessV2('Writer', {
+        autoMinorVersionUpgrade,
         publiclyAccessible: false,
       }),
       readers: [
         rds.ClusterInstance.serverlessV2('Reader', {
+          autoMinorVersionUpgrade,
           scaleWithWriter: true,
           publiclyAccessible: false,
         }),
