@@ -20,11 +20,12 @@ them (the reply ended and its debit did not succeed), otherwise those of the
 text that passed. An estimate still OPEN HAND_OVER_SECONDS after that, with a
 debit function that fails every time, is resolved as the ones below.
 
-Any other estimate has no reply to charge. Default resolution: REFUND — subtract the estimate from the counter and mark
-the estimate REFUNDED (design §4.2: a reply whose usage was not seen must not
-permanently consume quota; the refunded volume measures such replies). Strict
-mode (SWEEPER_MODE=settle) converts the estimate to a settled ledger row instead — spend-conservative deployments over-charge
-rather than under-count.
+Any other estimate has no reply to charge. Default resolution: REFUND —
+subtract the estimate from the counter and mark the estimate REFUNDED (design
+§4.2: a reply whose usage was not seen must not permanently consume quota; the
+refunded volume measures such replies). Strict mode (SWEEPER_MODE=settle)
+converts the estimate to a settled ledger row instead — spend-conservative
+deployments over-charge rather than under-count.
 
 The scan uses the ESTIMATES GSI (state = OPEN) and is fine at sample scale;
 the OPEN set is bounded by max-stream-duration × request rate.

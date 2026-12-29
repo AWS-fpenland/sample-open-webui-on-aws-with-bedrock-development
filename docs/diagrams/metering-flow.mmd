@@ -28,6 +28,7 @@ sequenceDiagram
     GW->>BR: Invoke with gateway IAM role + project/workspace header
     BR-->>GW: Model response, the provider's usage at its end
     GW-->>OWUI: The reply passes on unchanged
+    GW->>DB: For each batch of a stream, add the count of its text to the reply's own row, never the text
     GW->>EV: Hand over the usage and the gateway's request id, asynchronously
     EV->>DB: One write, close the estimate under that id, append ledger, add actual usage, subtract the estimate
     DB-->>OPS: Serve self-service and admin usage views
@@ -36,8 +37,9 @@ sequenceDiagram
   par Daily or on-demand pricing and coverage
     OPS->>DB: Refresh AWS Price List rates and PRICING#35;_COVERAGE
   and Estimate recovery every five minutes
-    OPS->>DB: Resolve OPEN estimates older than 15 minutes
-    Note over OPS,DB: Refund is the default, settle-at-estimate is an operator configuration
+    OPS->>EV: A reply that stopped before its usage, hand over the counts of its row after 15 minutes
+    OPS->>DB: Resolve the other OPEN estimates older than 15 minutes
+    Note over OPS,DB: For those refund is the default, settle-at-estimate is an operator configuration
   and Assurance signals
     OPS->>GW: Hourly block canary uses the real Chat Completions path
     OPS->>GW: Hourly capture canary streams one reply on each lane and waits for its settlement
